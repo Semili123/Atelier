@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from iterate_release import apply_version, bump_version, compute_source_sha256, release_status, sha256_file
+from iterate_release import REPO_ROOT, apply_version, bump_version, compute_source_sha256, release_status, sha256_file
 
 
 class ReleaseHelpersTest(unittest.TestCase):
@@ -69,6 +69,106 @@ class ReleaseHelpersTest(unittest.TestCase):
             reasons = release_status(repo, out)
             joined = " ".join(reasons)
             self.assertIn("Atelier-0.1.0-macos-arm64-test.zip", joined)
+
+
+class ReleaseHookTests(unittest.TestCase):
+    def test_claude_stop_hook_clean_exits_zero_without_running_build(self):
+        from unittest import mock
+        import check_release_needed
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            (fake_root / ".git").mkdir()
+            with mock.patch.object(check_release_needed, "REPO_ROOT", fake_root), \
+                 mock.patch.object(check_release_needed, "release_status", return_value=[]), \
+                 mock.patch.object(check_release_needed.subprocess, "run") as run:
+                rc = check_release_needed.claude_hook()
+            self.assertFalse((fake_root / ".git" / "atelier-stop-failures").exists())
+        self.assertEqual(rc, 0)
+        run.assert_not_called()
+
+    def test_claude_stop_hook_builds_on_dirty_then_gives_feedback_round(self):
+        import io
+        from unittest import mock
+        import check_release_needed
+
+        statuses = iter([
+            ["源码指纹与 RELEASE.json 不一致（代码已改动但未迭代打包）"],
+            [],
+        ])
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            (fake_root / ".git").mkdir()
+            with mock.patch.object(check_release_needed, "REPO_ROOT", fake_root), \
+                 mock.patch.object(check_release_needed, "release_status", side_effect=lambda: next(statuses)), \
+                 mock.patch.object(check_release_needed.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as run, \
+                 mock.patch.object(check_release_needed, "current_version", return_value="0.2.1"), \
+                 mock.patch("sys.stdin", io.StringIO("{}")), \
+                 mock.patch("sys.stderr", new_callable=io.StringIO):
+                rc = check_release_needed.claude_hook()
+            self.assertFalse((fake_root / ".git" / "atelier-stop-failures").exists())
+        self.assertEqual(rc, 2)  # 2 = 阻塞本次结束，让 Claude 再向用户汇报新版本号
+        run.assert_called_once()
+        self.assertIn("--commit", run.call_args[0][0])
+
+    def test_claude_stop_hook_circuit_breaker_releases_after_max_failures(self):
+        import io
+        from unittest import mock
+        import check_release_needed
+
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            (fake_root / ".git").mkdir()
+            with mock.patch.object(check_release_needed, "REPO_ROOT", fake_root), \
+                 mock.patch.object(check_release_needed, "release_status", return_value=["待打包"]), \
+                 mock.patch.object(check_release_needed.subprocess, "run", return_value=SimpleNamespace(returncode=1, stdout="", stderr="build failed")), \
+                 mock.patch("sys.stdin", io.StringIO("{}")), \
+                 mock.patch("sys.stderr", new_callable=io.StringIO):
+                results = [check_release_needed.claude_hook() for _ in range(4)]
+            self.assertEqual(results, [2, 2, 0, 0])  # 第 3 次失败后熔断放行，避免死循环
+        self.assertFalse((Path(__file__).resolve().parents[1] / ".git" / "atelier-stop-failures").exists())
+
+    def test_post_commit_hook_real_git_commit_runs_once_and_prevents_recursion(self):
+        import shutil
+        import stat
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "core.hooksPath", ".githooks"], cwd=repo, check=True)
+            (repo / ".githooks").mkdir()
+            (repo / "scripts").mkdir()
+            shutil.copy2(REPO_ROOT / ".githooks" / "post-commit", repo / ".githooks" / "post-commit")
+            (repo / ".githooks" / "post-commit").chmod(0o755)
+            (repo / "README.md").write_text("init\n")
+            subprocess.run(["git", "add", "README.md", ".githooks"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+            (repo / "runs.log").write_text("")
+
+            # 模拟 iterate_release.py --commit 会生成一次嵌套 release 提交；环境变量防重入应保证只跑 1 次。
+            (repo / "scripts" / "iterate_release.py").write_text(
+                "import os, subprocess, sys\n"
+                "from pathlib import Path\n"
+                "root = Path(__file__).resolve().parents[1]\n"
+                "with open(root / 'runs.log', 'a') as f: f.write('ran\\n')\n"
+                "(root / 'RELEASE.json').write_text('{}\\n')\n"
+                "subprocess.run(['git', 'add', 'RELEASE.json'], cwd=str(root), check=True)\n"
+                "env = dict(os.environ, ATELIER_RELEASE_HOOK_DISABLE='1')\n"
+                "subprocess.run(['git', 'commit', '--only', '-q', '-m', 'chore(release): test', '--', 'RELEASE.json'], cwd=str(root), check=True, env=env)\n"
+            )
+            subprocess.run(["git", "add", "scripts/iterate_release.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "feat: code change"], cwd=repo, check=True)
+            runs = (repo / "runs.log").read_text().splitlines()
+            self.assertEqual(len(runs), 1, f"期望钩子只打包 1 次且无递归，实际 {runs}")
+            log = subprocess.run(["git", "log", "--pretty=%s", "-n", "3"], cwd=repo, capture_output=True, text=True, check=True).stdout.splitlines()
+            self.assertEqual(log, ["chore(release): test", "feat: code change", "init"])
+            status = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(status, "?? runs.log")
 
 
 if __name__ == "__main__":
