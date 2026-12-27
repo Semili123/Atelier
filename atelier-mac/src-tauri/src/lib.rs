@@ -134,69 +134,77 @@ async fn embed_texts(protocol: String, base_url: String, api_key: Option<String>
     parse_openai_embeddings(&value)
 }
 
-#[tauri::command]
-fn keychain_set(account: String, secret: String) -> Result<(), String> {
-    let _ = Command::new("security")
-        .args([
-            "delete-generic-password",
-            "-a",
-            &account,
-            "-s",
-            KEYCHAIN_SERVICE,
-        ])
-        .output();
-    let status = Command::new("security")
-        .args([
-            "add-generic-password",
-            "-a",
-            &account,
-            "-s",
-            KEYCHAIN_SERVICE,
-            "-w",
-            &secret,
-            "-U",
-        ])
-        .status()
-        .map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err("keychain_write_failed".to_string())
-    }
-}
+const KEYCHAIN_ERR_ITEM_NOT_FOUND: i32 = -25300;
 
-#[tauri::command]
-fn keychain_get(account: String) -> Result<Option<String>, String> {
-    let output = Command::new("security")
-        .args([
-            "find-generic-password",
-            "-a",
-            &account,
-            "-s",
-            KEYCHAIN_SERVICE,
-            "-w",
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Ok(None);
+fn validate_keychain_account(account: &str) -> Result<(), String> {
+    if account.is_empty() || account.len() > 160
+        || !account.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '-' | '.'))
+    {
+        return Err("keychain_invalid_account".to_string());
     }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok(if text.is_empty() { None } else { Some(text) })
-}
-
-#[tauri::command]
-fn keychain_delete(account: String) -> Result<(), String> {
-    let _ = Command::new("security")
-        .args([
-            "delete-generic-password",
-            "-a",
-            &account,
-            "-s",
-            KEYCHAIN_SERVICE,
-        ])
-        .output();
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn keychain_set_in(service: &str, account: &str, secret: &str) -> Result<(), String> {
+    if secret.is_empty() || secret.len() > 16_384 {
+        return Err("keychain_invalid_secret_size".to_string());
+    }
+    // Native SecItemAdd / SecItemUpdate: the secret never enters process argv or a child shell.
+    security_framework::passwords::set_generic_password(service, account, secret.as_bytes())
+        .map_err(|e| format!("keychain_write_failed:{}", e.code()))
+}
+
+#[cfg(target_os = "macos")]
+fn keychain_get_in(service: &str, account: &str) -> Result<Option<String>, String> {
+    match security_framework::passwords::generic_password(security_framework::passwords::PasswordOptions::new_generic_password(service, account)) {
+        Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| "keychain_invalid_data".to_string()),
+        Err(e) if e.code() == KEYCHAIN_ERR_ITEM_NOT_FOUND => Ok(None),
+        Err(e) => Err(format!("keychain_read_failed:{}", e.code())),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn keychain_delete_in(service: &str, account: &str) -> Result<(), String> {
+    match security_framework::passwords::delete_generic_password(service, account) {
+        Ok(()) => Ok(()),
+        Err(e) if e.code() == KEYCHAIN_ERR_ITEM_NOT_FOUND => Ok(()),
+        Err(e) => Err(format!("keychain_delete_failed:{}", e.code())),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keychain_set_in(_service: &str, _account: &str, _secret: &str) -> Result<(), String> {
+    Err("keychain_unsupported_platform".to_string())
+}
+#[cfg(not(target_os = "macos"))]
+fn keychain_get_in(_service: &str, _account: &str) -> Result<Option<String>, String> {
+    Err("keychain_unsupported_platform".to_string())
+}
+#[cfg(not(target_os = "macos"))]
+fn keychain_delete_in(_service: &str, _account: &str) -> Result<(), String> {
+    Err("keychain_unsupported_platform".to_string())
+}
+
+#[tauri::command]
+async fn keychain_set(account: String, secret: String) -> Result<(), String> {
+    validate_keychain_account(&account)?;
+    tauri::async_runtime::spawn_blocking(move || keychain_set_in(KEYCHAIN_SERVICE, &account, &secret))
+        .await.map_err(|e| format!("keychain_task_failed:{e}"))?
+}
+
+#[tauri::command]
+async fn keychain_get(account: String) -> Result<Option<String>, String> {
+    validate_keychain_account(&account)?;
+    tauri::async_runtime::spawn_blocking(move || keychain_get_in(KEYCHAIN_SERVICE, &account))
+        .await.map_err(|e| format!("keychain_task_failed:{e}"))?
+}
+
+#[tauri::command]
+async fn keychain_delete(account: String) -> Result<(), String> {
+    validate_keychain_account(&account)?;
+    tauri::async_runtime::spawn_blocking(move || keychain_delete_in(KEYCHAIN_SERVICE, &account))
+        .await.map_err(|e| format!("keychain_task_failed:{e}"))?
 }
 
 #[tauri::command]
@@ -1574,6 +1582,40 @@ mod embedding_response_tests {
 }
 
 #[cfg(test)]
+mod keychain_native_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "touches real macOS Keychain and may wait on a system prompt; run explicitly with --ignored"]
+    fn native_keychain_crud_without_command_line_args() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let service = format!("com.atelier.mac.unit-test.{nanos}");
+        let account = "provider:unit-test";
+        assert_eq!(keychain_get_in(&service, account).unwrap(), None);
+        keychain_set_in(&service, account, "secret-v1-π").unwrap();
+        assert_eq!(keychain_get_in(&service, account).unwrap().as_deref(), Some("secret-v1-π"));
+        keychain_set_in(&service, account, "secret-v2").unwrap();
+        assert_eq!(keychain_get_in(&service, account).unwrap().as_deref(), Some("secret-v2"));
+        keychain_delete_in(&service, account).unwrap();
+        assert_eq!(keychain_get_in(&service, account).unwrap(), None);
+        keychain_delete_in(&service, account).unwrap();
+    }
+
+    #[test]
+    fn keychain_input_validation_rejects_bad_accounts_and_sizes() {
+        assert!(validate_keychain_account("provider:abc-123").is_ok());
+        assert!(validate_keychain_account("api_key").is_ok());
+        assert!(validate_keychain_account("").is_err());
+        assert!(validate_keychain_account("bad account").is_err());
+        assert!(validate_keychain_account("bad\nline").is_err());
+        assert!(validate_keychain_account(&"a".repeat(161)).is_err());
+        let service = format!("com.atelier.mac.unit-test.validation");
+        assert!(keychain_set_in(&service, "provider:test", "").is_err());
+        assert!(keychain_set_in(&service, "provider:test", &"x".repeat(16_385)).is_err());
+    }
+}
+
+#[cfg(test)]
 mod live_api_tests {
     use super::*;
     use std::time::Duration;
@@ -1591,9 +1633,13 @@ mod live_api_tests {
         let account = std::env::var("ATELIER_LIVE_KEYCHAIN_ACCOUNT").unwrap_or_default();
 
         if !account.is_empty() {
-            let stored = keychain_get(account.clone()).unwrap();
-            assert_eq!(stored.as_deref(), Some(api_key.as_str()), "keychain_get must return the stored provider key for {account}");
-            println!("LIVE keychain_get ok (service={KEYCHAIN_SERVICE}, account={account}, value hidden)");
+            let temp_account = format!("{account}:smoke-{}", std::process::id());
+            keychain_set(temp_account.clone(), api_key.clone()).await.expect("native keychain_set failed");
+            let stored = keychain_get(temp_account.clone()).await.expect("native keychain_get failed").unwrap();
+            assert_eq!(stored, api_key, "native keychain_get must roundtrip the provider key bytes exactly");
+            keychain_delete(temp_account.clone()).await.expect("native keychain_delete failed");
+            assert_eq!(keychain_get(temp_account).await.unwrap(), None, "deleted temp key must be gone");
+            println!("LIVE native keychain set/get/delete roundtrip ok (service={KEYCHAIN_SERVICE}, temp account cleaned, value hidden)");
         }
 
         let models = list_models(ModelsRequest {

@@ -42,7 +42,7 @@ export function parseExtension(value: unknown): AtelierExtension {
     throw new Error("扩展需要 version: 1、有效 id 和 name。");
   const prompt = str(raw.prompt, 12000);
   const script = str(raw.script, 20000);
-  const permissions: ExtensionPermission[] = (Array.isArray(raw.permissions) ? raw.permissions : ["text", "messages"])
+  const permissions: ExtensionPermission[] = (Array.isArray(raw.permissions) ? raw.permissions : ["text"])
     .filter((value): value is ExtensionPermission => value === "text" || value === "messages" || value === "world");
   const worldInfo: WorldInfoEntry[] = (Array.isArray(raw.worldInfo) ? raw.worldInfo : []).slice(0, 200)
     .map((item, i): WorldInfoEntry => {
@@ -114,6 +114,6 @@ export function renderExtensions(installed: AtelierExtension[], tab: ExtensionTa
              <button class="ghost-btn" data-action="extension-export" data-id="${escape(e.id)}">导出</button>
              <button class="link-btn danger" data-action="extension-remove" data-id="${escape(e.id)}">移除</button>`}</div></div>`;
       }).join("") || (tab === "installed" && packages.length ? "" : '<p class="hint">还没有扩展。可从扩展库安装。</p>')}
-    <p class="hint">仅启用可信脚本。脚本在受限 Worker 中处理当前文本，授权后还可读取上下文，包括提示词和引用的记忆。</p>
+    <p class="hint">脚本在独立 Worker 内的 QuickJS WASM 虚拟机中运行，无法访问网络、DOM 或 Tauri 接口；默认仅可处理当前文本，勾选后才可读取最近 40 条上下文或修改世界书。</p>
   </div>`;
 }

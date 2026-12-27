@@ -68,6 +68,10 @@ test("extension scripts carry permissions and reject host APIs", async () => {
   const ext = parseExtension({ version: 1, id: "cleaner", name: "清洗", script: "return context.text.toUpperCase();", permissions: ["text"] });
   assert.deepEqual(ext.permissions, ["text"]);
   const { validateExtensionScript } = await import("../src/extension-sandbox.ts");
+  const { executeExtensionScript } = await import("../src/extension-sandbox-executor.ts");
   assert.equal(validateExtensionScript("return context.text;"), undefined);
-  assert.match(validateExtensionScript("return fetch('https://example.com');") ?? "", /禁止/);
+  // 不再依赖可被绕过的源码关键字黑名单：宿主 API 在 QuickJS VM 中物理不存在。
+  const denied = await executeExtensionScript("return fetch('https://example.com');", { hook: "beforePrompt", text: "原文", messages: [] }, 500);
+  assert.match(denied.error ?? "", /fetch/);
+  assert.equal(denied.raw, undefined);
 });

@@ -15,6 +15,10 @@ if [ ! -x "$APP_DIR/Contents/MacOS/atelier-mac" ]; then
   echo "Missing or incomplete built app: $APP_DIR" >&2
   exit 1
 fi
+codesign --verify --deep --strict "$APP_DIR" || {
+  echo "codesign 校验失败，拒绝打包。请重新执行 npm run build:tauri（bundle.macOS.signingIdentity='-'）。" >&2
+  exit 1
+}
 if [ -e "$RELEASE_DIR" ]; then
   echo "Release already exists; refusing to overwrite: $RELEASE_DIR" >&2
   exit 1
@@ -33,7 +37,8 @@ cat > "$RELEASE_DIR/README.md" <<'README'
 - SillyTavern 正则与聊天记录导入导出、跨角色移动会话、全局消息搜索跳转
 - 多角色群聊（轮流/点名/指定发言、成员管理、发言归属）、安全 HTML 渲染
 - 条件宏与变量宏（{{if}}、{{.var}}、{{time::格式}} 等）、可排序提示词预设与请求诊断
-- OpenAI 兼容、Anthropic、Ollama、KoboldAI/KoboldCpp；受限 Worker 扩展沙盒（含世界书权限）
+- OpenAI 兼容、Anthropic、Ollama、KoboldAI/KoboldCpp；QuickJS WASM 隔离扩展沙盒（默认最小权限，含世界书权限勾选）
+- 安全加固：严格 CSP（禁止 JS eval 与远程脚本）+ 原生 SecItem API 钥匙串读写（API Key 不进入命令行参数或配置分片）
 - 角色卡前端脚本安全降级：远程 JS / `StatusPlaceHolderImpl` / Tavern Helper 等不再作为代码块展示，改为占位提示与导入警告
 - 世界书默认预算占比提升至 60%，编辑器与提示词预览统一预算公式并提示被预算跳过的常驻条目
 - 旧分片世界书元数据回填（position/depth/role/scanDepth 等），保留用户已有编辑与删除结果
@@ -41,7 +46,7 @@ cat > "$RELEASE_DIR/README.md" <<'README'
 
 ## 使用
 
-解压后将 Atelier.app 拖入“应用程序”。这是未签名的开发测试版，首次打开请按 macOS 提示处理安全确认（或右键打开）。仅在信任此构建来源时使用。
+解压后将 Atelier.app 拖入“应用程序”。这是未签名的开发测试版，首次打开请按 macOS 提示处理安全确认（或右键打开）。仅在信任此构建来源时使用。若首次读取旧版测试包（CLI 写入）的 API Key 时弹出钥匙串访问授权，请选择“始终允许”。
 
 ## 迭代验证重点
 

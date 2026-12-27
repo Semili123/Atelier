@@ -72,7 +72,7 @@
 
 ## 验证与测试包
 
-- `sh scripts/verify.sh`（位于 `source/scripts/verify.sh`）：依次检查 `atelier-core` / `atelier-mac` 的 `tsc --noEmit`、前端 `node --experimental-strip-types --test tests/*.test.ts` 和 Rust `cargo test --lib`。Git 基线提交 `cbcc872` 实测前端 **205/205**、Rust **31/31** 通过（后续新增测试以最新提交实测数字为准）。注意需先在 `atelier-core` 与 `atelier-mac` 各自执行过 `npm ci`/`npm install`，否则共享核心中的 `js-tiktoken` 解析会失败。
+- `sh scripts/verify.sh`（位于 `source/scripts/verify.sh`）：依次检查 `atelier-core` / `atelier-mac` 的 `tsc --noEmit`、前端 `node --experimental-strip-types --test tests/*.test.ts` 和 Rust `cargo test --lib`。初始 Git 基线提交 `cbcc872` 为前端 **205/205**、Rust **31/31**；安全加固后的当前版本为前端 **210/210**、Rust 常规 **32 通过 + 2 个 `#[ignore]` 手动测试**（真实 API 联调与真实钥匙串 CRUD，避免日常构建触发系统授权框）。注意需先在 `atelier-core` 与 `atelier-mac` 各自执行过 `npm ci`/`npm install`，否则共享核心中的 `js-tiktoken` 解析会失败。
 - 浏览器 E2E（`vite preview` 托管构建产物，DOM 级真实点击/文件对话框上传/下载落盘校验）在第 7 步迭代中已通过：新建群聊、添加/移出成员、保存群设置、刷新后群与 `activeGroupId` 恢复、切回私聊、导出/导入 ST `.json`、跨角色移动、全局搜索跳转、正则无损往返、世界书触发诊断面板、向量检索设置面板。当前 `tests/step7-e2e.test.ts` 与 `tests/workspace-flows.test.ts` 提供源码级回归断言；本仓库未内置 Playwright 依赖，重跑浏览器 DOM E2E 需另备浏览器自动化环境。
 - 打包脚本：`atelier-mac/scripts/package-release.sh [迭代标签]` 默认标签为 `test`，输出到 `source/releases/Atelier-<version>-macos-<arch>-<标签>/`（含 `Atelier.app`、zip、`README.md` 与 `SHA256SUMS`）。脚本在打包前自动调用 `verify.sh`，且拒绝覆盖同名迭代目录，因此每次验证建议使用新标签（如 `baseline`、`hardened`）。
 - 顶层 `Atelier/` 下曾存放一份手动归档的 `Atelier.app`、`Atelier-0.1.0-macos-arm64-test.zip` 与 `README.md`（2026-12-27 18:37 构建）；`source/releases/` 属于 `.gitignore` 忽略的本地产物目录，不再依赖清理后保留的旧迭代目录。
@@ -81,4 +81,14 @@
 
 - 2026-12-27 基线干净打包：删除 `atelier-mac/dist` 后执行 `npm run build:tauri`（`target/release` 此前为空），Rust release 全量编译约 2 分 01 秒成功，生成 5.30 MiB 的 `Atelier.app`；随后 `sh scripts/package-release.sh baseline` 复跑 `verify.sh` 并输出到 `source/releases/Atelier-0.1.0-macos-arm64-baseline/`（含 zip 与 SHA256SUMS）。
 - 真实接口联调脚本：`python3 scripts/live_api_check.py --model <模型ID>`（从本机 `com.atelier.mac` 的 `meta.json` 读取 provider，并从钥匙串读取 `provider:<id>` 密钥，不会打印密钥）。脚本执行被 `#[ignore]` 标记的 Rust 测试 `live_api_tests::live_provider_smoke`，直接驱动真实 Tauri `list_models` 与 `chat_stream` 命令和 `chat-stream` 事件通道。
-- 本次实测：已配置 OpenAI 兼容网关的 `/models` 返回 13 个模型（0.29s）；`chat_stream` 使用 `DeepSeek-V4.1-Flash` 收到 HTTP 200 `text/event-stream`，返回 `"PONG"`，usage 为 prompt 38 / completion 13 / total 51 tokens，正常触发 `done` 且无 `ABORT_MAP` 残留；`keychain_get` 读取一致。该网关不提供 `/embeddings`（`bge-m3`、`text-embedding-3-small` 返回 HTTP 404），外部向量联调需另配支持 Embedding 的服务。
+- 本次实测：已配置 OpenAI 兼容网关的 `/models` 返回 13 个模型；`chat_stream` 使用 `DeepSeek-V4.1-Flash` 收到 HTTP 200 `text/event-stream`，返回 `"PONG"`，正常触发 `done` 且无 `ABORT_MAP` 残留。安全加固版联调进一步使用原生异步 Tauri `keychain_set/get/delete` 命令创建临时账号完成完整密钥往返（原始字节一致、删除后为 `None`）并自动清理，全程约 10 秒完成。该网关不提供 `/embeddings`（`bge-m3`、`text-embedding-3-small` 返回 HTTP 404），外部向量联调需另配支持 Embedding 的服务。
+
+## 安全加固（CSP、扩展沙盒与原生钥匙串）
+
+- **CSP**（`tauri.conf.json`）：由 `csp: null` 改为白名单策略：`script-src 'self' 'wasm-unsafe-eval'`（无 `'unsafe-eval'`、`'unsafe-inline'` 或远程脚本源）、`object-src/frame-src/base-uri/frame-ancestors/form-action` 均为 `'none'`、`connect-src` 限定为 `'self'`、Tauri IPC 源、HTTPS 与本地开发 WebSocket；图片保留 `data:`/`blob:`/http(s) 以兼容自定义远程头像，并添加 `<meta name="referrer" content="no-referrer">`。
+- **扩展沙盒**：改为模块 Worker + `quickjs-emscripten-core`（仅打包单一 `@jitl/quickjs-wasmfile-release-sync` 变体，1 个约 503 KB 的 WASM + 约 53 KB Worker，主包基本不增重）。VM 无网络/DOM/宿主 API，内存上限 24 MB、栈 512 KB、CPU 中断预算加外层 Worker 兜底超时。新导入脚本默认权限降为 `["text"]`；未授权 `text` 不改原文，消息角色白名单化。新增 `tests/security-hardening.test.ts` 5 项专项测试。
+- **原生钥匙串**：macOS 下通过 `security-framework`（`SecItem*` API）实现异步 Tauri 命令（`spawn_blocking`），校验账号格式与密钥长度；移除 `Command::new("security")`，密钥不再进入子进程 argv。前端 `bridge.ts` 在浏览器预览回退中改用内存 `Map`，密钥不再写入 `localStorage`；启动读取单个 provider 钥匙串失败仅记录警告而不阻断整个初始化。
+- **真实 WebKit 验证**：`python3 scripts/verify_web_sandbox.py`（先 `npm run build:web`）用 `swiftc` 编译临时验证器启动 WKWebView，通过本地 HTTP 响应头下发与 Tauri 完全一致的 CSP。实测：主页面 `new Function` 抛 `EvalError`、无哈希内联脚本未执行、Worker 内 QuickJS WASM 正常返回结果且宿主全局 API 均为 `undefined`、死循环 **215 ms** 被中断、中断后下一脚本正常执行。日常使用需先安装 Xcode Command Line Tools（提供 `swiftc`）。
+- 加固后的干净打包使用新迭代标签输出：`sh scripts/package-release.sh hardened` → `source/releases/Atelier-0.1.0-macos-arm64-hardened/`（保留 `baseline` 基线包与顶层历史测试包，便于对照）。首次在新版 App 内访问旧版 CLI 写入的钥匙串条目时，macOS 可能弹一次钥匙串访问授权，确认“始终允许”即可。
+
+- **测试包整包签名**：发现默认 Tauri 未配置签名身份时只对二进制先签名再拷入 Resources，导致 `codesign --verify --deep --strict` 报资源签名不一致；已在 `bundle.macOS.signingIdentity` 显式配置 `"-"`（ad-hoc 整包签名），保留 `minimumSystemVersion: "10.15"`，并在 `package-release.sh` 加入打包前 `codesign --verify` 门禁。最终包严格签名校验、zip SHA-256 校验均通过。

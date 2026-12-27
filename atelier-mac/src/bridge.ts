@@ -64,7 +64,6 @@ interface StreamEventPayload {
 }
 
 const STORAGE_KEY = "atelier.mac.state";
-const SECRET_PREFIX = "atelier.mac.secret.";
 
 export function isTauri(): boolean {
   return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
@@ -206,25 +205,23 @@ export async function listModels(baseUrl: string, apiKey: string, protocol: Prov
   return invoke<string[]>("list_models", { request: { baseUrl, apiKey, protocol } });
 }
 
+// Browser-only dev fallback: keep secrets in page memory, never persist to localStorage.
+const devSecretStore = new Map<string, string>();
+
 export async function saveSecret(account: string, secret: string): Promise<void> {
   if (isTauri()) {
     await invoke("keychain_set", { account, secret });
     return;
   }
-  localStorage.setItem(SECRET_PREFIX + account, secret);
+  devSecretStore.set(account, secret);
 }
 
 export async function readSecret(account: string): Promise<string> {
   if (isTauri()) {
-    try {
-      const value = await invoke<string | null>("keychain_get", { account });
-      return value ?? "";
-    } catch (error) {
-      console.warn("[atelier] keychain_get failed", error);
-      return "";
-    }
+    const value = await invoke<string | null>("keychain_get", { account });
+    return value ?? "";
   }
-  return localStorage.getItem(SECRET_PREFIX + account) ?? "";
+  return devSecretStore.get(account) ?? "";
 }
 
 export async function deleteSecret(account: string): Promise<void> {
@@ -236,7 +233,7 @@ export async function deleteSecret(account: string): Promise<void> {
     }
     return;
   }
-  localStorage.removeItem(SECRET_PREFIX + account);
+  devSecretStore.delete(account);
 }
 
 interface StreamContext {

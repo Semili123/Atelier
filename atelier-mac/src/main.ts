@@ -394,8 +394,12 @@ async function init(): Promise<void> {
   const loaded: Record<string, string> = {};
   await Promise.all(
     state.providers.map(async (p) => {
-      const secret = await readSecret(secretAccount(p.id));
-      if (secret) loaded[p.id] = secret;
+      try {
+        const secret = await readSecret(secretAccount(p.id));
+        if (secret) loaded[p.id] = secret;
+      } catch (error) {
+        console.warn(`[atelier] keychain read skipped for provider ${p.id}`, error);
+      }
     }),
   );
   // v1 stored a single key under account "api_key"; adopt it for the first provider once.
