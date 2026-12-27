@@ -21,6 +21,11 @@
   - `tests/world-st.test.ts`（世界书匹配、深度合并、老式预设）
   - `tests/markdown-render.test.ts`（安全 Markdown 与 `{{original}}`）
   - `tests/export-card.test.ts`（导出防污染回归）
+  - `tests/step5-macros-diagnostics.test.ts`（条件宏、变量简写与触发诊断）
+  - `tests/step6-vector-ext.test.ts`（向量世界书、ST 正则往返与扩展权限过滤）
+  - `tests/step7-chat-ops.test.ts` / `tests/step7-e2e.test.ts`（ST 聊天记录、跨角色移动、全局搜索与群聊）
+  - `tests/dsh-alignment.test.ts`（剧情时间线检查点/回滚、迟到流丢弃与错误契约）
+- 当前基线（提交 `cbcc872`）自动测试结果：前端 205/205、Rust 31/31 通过。
 - 样本目录：`tests/st-samples/`
 
 ---
@@ -40,7 +45,7 @@
 | `post_history_instructions`（角色后置指令 PHI） | ✅ | 覆盖预设 `jailbreak` 条目（含深度注入位置）；无 `jailbreak` 条目时以深度 0 注入在历史之后；**不再误当作作者注**；不会重复注入 |
 | `mes_example` `<START>` 块 | ✅ | 按 `<START>`（不区分大小写）切分为完整示例块；未编辑时导出**原始 `mes_example` 字符串逐字节一致**；编辑后按 ST `<START>\n` 格式拼接 |
 | `alternate_greetings` | ✅ | 保留并导出；支持 `{{greeting::index}}` 取备选开场白 |
-| `group_only_greetings` | ✅ | 通过 `sourceData` 保留导出（群聊运行时尚未支持） |
+| `group_only_greetings` | ⚠️ | 通过 `sourceData` 原样保留并导出；群聊运行时尚不会自动选用为群聊开场白 |
 | 角色卡正则 `extensions.regex_scripts` | ✅ | 原样保留并参与对话的提示词/显示过滤 |
 | `extensions.world` 全局世界书绑定 | ✅ | 自动按名称关联已导入的全局世界书（`worldBooks` 同名书籍自动挂到 `card.worldBookIds`） |
 
@@ -58,8 +63,8 @@
 | 概率与重roll | ✅ | 预览固定结果；「重新生成」携带递增 `attempt` 重新掷骰，不会连续重roll同一结果 |
 | 分组、优先级、评分、概率、sticky/cooldown/delay | ✅ | 均有覆盖测试 |
 | 递归控制 `exclude_recursion` / `prevent_recursion` / `delay_until_recursion` | ✅ | 支持 |
-| `triggers` 生成类型过滤 | ⚠️ | 字段支持，当前发送类型传入 `normal` 与 `regenerate`（`quiet`/`continue`/`impersonate` 场景未细分） |
-| `vectorized` 真向量检索 | ❌ | 当前 `vectorized` 仍用词法相似度（未接 embedding 服务） |
+| `triggers` 生成类型过滤 | ⚠️ | 字段映射与编辑器已支持（`triggers` ↔ `generationTypes`）；当前生成链路只传入 `normal` 与 `regenerate`，`quiet`/`continue`/`impersonate` 尚未细分 |
+| `vectorized` 向量检索 | ⚠️ | 已接入向量召回与索引落盘：内置离线特征向量（默认）、Ollama `/api/embed`、OpenAI 兼容 `/embeddings` 三种来源，外部接口异常自动回退内置向量。内置向量是确定性特征哈希而非完整语义 embedding，跨同义词召回建议接语义模型 |
 
 ## 3. 提示词预设（Prompt Presets）
 
@@ -85,10 +90,11 @@
 | 时间 | ✅ | `time`（含 `{{time::UTC±N}}`）、`time_UTC±N` 系列、`date`、`weekday`、`isotime`、`isodate`、`datetimeformat`（moment 常用格式 token）、`timeDiff` |
 | 变量（本地会话 / 全局） | ✅ | `setvar`/`getvar`/`addvar`（数值相加、字符串拼接、数组追加）/`incvar`/`decvar`（返回新值）/`hasvar`/`varexists`/`deletevar`/`flushvar`/`setvarkey`/`getvarkey`；对应 `globalvar` 全套（`setglobalvar` 等、`addglobalvar`、`incglobalvar`、`decglobalvar`、`globalvarexists`、`deleteglobalvar`、`setglobalvarkey`） |
 
-**已知宏差异（⚠️）**：
+**条件宏与已知宏差异**：
+- `{{if 条件}}...{{else}}...{{/if}}` 已支持（第 5 步）：支持 `!` 取反、`.var` 会话变量简写、`$var` 全局变量简写、嵌套宏条件与嵌套 `if`，且未选中分支惰性跳过（其中的 `setvar` 等副作用不会执行）。
 - `{{original}}` 在单次 `expandMacros` 中替换一次（与 ST 相同），在提示词组装的 `main` 覆盖中生效。
-- `{{if}}` / `{{else}}` 条件宏、STScript 斜杠命令闭包属于 STScript 脚本运行时，当前不支持（会保留原文并给出诊断提示）。
-- 变量作用域中 `setvar` 写入会话变量（对应 ST 的 `ctx.variables.local` 在当前会话中的持久存储，本项目存于 `session.macroVariables.chat`），跨会话全局变量存 `global`。
+- **仍不支持 STScript 脚本运行时**：`/if`、`/setvar` 等斜杠命令管道、闭包与 `/` 脚本编排不在 `expandMacros` 中执行。应用内的「指令市场 / 快捷指令」支持直接发送、带输入发送、填入输入框及纯文本提示重写，是 Atelier 自有机制，不等同于 STScript。
+- 变量作用域中 `setvar` 写入会话变量（存于 `session.macroVariables.chat`），`$var` / `globalvar` 系列写入跨会话全局变量（`global`）。
 
 ## 5. 正则脚本（`regex_scripts`）
 
@@ -99,7 +105,7 @@
 | `promptOnly` / `markdownOnly` 作用范围 | ✅ | `promptOnly` 只作用于发给模型的文本；`markdownOnly` 只作用于界面显示；普通规则两边各自独立执行（与 ST 对最终提示词/显示的效果等价） |
 | 深度过滤 `minDepth`/`maxDepth` | ✅ | 按历史消息倒数深度（最后一条为 0）精确过滤 |
 | `trimStrings`、`{{match}}`、`$0`、`$1`、`$<name>` | ✅ | 与 ST `runRegexScript` 替换逻辑一致，替换结果再做宏展开 |
-| 作用位置覆盖 | ✅ | 用户消息（placement 1）、AI 输出（placement 2）、世界书内容（placement 5）；思考内容正则（6）与斜杠命令（3）未单独接入 |
+| 作用位置覆盖 | ⚠️ | 用户消息（placement 1）、AI 输出（placement 2）、世界书内容（placement 5）已接入；思考内容（6）与斜杠命令（3）未单独接入，但导入导出保留字段 |
 
 ## 6. 关于「酒馆助手」动态脚本 UI（安全边界说明）
 
@@ -116,9 +122,15 @@
 - **已生效**：卡自带的「去除变量更新」「对AI隐藏状态栏」等正则现在会正确清理提示词与显示文本中的 `<UpdateVariable>` 状态代码块；Markdown 代码块会作为代码正常展示（安全转义）。
 - **刻意不执行**：直接运行来自远程 CDN 的任意 `<script>` 等同于把外部远程代码放进本机客户端，当前版本不会执行这类远程脚本，也不运行第三方 JS 插件运行时。纯 HTML 状态栏代码如需内嵌展示，后续可在隔离沙盒 iframe（无 Tauri IPC 权限）中实现。
 
-## 7. 仍未覆盖的兼容项（后续步骤）
+## 7. 已在第 5–7 步补齐与仍未覆盖的兼容项
 
-- **聊天记录互通**：ST `.json` 聊天记录导入/导出、`swipes` 结构互通（第 7 步）。
-- **群聊与多角色**：群聊设置、`group_only_greetings` 运行时选用、`{{group}}` 成员列表（第 7 步）。
-- **向量记忆与外部向量库**：`vectorized` 世界书真 embedding、Vector Storage（第 6 步扩展）。
-- **STScript 与插件运行时**：`{{if}}` 条件宏、`/命令` 斜杠脚本、Tavern Helper JS API、酒馆第三方扩展完整 API。
+**已在第 5–7 步完成（原先规划项已落地）**：
+- 第 5 步：`{{if}}` / `{{else}}` 条件宏、`.var` / `$var` 简写、惰性分支求值、世界书触发诊断面板。
+- 第 6 步：`vectorized` 向量召回（内置 / Ollama / OpenAI 兼容 Embedding）与 `vectors/<namespace>.json` 索引落盘、ST 正则 JSON 导入导出、Atelier 自有受控扩展脚本钩子。
+- 第 7 步：ST `.json` / `.jsonl` 聊天记录（含 `swipes`、`swipe_id`、`chat_metadata`）导入导出、跨角色移动会话、全局消息搜索跳转、多角色群聊（轮流 / 点名 / 指定发言）与安全 HTML 渲染。
+
+**仍未覆盖（后续路线）**：
+- **STScript 与第三方插件运行时**：`/命令` 斜杠脚本与闭包、Tavern Helper JS API、酒馆第三方扩展完整 API。导入 GitHub ST 仓库时只提取正则与纯文字快捷回复。
+- **群聊专属开场与细粒度生成类型**：`group_only_greetings` 的运行时开场选用；世界书 `triggers` 中 `quiet` / `continue` / `impersonate` 的细分传入。
+- **正则剩余 placement**：斜杠命令（3）与思考内容（6）单独接入。
+- **动态状态栏卡片的富交互渲染**：依赖 Tavern Helper 远程脚本的卡片当前做安全降级（占位提示 + 导入警告）；无 Tauri IPC 权限的隔离 iframe 内嵌方案尚未实现。
