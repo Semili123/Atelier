@@ -1,0 +1,1574 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+use tauri::{Emitter, Manager};
+use tokio::sync::oneshot;
+
+mod storage;
+mod vectors;
+
+const KEYCHAIN_SERVICE: &str = "com.atelier.mac";
+
+/// Active generation streams, keyed by streamId. Sending on the channel
+/// cancels the corresponding request task.
+static ABORT_MAP: LazyLock<Mutex<HashMap<String, oneshot::Sender<()>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+// ---------------------------------------------------------------------------
+// Local state & keychain
+// ---------------------------------------------------------------------------
+
+fn app_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+#[tauri::command]
+fn load_state(app: tauri::AppHandle) -> Result<Value, String> {
+    storage::load_state_at(&app_dir(&app)?)
+}
+
+#[tauri::command]
+fn save_shard(app: tauri::AppHandle, shard: String, json: String) -> Result<bool, String> {
+    storage::write_shard_at(&app_dir(&app)?, &shard, &json)
+}
+
+#[tauri::command]
+fn delete_shard(app: tauri::AppHandle, shard: String) -> Result<(), String> {
+    storage::delete_shard_at(&app_dir(&app)?, &shard)
+}
+
+#[tauri::command]
+fn write_media(app: tauri::AppHandle, reference: String, bytes: Vec<u8>) -> Result<bool, String> {
+    storage::write_media_at(&app_dir(&app)?, &reference, &bytes)
+}
+
+#[tauri::command]
+fn read_media(app: tauri::AppHandle, reference: String) -> Result<String, String> {
+    storage::read_media_at(&app_dir(&app)?, &reference)
+}
+
+#[tauri::command]
+fn backup_state(app: tauri::AppHandle) -> Result<String, String> {
+    storage::backup_at(&app_dir(&app)?)
+}
+
+#[tauri::command]
+fn finish_migration(app: tauri::AppHandle) -> Result<(), String> {
+    storage::finish_migration_at(&app_dir(&app)?)
+}
+
+
+#[tauri::command]
+fn vector_upsert(app: tauri::AppHandle, namespace: String, items: Vec<vectors::VectorItem>) -> Result<usize, String> {
+    vectors::upsert_at(&app_dir(&app)?, &namespace, items)
+}
+
+#[tauri::command]
+fn vector_delete(app: tauri::AppHandle, namespace: String, keys: Vec<String>) -> Result<usize, String> {
+    vectors::delete_at(&app_dir(&app)?, &namespace, &keys)
+}
+
+#[tauri::command]
+fn vector_clear(app: tauri::AppHandle, namespace: String) -> Result<(), String> {
+    vectors::clear_at(&app_dir(&app)?, &namespace)
+}
+
+#[tauri::command]
+fn vector_list_keys(app: tauri::AppHandle, namespace: String) -> Result<Vec<String>, String> {
+    Ok(vectors::list_keys_at(&app_dir(&app)?, &namespace))
+}
+
+#[tauri::command]
+fn vector_search(app: tauri::AppHandle, namespace: String, query: Vec<f32>, top_k: usize) -> Result<Vec<vectors::VectorHit>, String> {
+    Ok(vectors::search_at(&app_dir(&app)?, &namespace, &query, top_k))
+}
+
+fn parse_openai_embeddings(value: &Value) -> Result<Vec<Vec<f32>>, String> {
+    let data = value.get("data").and_then(Value::as_array).ok_or_else(|| "Embedding 响应缺少 data 数组".to_string())?;
+    let mut rows: Vec<(usize, Vec<f32>)> = Vec::new();
+    for (i, row) in data.iter().enumerate() {
+        let index = row.get("index").and_then(Value::as_u64).unwrap_or(i as u64) as usize;
+        let emb = row.get("embedding").and_then(Value::as_array).ok_or_else(|| "Embedding data 项缺少 embedding".to_string())?
+            .iter().filter_map(Value::as_f64).map(|f| f as f32).collect::<Vec<f32>>();
+        if emb.is_empty() { return Err("Embedding 向量为空".into()); }
+        rows.push((index, emb));
+    }
+    rows.sort_by_key(|r| r.0);
+    Ok(rows.into_iter().map(|r| r.1).collect())
+}
+
+#[tauri::command]
+async fn embed_texts(protocol: String, base_url: String, api_key: Option<String>, model: String, input: Vec<String>) -> Result<Vec<Vec<f32>>, String> {
+    if input.is_empty() { return Ok(Vec::new()); }
+    let base = base_url.trim().trim_end_matches('/');
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().map_err(|e| e.to_string())?;
+    if protocol == "ollama" {
+        let resp = client.post(format!("{base}/api/embed"))
+            .json(&json!({ "model": model, "input": input }))
+            .send().await.map_err(|e| format!("无法连接 Ollama：{e}"))?;
+        if !resp.status().is_success() { return Err(format!("Ollama embedding 请求失败（HTTP {}）", resp.status().as_u16())); }
+        let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let embs = body.get("embeddings").and_then(Value::as_array).ok_or_else(|| "Ollama 响应缺少 embeddings".to_string())?;
+        let out: Vec<Vec<f32>> = embs.iter().filter_map(|e| e.as_array().map(|arr| arr.iter().filter_map(Value::as_f64).map(|f| f as f32).collect())).collect();
+        if out.len() != input.len() { return Err("Ollama 返回的向量数量与输入不一致".into()); }
+        return Ok(out);
+    }
+    let mut req = client.post(format!("{base}/embeddings"))
+        .header("Content-Type", "application/json")
+        .json(&json!({ "model": model, "input": input }));
+    if let Some(key) = api_key.as_ref().filter(|k| !k.is_empty()) { req = req.bearer_auth(key); }
+    let resp = req.send().await.map_err(|e| format!("Embedding 请求失败：{e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("Embedding 接口错误（HTTP {status}）：{}", &text[..text.len().min(200)]));
+    }
+    let value: Value = resp.json().await.map_err(|e| e.to_string())?;
+    parse_openai_embeddings(&value)
+}
+
+#[tauri::command]
+fn keychain_set(account: String, secret: String) -> Result<(), String> {
+    let _ = Command::new("security")
+        .args([
+            "delete-generic-password",
+            "-a",
+            &account,
+            "-s",
+            KEYCHAIN_SERVICE,
+        ])
+        .output();
+    let status = Command::new("security")
+        .args([
+            "add-generic-password",
+            "-a",
+            &account,
+            "-s",
+            KEYCHAIN_SERVICE,
+            "-w",
+            &secret,
+            "-U",
+        ])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("keychain_write_failed".to_string())
+    }
+}
+
+#[tauri::command]
+fn keychain_get(account: String) -> Result<Option<String>, String> {
+    let output = Command::new("security")
+        .args([
+            "find-generic-password",
+            "-a",
+            &account,
+            "-s",
+            KEYCHAIN_SERVICE,
+            "-w",
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok(if text.is_empty() { None } else { Some(text) })
+}
+
+#[tauri::command]
+fn keychain_delete(account: String) -> Result<(), String> {
+    let _ = Command::new("security")
+        .args([
+            "delete-generic-password",
+            "-a",
+            &account,
+            "-s",
+            KEYCHAIN_SERVICE,
+        ])
+        .output();
+    Ok(())
+}
+
+#[tauri::command]
+async fn save_card_file(name: String, bytes: Vec<u8>) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let script = r#"on run argv
+            set destination to choose file name with prompt "导出角色卡" default name (item 1 of argv)
+            return POSIX path of destination
+        end run"#;
+        let result = Command::new("osascript")
+            .arg("-e").arg(script).arg("--").arg(name)
+            .output().map_err(|e| e.to_string())?;
+        if !result.status.success() {
+            let error = String::from_utf8_lossy(&result.stderr);
+            if error.contains("-128") { return Ok(false); }
+            return Err("无法打开保存对话框".to_string());
+        }
+        let path = String::from_utf8_lossy(&result.stdout).trim().to_string();
+        if path.is_empty() { return Ok(false); }
+        fs::write(path, bytes).map_err(|e| e.to_string())?;
+        Ok(true)
+    }).await.map_err(|e| e.to_string())?
+}
+
+// ---------------------------------------------------------------------------
+// Streaming chat (OpenAI-compatible + Anthropic Messages)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ChatMessage {
+    role: String,
+    content: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatRequest {
+    stream_id: String,
+    #[serde(default)]
+    protocol: String,
+    base_url: String,
+    #[serde(default)]
+    api_key: String,
+    model: String,
+    messages: Vec<ChatMessage>,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+    top_k: Option<u32>,
+    frequency_penalty: Option<f64>,
+    presence_penalty: Option<f64>,
+    repetition_penalty: Option<f64>,
+    seed: Option<i64>,
+    stop_sequences: Option<Vec<String>>,
+    reasoning_mode: Option<String>,
+    reasoning_effort: Option<String>,
+    thinking_budget: Option<u32>,
+    max_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamEvent {
+    stream_id: String,
+    kind: String,
+    text: Option<String>,
+    message: Option<String>,
+    diagnostic: Option<Diagnostic>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Diagnostic {
+    kind: String,
+    url: Option<String>,
+    status: Option<u16>,
+    duration_ms: Option<u128>,
+    content_type: Option<String>,
+    error: Option<String>,
+    usage: Option<Value>,
+    request_body: Option<String>,
+}
+
+fn emit_diagnostic(app: &tauri::AppHandle, stream_id: &str, diagnostic: Diagnostic) {
+    let _ = app.emit("chat-stream", StreamEvent { stream_id: stream_id.to_string(), kind: "diagnostic".into(), text: None, message: None, diagnostic: Some(diagnostic) });
+}
+
+fn safe_url(raw: &str) -> String {
+    reqwest::Url::parse(raw).map(|mut url| {
+        url.set_query(None);
+        url.set_username("").ok();
+        url.set_password(None).ok();
+        url.to_string()
+    }).unwrap_or_else(|_| "invalid-url".into())
+}
+
+fn emit(
+    app: &tauri::AppHandle,
+    stream_id: &str,
+    kind: &str,
+    text: Option<String>,
+    message: Option<String>,
+) {
+    let _ = app.emit(
+        "chat-stream",
+        StreamEvent {
+            stream_id: stream_id.to_string(),
+            kind: kind.to_string(),
+            text,
+            message,
+            diagnostic: None,
+        },
+    );
+}
+
+fn normalize_protocol(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "anthropic" => "anthropic",
+        "ollama" => "ollama",
+        "kobold" => "kobold",
+        _ => "openai",
+    }
+}
+
+fn is_local_base(url: &str) -> bool {
+    let lower = url.to_lowercase();
+    lower.contains("localhost") || lower.contains("127.0.0.1")
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelsRequest {
+    base_url: String,
+    api_key: String,
+    protocol: String,
+}
+
+#[tauri::command]
+async fn list_models(request: ModelsRequest) -> Result<Vec<String>, String> {
+    let base = request.base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("请先填写 API 地址".into());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let protocol = normalize_protocol(&request.protocol);
+    if protocol == "kobold" {
+        return Ok(vec!["koboldcpp".to_string()]);
+    }
+    if protocol == "ollama" {
+        let response = client
+            .get(format!("{base}/api/tags"))
+            .send()
+            .await
+            .map_err(|e| format!("连接失败：{e}"))?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "获取 Ollama 模型失败（HTTP {}）",
+                response.status().as_u16()
+            ));
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|_| "Ollama 模型列表格式无法识别".to_string())?;
+        let models = body
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|m| m.get("name").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Ok(models);
+    }
+    let anthropic = protocol == "anthropic";
+    let mut models = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..20 {
+        let mut call = client.get(format!("{base}/models"));
+        if anthropic {
+            call = call.header("anthropic-version", "2023-06-01");
+            if !request.api_key.trim().is_empty() {
+                call = call.header("x-api-key", request.api_key.trim());
+            }
+            if let Some(after) = &cursor {
+                call = call.query(&[("after_id", after)]);
+            }
+        } else if !request.api_key.trim().is_empty() {
+            call = call.bearer_auth(request.api_key.trim());
+        }
+        let response = call.send().await.map_err(|e| format!("连接失败：{e}"))?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "获取模型失败（HTTP {}）",
+                response.status().as_u16()
+            ));
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|_| "模型列表格式无法识别".to_string())?;
+        let data = body
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "接口未返回 data 模型列表".to_string())?;
+        for item in data {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                if !id.trim().is_empty() && !models.iter().any(|m| m == id) {
+                    models.push(id.to_string());
+                }
+            }
+        }
+        if !anthropic || body.get("has_more").and_then(Value::as_bool) != Some(true) {
+            return Ok(models);
+        }
+        let next = body
+            .get("last_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if next.is_none() || next == cursor {
+            return Err("模型分页信息无效".into());
+        }
+        cursor = next;
+    }
+    Err("模型列表分页过多，请使用手动添加".into())
+}
+
+#[tauri::command]
+async fn chat_stream(app: tauri::AppHandle, request: ChatRequest) -> Result<(), String> {
+    if request.base_url.trim().is_empty() {
+        return Err("missing_base_url".into());
+    }
+    if request.model.trim().is_empty() {
+        return Err("missing_model".into());
+    }
+    if request.stream_id.trim().is_empty() {
+        return Err("missing_stream_id".into());
+    }
+    if request.api_key.trim().is_empty()
+        && !is_local_base(&request.base_url)
+        && normalize_protocol(&request.protocol) != "ollama"
+        && normalize_protocol(&request.protocol) != "kobold"
+    {
+        return Err("missing_api_key".into());
+    }
+
+    let protocol = normalize_protocol(&request.protocol);
+    let stream_id = request.stream_id.clone();
+    let (tx, rx) = oneshot::channel::<()>();
+    ABORT_MAP.lock().unwrap().insert(stream_id.clone(), tx);
+
+    tauri::async_runtime::spawn(async move {
+        run_stream(app, request, protocol, rx).await;
+        ABORT_MAP.lock().unwrap().remove(&stream_id);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn chat_abort(stream_id: String) {
+    if let Some(tx) = ABORT_MAP.lock().unwrap().remove(&stream_id) {
+        let _ = tx.send(());
+    }
+}
+
+async fn run_stream(
+    app: tauri::AppHandle,
+    request: ChatRequest,
+    protocol: &'static str,
+    mut cancel: oneshot::Receiver<()>,
+) {
+    let sid = request.stream_id.clone();
+    let base = request.base_url.trim().trim_end_matches('/').to_string();
+
+    let client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(300))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            emit(
+                &app,
+                &sid,
+                "error",
+                None,
+                Some(format!("无法创建 HTTP 客户端：{e}")),
+            );
+            return;
+        }
+    };
+
+    let (url, body) = match protocol {
+        "anthropic" => (format!("{base}/messages"), build_anthropic_body(&request)),
+        "ollama" => (format!("{base}/api/chat"), build_ollama_body(&request)),
+        "kobold" => (
+            format!("{base}/api/v1/generate"),
+            build_kobold_body(&request),
+        ),
+        _ => (
+            format!("{base}/chat/completions"),
+            build_openai_body(&request),
+        ),
+    };
+
+    let mut builder = client.post(&url).json(&body);
+    let key = request.api_key.trim();
+    if protocol == "anthropic" {
+        if !key.is_empty() {
+            builder = builder.header("x-api-key", key);
+        }
+        builder = builder.header("anthropic-version", "2023-06-01");
+    } else if !key.is_empty() {
+        builder = builder.bearer_auth(key);
+    }
+
+    let started = std::time::Instant::now();
+    emit_diagnostic(&app, &sid, Diagnostic { kind: "request".into(), url: Some(safe_url(&url)), status: None, duration_ms: None,
+        content_type: None, error: None, usage: None, request_body: Some(body.to_string()) });
+    let response = match builder.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let message = if e.is_timeout() {
+                "请求超时".to_string()
+            } else {
+                format!("无法连接上游：{e}")
+            };
+            emit(&app, &sid, "error", None, Some(message));
+            return;
+        }
+    };
+
+    let status = response.status();
+    if !status.is_success() {
+        let text = response.text().await.unwrap_or_default();
+        emit(
+            &app,
+            &sid,
+            "error",
+            None,
+            Some(format!(
+                "上游返回 HTTP {}：{}",
+                status.as_u16(),
+                summarize_error(&text)
+            )),
+        );
+        return;
+    }
+
+    let is_sse = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_lowercase().contains("text/event-stream"))
+        .unwrap_or(false);
+    emit_diagnostic(&app, &sid, Diagnostic { kind: "response".into(), url: Some(safe_url(&url)), status: Some(status.as_u16()),
+        duration_ms: Some(started.elapsed().as_millis()), content_type: response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string),
+        error: None, usage: None, request_body: None });
+
+    if protocol == "ollama" && !is_sse {
+        match pump_ollama(response, &sid, &mut cancel, &app).await {
+            StreamEnd::Aborted => emit(&app, &sid, "aborted", None, None),
+            StreamEnd::Failed(message) => emit(&app, &sid, "error", None, Some(message)),
+            StreamEnd::Done => emit(&app, &sid, "done", None, None),
+        }
+        return;
+    }
+
+    if !is_sse {
+        // Some gateways ignore stream=true and reply with one JSON document.
+        match response.text().await {
+            Ok(text) => match extract_full_text(protocol, &text) {
+                Ok(content) if !content.trim().is_empty() => {
+                    if let Some(usage) = serde_json::from_str::<Value>(&text).ok().and_then(|v| v.get("usage").cloned()) {
+                        emit_diagnostic(&app, &sid, Diagnostic { kind: "usage".into(), url: None, status: None, duration_ms: None,
+                            content_type: None, error: None, usage: Some(usage), request_body: None });
+                    }
+                    emit(&app, &sid, "delta", Some(content), None);
+                    emit(&app, &sid, "done", None, None);
+                }
+                Ok(_) => emit(&app, &sid, "error", None, Some("模型返回了空内容".into())),
+                Err(e) => emit(&app, &sid, "error", None, Some(e)),
+            },
+            Err(e) => emit(
+                &app,
+                &sid,
+                "error",
+                None,
+                Some(format!("读取响应失败：{e}")),
+            ),
+        }
+        return;
+    }
+
+    let mut on_event = |event: StreamEvent| {
+        let _ = app.emit("chat-stream", event);
+    };
+    match pump_sse(protocol, &sid, response, &mut cancel, &mut on_event).await {
+        StreamEnd::Aborted => emit(&app, &sid, "aborted", None, None),
+        StreamEnd::Failed(message) => emit(&app, &sid, "error", None, Some(message)),
+        StreamEnd::Done => emit(&app, &sid, "done", None, None),
+    }
+}
+
+enum StreamEnd {
+    Done,
+    Aborted,
+    Failed(String),
+}
+
+async fn pump_ollama(
+    mut response: reqwest::Response,
+    sid: &str,
+    cancel: &mut oneshot::Receiver<()>,
+    app: &tauri::AppHandle,
+) -> StreamEnd {
+    let mut buffer = String::new();
+    loop {
+        let chunk = tokio::select! {
+            _ = &mut *cancel => return StreamEnd::Aborted,
+            result = response.chunk() => result,
+        };
+        let Some(bytes) = (match chunk {
+            Ok(value) => value,
+            Err(error) => return StreamEnd::Failed(format!("读取 Ollama 流失败：{error}")),
+        }) else {
+            break;
+        };
+        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(index) = buffer.find('\n') {
+            let line = buffer[..index].trim().to_string();
+            buffer.drain(..=index);
+            if line.is_empty() {
+                continue;
+            }
+            let value: Value = match serde_json::from_str(&line) {
+                Ok(value) => value,
+                Err(error) => return StreamEnd::Failed(format!("无法解析 Ollama 流：{error}")),
+            };
+            if let Some(error) = value.get("error").and_then(Value::as_str) {
+                return StreamEnd::Failed(error.to_string());
+            }
+            if let Some(text) = value.pointer("/message/content").and_then(Value::as_str) {
+                if !text.is_empty() {
+                    emit(app, sid, "delta", Some(text.to_string()), None);
+                }
+            }
+            if value.get("done").and_then(Value::as_bool) == Some(true) {
+                emit_diagnostic(app, sid, Diagnostic { kind: "usage".into(), url: None, status: None, duration_ms: None,
+                    content_type: None, error: None, usage: Some(value.clone()), request_body: None });
+                return StreamEnd::Done;
+            }
+        }
+    }
+    if !buffer.trim().is_empty() {
+        let value: Value = match serde_json::from_str(buffer.trim()) {
+            Ok(value) => value,
+            Err(error) => return StreamEnd::Failed(format!("无法解析 Ollama 尾部：{error}")),
+        };
+        if let Some(text) = value.pointer("/message/content").and_then(Value::as_str) {
+            if !text.is_empty() {
+                emit(app, sid, "delta", Some(text.to_string()), None);
+            }
+        }
+    }
+    StreamEnd::Done
+}
+
+fn stream_event(
+    stream_id: &str,
+    kind: &str,
+    text: Option<String>,
+    message: Option<String>,
+) -> StreamEvent {
+    StreamEvent {
+        stream_id: stream_id.to_string(),
+        kind: kind.to_string(),
+        text,
+        message,
+        diagnostic: None,
+    }
+}
+
+fn merge_usage(current: &mut Option<Value>, incoming: &Value) {
+    let target = current.get_or_insert_with(|| json!({}));
+    for (from, to) in [("input_tokens", "prompt_tokens"), ("output_tokens", "completion_tokens"), ("prompt_eval_count", "prompt_tokens"), ("eval_count", "completion_tokens"), ("prompt_tokens", "prompt_tokens"), ("completion_tokens", "completion_tokens"), ("total_tokens", "total_tokens")] {
+        if let Some(number) = incoming.get(from).and_then(Value::as_u64) { target[to] = json!(number); }
+    }
+    let input = target.get("prompt_tokens").and_then(Value::as_u64);
+    let output = target.get("completion_tokens").and_then(Value::as_u64);
+    if let (Some(input), Some(output)) = (input, output) { target["total_tokens"] = json!(input + output); }
+}
+
+/// Reads an SSE response body chunk by chunk until it finishes, fails, or
+/// `cancel` fires. Emits one event per content delta through `on_event`.
+async fn pump_sse<F: FnMut(StreamEvent)>(
+    protocol: &'static str,
+    sid: &str,
+    mut response: reqwest::Response,
+    cancel: &mut oneshot::Receiver<()>,
+    on_event: &mut F,
+) -> StreamEnd {
+    let mut buf = String::new();
+    let mut event_name: Option<String> = None;
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut acc = String::new();
+    let mut done = false;
+    let mut aborted = false;
+    let mut failed: Option<String> = None;
+    let mut usage: Option<Value> = None;
+    'outer: loop {
+        tokio::select! {
+            _ = &mut *cancel => {
+                aborted = true;
+                break;
+            }
+            chunk = response.chunk() => {
+                match chunk {
+                    Ok(None) => break,
+                    Ok(Some(bytes)) => {
+                        buf.push_str(&String::from_utf8_lossy(&bytes));
+                        while let Some(pos) = buf.find('\n') {
+                            let mut line = buf[..pos].to_string();
+                            buf.drain(..=pos);
+                            if line.ends_with('\r') {
+                                line.pop();
+                            }
+                            if line.is_empty() {
+                                let data = data_lines.join("\n");
+                                if let Ok(value) = serde_json::from_str::<Value>(&data) {
+                                    if let Some(u) = value.get("usage") { merge_usage(&mut usage, u); }
+                                    if value.get("type").and_then(Value::as_str) == Some("message_start") {
+                                        if let Some(u) = value.pointer("/message/usage") { merge_usage(&mut usage, u); }
+                                    }
+                                }
+                                if let Some(outcome) =
+                                    dispatch_sse(protocol, event_name.take().as_deref(), &data_lines, &mut acc)
+                                {
+                                    data_lines.clear();
+                                    match outcome {
+                                        SseOutcome::Continue => {}
+                                        SseOutcome::Delta(text) => {
+                                            on_event(stream_event(sid, "delta", Some(text), None));
+                                        }
+                                        SseOutcome::Done => {
+                                            done = true;
+                                            break 'outer;
+                                        }
+                                        SseOutcome::Error(message) => {
+                                            failed = Some(message);
+                                            break 'outer;
+                                        }
+                                    }
+                                } else {
+                                    data_lines.clear();
+                                }
+                                continue;
+                            }
+                            if let Some(rest) = line.strip_prefix("event:") {
+                                event_name = Some(rest.trim().to_string());
+                            } else if let Some(rest) = line.strip_prefix("data:") {
+                                data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        failed = Some(format!("读取流失败：{e}"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Flush an unterminated trailing event (stream ended without a blank line).
+    if !aborted && !done && failed.is_none() && !data_lines.is_empty() {
+        if let Some(outcome) = dispatch_sse(
+            protocol,
+            event_name.take().as_deref(),
+            &data_lines,
+            &mut acc,
+        ) {
+            match outcome {
+                SseOutcome::Delta(text) => on_event(stream_event(sid, "delta", Some(text), None)),
+                SseOutcome::Done => done = true,
+                SseOutcome::Error(message) => failed = Some(message),
+                SseOutcome::Continue => {}
+            }
+        }
+    }
+    let _ = (acc, done);
+    if let Some(usage) = usage {
+        on_event(StreamEvent { stream_id: sid.to_string(), kind: "diagnostic".into(), text: None, message: None,
+            diagnostic: Some(Diagnostic { kind: "usage".into(), url: None, status: None, duration_ms: None,
+                content_type: None, error: None, usage: Some(usage), request_body: None }) });
+    }
+
+    if aborted {
+        StreamEnd::Aborted
+    } else if let Some(message) = failed {
+        StreamEnd::Failed(message)
+    } else {
+        StreamEnd::Done
+    }
+}
+
+enum SseOutcome {
+    Continue,
+    Delta(String),
+    Done,
+    Error(String),
+}
+
+/// Consumes one SSE event block (the data lines between two blank lines).
+fn dispatch_sse(
+    protocol: &str,
+    event: Option<&str>,
+    data_lines: &[String],
+    acc: &mut String,
+) -> Option<SseOutcome> {
+    if data_lines.is_empty() {
+        return None;
+    }
+    let data = data_lines.join("\n");
+    let trimmed = data.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "[DONE]" {
+        return Some(SseOutcome::Done);
+    }
+    let value: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(_) => return Some(SseOutcome::Continue),
+    };
+
+    if protocol == "anthropic" {
+        let kind = event
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                value
+                    .get("type")
+                    .and_then(|t| t.as_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_default();
+        match kind.as_str() {
+            "content_block_delta" => {
+                let text = value
+                    .pointer("/delta/text")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("");
+                if text.is_empty() {
+                    Some(SseOutcome::Continue)
+                } else {
+                    acc.push_str(text);
+                    Some(SseOutcome::Delta(text.to_string()))
+                }
+            }
+            "content_block_start" => {
+                let text = value
+                    .pointer("/content_block/text")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("");
+                if text.is_empty() {
+                    Some(SseOutcome::Continue)
+                } else {
+                    acc.push_str(text);
+                    Some(SseOutcome::Delta(text.to_string()))
+                }
+            }
+            "message_stop" => Some(SseOutcome::Done),
+            "error" => {
+                let msg = value
+                    .pointer("/error/message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("上游返回错误事件");
+                Some(SseOutcome::Error(msg.to_string()))
+            }
+            _ => Some(SseOutcome::Continue),
+        }
+    } else if protocol == "ollama" {
+        let text = value
+            .pointer("/message/content")
+            .and_then(|c| c.as_str())
+            .unwrap_or("");
+        if text.is_empty() {
+            Some(SseOutcome::Continue)
+        } else {
+            acc.push_str(text);
+            Some(SseOutcome::Delta(text.to_string()))
+        }
+    } else {
+        let has_error = value.get("error").map(|e| !e.is_null()).unwrap_or(false);
+        if value.get("type").and_then(|t| t.as_str()) == Some("error") || has_error {
+            let msg = value
+                .pointer("/error/message")
+                .and_then(|m| m.as_str())
+                .or_else(|| value.get("message").and_then(|m| m.as_str()))
+                .unwrap_or("上游返回错误");
+            return Some(SseOutcome::Error(msg.to_string()));
+        }
+        let text = value
+            .pointer("/choices/0/delta/content")
+            .and_then(|c| c.as_str())
+            .unwrap_or("");
+        if text.is_empty() {
+            // Role-only or finish_reason chunks: wait for [DONE] / stream end.
+            Some(SseOutcome::Continue)
+        } else {
+            acc.push_str(text);
+            Some(SseOutcome::Delta(text.to_string()))
+        }
+    }
+}
+
+fn build_openai_body(req: &ChatRequest) -> Value {
+    let messages: Vec<Value> = req
+        .messages
+        .iter()
+        .map(|m| json!({ "role": m.role, "content": m.content }))
+        .collect();
+    let mut body = json!({
+        "model": req.model.trim(),
+        "messages": messages,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
+    let reasoning = req.reasoning_mode.as_deref();
+    if reasoning == Some("effort") {
+        if let Some(effort) = &req.reasoning_effort {
+            body["reasoning_effort"] = json!(effort);
+        }
+    } else if reasoning == Some("thinking") {
+        body["thinking"] = json!({ "type": "enabled" });
+    }
+    if reasoning.is_none() {
+        if let Some(t) = req.temperature {
+            body["temperature"] = json!(t);
+        }
+        if let Some(p) = req.top_p {
+            body["top_p"] = json!(p);
+        }
+        if let Some(p) = req.frequency_penalty {
+            body["frequency_penalty"] = json!(p);
+        }
+        if let Some(p) = req.presence_penalty {
+            body["presence_penalty"] = json!(p);
+        }
+        if let Some(k) = req.top_k {
+            body["top_k"] = json!(k);
+        }
+        if let Some(p) = req.repetition_penalty {
+            body["repetition_penalty"] = json!(p);
+        }
+        if let Some(seed) = req.seed {
+            body["seed"] = json!(seed);
+        }
+        if let Some(stop) = &req.stop_sequences {
+            body["stop"] = json!(stop);
+        }
+    }
+    if let Some(m) = req.max_tokens {
+        if reasoning == Some("effort") {
+            body["max_completion_tokens"] = json!(m);
+        } else {
+            body["max_tokens"] = json!(m);
+        }
+    }
+    body
+}
+
+fn build_ollama_body(req: &ChatRequest) -> Value {
+    let messages: Vec<Value> = req
+        .messages
+        .iter()
+        .map(|m| json!({"role": m.role, "content": m.content}))
+        .collect();
+    let mut options = json!({});
+    if let Some(t) = req.temperature {
+        options["temperature"] = json!(t);
+    }
+    if let Some(p) = req.top_p {
+        options["top_p"] = json!(p);
+    }
+    if let Some(k) = req.top_k {
+        options["top_k"] = json!(k);
+    }
+    if let Some(n) = req.max_tokens {
+        options["num_predict"] = json!(n);
+    }
+    if let Some(p) = req.repetition_penalty {
+        options["repeat_penalty"] = json!(p);
+    }
+    if let Some(seed) = req.seed {
+        options["seed"] = json!(seed);
+    }
+    if let Some(stop) = &req.stop_sequences {
+        options["stop"] = json!(stop);
+    }
+    json!({ "model": req.model.trim(), "messages": messages, "stream": true, "options": options })
+}
+
+fn build_kobold_body(req: &ChatRequest) -> Value {
+    let prompt = req
+        .messages
+        .iter()
+        .map(|m| format!("{}: {}", m.role, m.content))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut body = json!({ "prompt": prompt, "max_context_length": 4096, "max_length": req.max_tokens.unwrap_or(2048), "quiet": true, "stop_sequence": req.stop_sequences.clone().unwrap_or_default() });
+    if let Some(t) = req.temperature {
+        body["temperature"] = json!(t);
+    }
+    if let Some(p) = req.top_p {
+        body["top_p"] = json!(p);
+    }
+    if let Some(k) = req.top_k {
+        body["top_k"] = json!(k);
+    }
+    if let Some(p) = req.repetition_penalty {
+        body["rep_pen"] = json!(p);
+    }
+    if let Some(seed) = req.seed {
+        body["seed"] = json!(seed);
+    }
+    body
+}
+
+fn build_anthropic_body(req: &ChatRequest) -> Value {
+    let (system, messages) = split_anthropic_messages(&req.messages);
+    let mut body = json!({
+        "model": req.model.trim(),
+        "max_tokens": req.max_tokens.unwrap_or(2048),
+        "messages": messages,
+        "stream": true,
+    });
+    if !system.is_empty() {
+        body["system"] = json!(system);
+    }
+    if req.reasoning_mode.as_deref() == Some("anthropic") {
+        let budget = req.thinking_budget.unwrap_or(4096).max(1024);
+        body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+        body["max_tokens"] = json!(req.max_tokens.unwrap_or(8192).max(budget + 1024));
+    } else {
+        if let Some(t) = req.temperature {
+            body["temperature"] = json!(t.clamp(0.0, 1.0));
+        }
+        if let Some(p) = req.top_p {
+            body["top_p"] = json!(p);
+        }
+        if let Some(k) = req.top_k {
+            body["top_k"] = json!(k);
+        }
+    }
+    if let Some(stop) = &req.stop_sequences {
+        body["stop_sequences"] = json!(stop);
+    }
+    body
+}
+
+    // Anthropic permits a single top-level system prompt; leading system
+    // messages move there, while depth instructions retain their position.
+fn split_anthropic_messages(messages: &[ChatMessage]) -> (String, Vec<Value>) {
+    let mut system = String::new();
+    let mut merged: Vec<(String, String)> = Vec::new();
+    // Leading system messages belong in Anthropic's system field. In-chat
+    // instructions remain at their requested depth, wrapped as a user turn.
+    let mut in_history = false;
+    for m in messages {
+        let text = m.content.trim();
+        if text.is_empty() { continue; }
+        let role = m.role.as_str();
+        if (role == "system" || role == "developer") && !in_history {
+            if !system.is_empty() { system.push_str("\n\n"); }
+            system.push_str(text);
+            continue;
+        }
+        in_history = true;
+        let norm = if role == "assistant" { "assistant" } else { "user" };
+        let content = if role == "system" || role == "developer" {
+            format!("[System prompt]\n{text}")
+        } else { text.to_string() };
+        if let Some(last) = merged.last_mut() {
+            if last.0 == norm {
+                last.1.push_str("\n\n");
+                last.1.push_str(&content);
+                continue;
+            }
+        }
+        merged.push((norm.to_string(), content));
+    }
+    if merged
+        .first()
+        .map(|(r, _)| r == "assistant")
+        .unwrap_or(false)
+    {
+        merged.insert(0, ("user".to_string(), "（对话开始）".to_string()));
+    }
+    let messages = merged
+        .into_iter()
+        .map(|(role, content)| json!({ "role": role, "content": content }))
+        .collect();
+    (system, messages)
+}
+
+fn extract_full_text(protocol: &str, body: &str) -> Result<String, String> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|_| format!("无法解析响应：{}", summarize_error(body)))?;
+    if let Some(err) = value.get("error").filter(|e| !e.is_null()) {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| err.to_string());
+        return Err(format!(
+            "上游返回错误：{}",
+            msg.chars().take(300).collect::<String>()
+        ));
+    }
+    if protocol == "ollama" {
+        return Ok(value
+            .pointer("/message/content")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string());
+    }
+    if protocol == "kobold" {
+        return Ok(value
+            .pointer("/results/0/text")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string());
+    }
+    if protocol == "anthropic" {
+        let mut out = String::new();
+        if let Some(items) = value.get("content").and_then(|c| c.as_array()) {
+            for item in items {
+                if item.get("type").and_then(|t| t.as_str()) == Some("text") {
+                    if let Some(t) = item.get("text").and_then(|t| t.as_str()) {
+                        out.push_str(t);
+                    }
+                }
+            }
+        }
+        return Ok(out);
+    }
+    Ok(value
+        .pointer("/choices/0/message/content")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .to_string())
+}
+
+fn summarize_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "空响应".to_string();
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        let msg = v
+            .pointer("/error/message")
+            .and_then(|m| m.as_str())
+            .or_else(|| v.get("message").and_then(|m| m.as_str()))
+            .or_else(|| v.get("detail").and_then(|m| m.as_str()))
+            .or_else(|| v.pointer("/error/msg").and_then(|m| m.as_str()));
+        if let Some(m) = msg {
+            return m.chars().take(300).collect();
+        }
+    }
+    trimmed.chars().take(300).collect()
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            load_state,
+            save_shard,
+            delete_shard,
+            write_media,
+            read_media,
+            backup_state,
+            finish_migration,
+            vector_upsert,
+            vector_delete,
+            vector_clear,
+            vector_list_keys,
+            vector_search,
+            embed_texts,
+            save_card_file,
+            keychain_set,
+            keychain_get,
+            keychain_delete,
+            list_models,
+            chat_stream,
+            chat_abort
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Atelier");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn merges_provider_usage_without_losing_input_tokens() {
+        let mut usage = None;
+        super::merge_usage(&mut usage, &serde_json::json!({"input_tokens": 123}));
+        super::merge_usage(&mut usage, &serde_json::json!({"output_tokens": 45}));
+        assert_eq!(usage.unwrap(), serde_json::json!({"prompt_tokens": 123, "completion_tokens": 45, "total_tokens": 168}));
+        let mut ollama = None;
+        super::merge_usage(&mut ollama, &serde_json::json!({"prompt_eval_count": 12, "eval_count": 8}));
+        assert_eq!(ollama.unwrap()["total_tokens"], 20);
+    }
+
+    use super::*;
+
+    fn msg(role: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+        }
+    }
+
+    /// Minimal loopback SSE server: writes `head` + `first`, then optionally
+    /// waits `delay` before writing the remaining bytes and closing.
+    async fn spawn_sse_server(
+        body: &'static str,
+        split: usize,
+        delay: Duration,
+    ) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 2048];
+            let _ = socket.read(&mut req_buf).await;
+            let head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(body[..split].as_bytes()).await;
+            let _ = socket.flush().await;
+            tokio::time::sleep(delay).await;
+            let _ = socket.write_all(body[split..].as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+        addr
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pump_stream_delivers_deltas_across_chunks_and_finishes() {
+        let body: &'static str = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"雨\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"还在下\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        // Split inside the first JSON line (pure ASCII prefix) to exercise buffering.
+        let addr = spawn_sse_server(body, 20, Duration::from_millis(30)).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(format!("http://{addr}/chat/completions"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let (_tx, mut rx) = oneshot::channel::<()>();
+        let mut events: Vec<StreamEvent> = Vec::new();
+        let mut on_event = |ev: StreamEvent| events.push(ev);
+        let end = pump_sse("openai", "s1", response, &mut rx, &mut on_event).await;
+        assert!(matches!(end, StreamEnd::Done));
+        let texts: Vec<String> = events.iter().filter_map(|e| e.text.clone()).collect();
+        assert_eq!(texts, vec!["雨".to_string(), "还在下".to_string()]);
+        assert!(events
+            .iter()
+            .all(|e| e.kind == "delta" && e.stream_id == "s1"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pump_stream_stops_when_aborted() {
+        let body: &'static str = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"第一段\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"第二段\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let split = body.find("第二段").unwrap();
+        let addr = spawn_sse_server(body, split, Duration::from_secs(3)).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(format!("http://{addr}/chat/completions"))
+            .send()
+            .await
+            .unwrap();
+        let (tx, mut rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = tx.send(());
+        });
+        let mut events: Vec<StreamEvent> = Vec::new();
+        let mut on_event = |ev: StreamEvent| events.push(ev);
+        let started = std::time::Instant::now();
+        let end = pump_sse("openai", "s2", response, &mut rx, &mut on_event).await;
+        assert!(matches!(end, StreamEnd::Aborted));
+        // Abort must not wait for the slow server tail.
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let texts: Vec<String> = events.iter().filter_map(|e| e.text.clone()).collect();
+        assert_eq!(texts, vec!["第一段".to_string()]);
+    }
+
+    #[test]
+    fn openai_stream_splits_deltas_and_done() {
+        let mut acc = String::new();
+        let lines = vec![r#"{"choices":[{"delta":{"role":"assistant"}}]}"#.to_string()];
+        assert!(matches!(
+            dispatch_sse("openai", None, &lines, &mut acc),
+            Some(SseOutcome::Continue)
+        ));
+        let lines = vec![r#"{"choices":[{"delta":{"content":"雨"}}]}"#.to_string()];
+        match dispatch_sse("openai", None, &lines, &mut acc) {
+            Some(SseOutcome::Delta(t)) => assert_eq!(t, "雨"),
+            _ => panic!("expected delta"),
+        }
+        let lines = vec![r#"{"choices":[{"delta":{"content":"还在下"}}]}"#.to_string()];
+        match dispatch_sse("openai", None, &lines, &mut acc) {
+            Some(SseOutcome::Delta(t)) => assert_eq!(t, "还在下"),
+            _ => panic!("expected delta"),
+        }
+        assert_eq!(acc, "雨还在下");
+        let lines = vec!["[DONE]".to_string()];
+        assert!(matches!(
+            dispatch_sse("openai", None, &lines, &mut acc),
+            Some(SseOutcome::Done)
+        ));
+    }
+
+    #[test]
+    fn openai_inline_error_is_reported() {
+        let mut acc = String::new();
+        let lines = vec![r#"{"error":{"message":"invalid api key"}}"#.to_string()];
+        match dispatch_sse("openai", None, &lines, &mut acc) {
+            Some(SseOutcome::Error(m)) => assert!(m.contains("invalid api key")),
+            _ => panic!("expected error"),
+        }
+    }
+
+    #[test]
+    fn anthropic_stream_handles_text_and_stop() {
+        let mut acc = String::new();
+        let start = vec![
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"纸"}}"#
+                .to_string(),
+        ];
+        match dispatch_sse("anthropic", Some("content_block_delta"), &start, &mut acc) {
+            Some(SseOutcome::Delta(t)) => assert_eq!(t, "纸"),
+            _ => panic!("expected delta"),
+        }
+        let delta = vec![
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"边起毛"}}"#
+                .to_string(),
+        ];
+        match dispatch_sse("anthropic", None, &delta, &mut acc) {
+            Some(SseOutcome::Delta(t)) => assert_eq!(t, "边起毛"),
+            _ => panic!("expected delta"),
+        }
+        assert_eq!(acc, "纸边起毛");
+        let stop = vec![r#"{"type":"message_stop"}"#.to_string()];
+        assert!(matches!(
+            dispatch_sse("anthropic", Some("message_stop"), &stop, &mut acc),
+            Some(SseOutcome::Done)
+        ));
+        let err = vec![
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#
+                .to_string(),
+        ];
+        match dispatch_sse("anthropic", Some("error"), &err, &mut acc) {
+            Some(SseOutcome::Error(m)) => assert_eq!(m, "Overloaded"),
+            _ => panic!("expected error"),
+        }
+    }
+
+    #[test]
+    fn anthropic_messages_hoist_system_and_alternate() {
+        let input = vec![
+            msg("system", "系统提示"),
+            msg("assistant", "开场白"),
+            msg("user", "你好"),
+            msg("user", "在吗"),
+        ];
+        let (system, messages) = split_anthropic_messages(&input);
+        assert_eq!(system, "系统提示");
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|m| m.get("role").unwrap().as_str().unwrap())
+            .collect();
+        assert_eq!(roles, vec!["user", "assistant", "user"]);
+        assert_eq!(
+            messages[2].get("content").unwrap().as_str().unwrap(),
+            "你好\n\n在吗"
+        );
+        let (system, messages) = split_anthropic_messages(&[
+            msg("system", "顶部"), msg("user", "第一条"), msg("system", "深度指令"), msg("user", "第二条"),
+        ]);
+        assert_eq!(system, "顶部");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["content"].as_str().unwrap(), "第一条\n\n[System prompt]\n深度指令\n\n第二条");
+    }
+
+    #[test]
+    fn non_stream_json_fallback() {
+        let openai = r#"{"choices":[{"message":{"role":"assistant","content":"整段回复"}}]}"#;
+        assert_eq!(extract_full_text("openai", openai).unwrap(), "整段回复");
+        let anthropic =
+            r#"{"content":[{"type":"text","text":"第一段"},{"type":"text","text":"第二段"}]}"#;
+        assert_eq!(
+            extract_full_text("anthropic", anthropic).unwrap(),
+            "第一段第二段"
+        );
+        let err = r#"{"error":{"message":"rate limited"}}"#;
+        assert!(extract_full_text("openai", err)
+            .unwrap_err()
+            .contains("rate limited"));
+    }
+
+    #[test]
+    fn ollama_stream_and_body_are_supported() {
+        let mut acc = String::new();
+        let line = vec![r#"{"message":{"content":"你好"},"done":false}"#.to_string()];
+        match dispatch_sse("ollama", None, &line, &mut acc) {
+            Some(SseOutcome::Delta(text)) => assert_eq!(text, "你好"),
+            _ => panic!("expected Ollama delta"),
+        }
+        let req = ChatRequest {
+            stream_id: "s".into(),
+            protocol: "ollama".into(),
+            base_url: "http://127.0.0.1:11434".into(),
+            api_key: String::new(),
+            model: "qwen2.5".into(),
+            messages: vec![msg("user", "hi")],
+            temperature: Some(0.7),
+            top_p: Some(0.9),
+            top_k: Some(40),
+            frequency_penalty: None,
+            presence_penalty: None,
+            repetition_penalty: None,
+            seed: None,
+            stop_sequences: None,
+            reasoning_mode: None,
+            reasoning_effort: None,
+            thinking_budget: None,
+            max_tokens: Some(128),
+        };
+        let body = build_ollama_body(&req);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["options"]["num_predict"], 128);
+    }
+
+    #[test]
+    fn request_bodies_follow_protocols() {
+        let req = ChatRequest {
+            stream_id: "s1".into(),
+            protocol: "anthropic".into(),
+            base_url: "https://api.anthropic.com/v1".into(),
+            api_key: "k".into(),
+            model: "claude-sonnet-4-5".into(),
+            messages: vec![msg("system", "sys"), msg("user", "hi")],
+            temperature: Some(1.4),
+            top_p: Some(0.9),
+            top_k: Some(40),
+            frequency_penalty: Some(0.2),
+            presence_penalty: Some(0.1),
+            repetition_penalty: None,
+            seed: None,
+            stop_sequences: None,
+            reasoning_mode: None,
+            reasoning_effort: None,
+            thinking_budget: None,
+            max_tokens: None,
+        };
+        let body = build_anthropic_body(&req);
+        assert_eq!(body["max_tokens"], 2048);
+        assert_eq!(body["temperature"], 1.0);
+        assert_eq!(body["system"], "sys");
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["top_p"], 0.9);
+        assert_eq!(body["top_k"], 40);
+        assert!(body.get("frequency_penalty").is_none());
+
+        let openai = build_openai_body(&req);
+        assert_eq!(openai["stream"], true);
+    assert_eq!(openai["stream_options"]["include_usage"], true);
+        assert_eq!(openai["model"], "claude-sonnet-4-5");
+        assert_eq!(openai["temperature"], 1.4);
+        assert_eq!(openai["top_p"], 0.9);
+        assert_eq!(openai["frequency_penalty"], 0.2);
+        assert_eq!(openai["presence_penalty"], 0.1);
+        assert_eq!(openai["top_k"], 40);
+        let mut thinking = req.clone();
+        thinking.reasoning_mode = Some("effort".into());
+        thinking.reasoning_effort = Some("high".into());
+        thinking.max_tokens = Some(2048);
+        let effort = build_openai_body(&thinking);
+        assert_eq!(effort["reasoning_effort"], "high");
+        assert_eq!(effort["max_completion_tokens"], 2048);
+        assert!(effort.get("temperature").is_none());
+        thinking.reasoning_mode = Some("thinking".into());
+        assert_eq!(build_openai_body(&thinking)["thinking"]["type"], "enabled");
+        thinking.reasoning_mode = Some("anthropic".into());
+        thinking.thinking_budget = Some(4096);
+        let anthropic = build_anthropic_body(&thinking);
+        assert_eq!(anthropic["thinking"]["budget_tokens"], 4096);
+        assert_eq!(anthropic["max_tokens"], 5120);
+        assert!(anthropic.get("temperature").is_none());
+        assert_eq!(openai["messages"].as_array().unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod sampler_passthrough_tests {
+    use super::*;
+    fn base_req() -> ChatRequest {
+        ChatRequest {
+            stream_id: "s".into(), protocol: "ollama".into(), base_url: "http://localhost:11434".into(),
+            api_key: String::new(), model: "m".into(),
+            messages: vec![ChatMessage { role: "user".into(), content: "你好".into() }],
+            temperature: Some(0.7), top_p: Some(0.9), top_k: Some(40),
+            frequency_penalty: Some(0.3), presence_penalty: Some(0.2), repetition_penalty: Some(1.1),
+            seed: Some(7), stop_sequences: Some(vec!["###".into()]),
+            reasoning_mode: None, reasoning_effort: None, thinking_budget: None, max_tokens: Some(512),
+        }
+    }
+
+    #[test]
+    fn ollama_passes_repetition_seed_and_stop() {
+        let body = build_ollama_body(&base_req());
+        assert_eq!(body["options"]["repeat_penalty"], json!(1.1));
+        assert_eq!(body["options"]["seed"], json!(7));
+        assert_eq!(body["options"]["stop"], json!(["###"]));
+    }
+
+    #[test]
+    fn kobold_passes_stop_and_penalties_and_budget() {
+        let body = build_kobold_body(&base_req());
+        assert_eq!(body["stop_sequence"], json!(["###"]));
+        assert_eq!(body["rep_pen"], json!(1.1));
+        assert_eq!(body["seed"], json!(7));
+    }
+
+    #[test]
+    fn anthropic_passes_stop_and_presence_penalty() {
+        let body = build_anthropic_body(&base_req());
+        assert_eq!(body["stop_sequences"], json!(["###"]));
+        assert_eq!(body["max_tokens"], json!(512));
+    }
+}
+
+#[cfg(test)]
+mod embedding_response_tests {
+    #[test]
+    fn parses_openai_embeddings_ordered_by_index() {
+        let value = serde_json::json!({ "data": [
+            { "index": 1, "embedding": [0.5, 0.5] },
+            { "index": 0, "embedding": [1.0, 0.0] }
+        ]});
+        let out = super::parse_openai_embeddings(&value).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], vec![1.0, 0.0]);
+        assert_eq!(out[1], vec![0.5, 0.5]);
+        assert!(super::parse_openai_embeddings(&serde_json::json!({ "data": [{"index":0}] })).is_err());
+    }
+}

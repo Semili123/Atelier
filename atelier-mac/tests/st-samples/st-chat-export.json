@@ -1,0 +1,32 @@
+[
+  {
+    "user_name": "龙飞",
+    "character_name": "林岚",
+    "create_date": "2026-12-26 18:00:00",
+    "chat_metadata": { "note_prompt": "保持氛围", "note_interval": 4, "note_depth": 2 }
+  },
+  {
+    "name": "林岚",
+    "is_user": false,
+    "send_date": "2026-12-26 18:00:10",
+    "mes": "雨下得久了，纸边会起毛。你来得正好。",
+    "swipes": ["雨下得久了，纸边会起毛。你来得正好。", "门没锁，进来吧。"],
+    "swipe_id": 0,
+    "extra": {}
+  },
+  {
+    "name": "龙飞",
+    "is_user": true,
+    "send_date": "2026-12-26 18:01:00",
+    "mes": "镇纸给我吧。",
+    "extra": {}
+  },
+  {
+    "name": "林岚",
+    "is_user": false,
+    "send_date": "2026-12-26 18:01:12",
+    "mes": "嗯，小心点，书页薄。",
+    "extra": {},
+    "swipe_info": [{ "send_date": "2026-12-26 18:01:12" }]
+  }
+]

@@ -1,0 +1,23 @@
+.DS_Store
+
+# 依赖与构建产物
+node_modules/
+.pnpm-store/
+atelier-mac/dist/
+atelier-mac/src-tauri/target/
+
+# 打包输出
+releases/
+
+# 与 Atelier 无关的独立目录
+lc/
+
+# 会话与运行记录
+.workbuddy/
+
+# 本地环境变量与日志（禁止误提交密钥）
+.env
+.env.*
+!.env.example
+*.log
+coverage/
