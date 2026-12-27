@@ -1,7 +1,7 @@
 {
   "name": "atelier-mac",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "Local-first macOS character chat client built on Tauri 2 and atelier-core",
   "scripts": {
