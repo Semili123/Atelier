@@ -76,3 +76,9 @@
 - 浏览器 E2E（`vite preview` 托管构建产物，DOM 级真实点击/文件对话框上传/下载落盘校验）在第 7 步迭代中已通过：新建群聊、添加/移出成员、保存群设置、刷新后群与 `activeGroupId` 恢复、切回私聊、导出/导入 ST `.json`、跨角色移动、全局搜索跳转、正则无损往返、世界书触发诊断面板、向量检索设置面板。当前 `tests/step7-e2e.test.ts` 与 `tests/workspace-flows.test.ts` 提供源码级回归断言；本仓库未内置 Playwright 依赖，重跑浏览器 DOM E2E 需另备浏览器自动化环境。
 - 打包脚本：`atelier-mac/scripts/package-release.sh [迭代标签]` 默认标签为 `test`，输出到 `source/releases/Atelier-<version>-macos-<arch>-<标签>/`（含 `Atelier.app`、zip、`README.md` 与 `SHA256SUMS`）。脚本在打包前自动调用 `verify.sh`，且拒绝覆盖同名迭代目录，因此每次验证建议使用新标签（如 `baseline`、`hardened`）。
 - 顶层 `Atelier/` 下曾存放一份手动归档的 `Atelier.app`、`Atelier-0.1.0-macos-arm64-test.zip` 与 `README.md`（2026-12-27 18:37 构建）；`source/releases/` 属于 `.gitignore` 忽略的本地产物目录，不再依赖清理后保留的旧迭代目录。
+
+## 干净 release 构建与真实 API 联调
+
+- 2026-12-27 基线干净打包：删除 `atelier-mac/dist` 后执行 `npm run build:tauri`（`target/release` 此前为空），Rust release 全量编译约 2 分 01 秒成功，生成 5.30 MiB 的 `Atelier.app`；随后 `sh scripts/package-release.sh baseline` 复跑 `verify.sh` 并输出到 `source/releases/Atelier-0.1.0-macos-arm64-baseline/`（含 zip 与 SHA256SUMS）。
+- 真实接口联调脚本：`python3 scripts/live_api_check.py --model <模型ID>`（从本机 `com.atelier.mac` 的 `meta.json` 读取 provider，并从钥匙串读取 `provider:<id>` 密钥，不会打印密钥）。脚本执行被 `#[ignore]` 标记的 Rust 测试 `live_api_tests::live_provider_smoke`，直接驱动真实 Tauri `list_models` 与 `chat_stream` 命令和 `chat-stream` 事件通道。
+- 本次实测：已配置 OpenAI 兼容网关的 `/models` 返回 13 个模型（0.29s）；`chat_stream` 使用 `DeepSeek-V4.1-Flash` 收到 HTTP 200 `text/event-stream`，返回 `"PONG"`，usage 为 prompt 38 / completion 13 / total 51 tokens，正常触发 `done` 且无 `ABORT_MAP` 残留；`keychain_get` 读取一致。该网关不提供 `/embeddings`（`bge-m3`、`text-embedding-3-small` 返回 HTTP 404），外部向量联调需另配支持 Embedding 的服务。

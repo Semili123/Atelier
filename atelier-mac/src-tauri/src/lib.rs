@@ -279,7 +279,7 @@ struct Diagnostic {
     request_body: Option<String>,
 }
 
-fn emit_diagnostic(app: &tauri::AppHandle, stream_id: &str, diagnostic: Diagnostic) {
+fn emit_diagnostic<R: tauri::Runtime>(app: &tauri::AppHandle<R>, stream_id: &str, diagnostic: Diagnostic) {
     let _ = app.emit("chat-stream", StreamEvent { stream_id: stream_id.to_string(), kind: "diagnostic".into(), text: None, message: None, diagnostic: Some(diagnostic) });
 }
 
@@ -292,8 +292,8 @@ fn safe_url(raw: &str) -> String {
     }).unwrap_or_else(|_| "invalid-url".into())
 }
 
-fn emit(
-    app: &tauri::AppHandle,
+fn emit<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     stream_id: &str,
     kind: &str,
     text: Option<String>,
@@ -429,7 +429,7 @@ async fn list_models(request: ModelsRequest) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-async fn chat_stream(app: tauri::AppHandle, request: ChatRequest) -> Result<(), String> {
+async fn chat_stream<R: tauri::Runtime>(app: tauri::AppHandle<R>, request: ChatRequest) -> Result<(), String> {
     if request.base_url.trim().is_empty() {
         return Err("missing_base_url".into());
     }
@@ -466,8 +466,8 @@ fn chat_abort(stream_id: String) {
     }
 }
 
-async fn run_stream(
-    app: tauri::AppHandle,
+async fn run_stream<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     request: ChatRequest,
     protocol: &'static str,
     mut cancel: oneshot::Receiver<()>,
@@ -611,11 +611,11 @@ enum StreamEnd {
     Failed(String),
 }
 
-async fn pump_ollama(
+async fn pump_ollama<R: tauri::Runtime>(
     mut response: reqwest::Response,
     sid: &str,
     cancel: &mut oneshot::Receiver<()>,
-    app: &tauri::AppHandle,
+    app: &tauri::AppHandle<R>,
 ) -> StreamEnd {
     let mut buffer = String::new();
     loop {
@@ -1570,5 +1570,119 @@ mod embedding_response_tests {
         assert_eq!(out[0], vec![1.0, 0.0]);
         assert_eq!(out[1], vec![0.5, 0.5]);
         assert!(super::parse_openai_embeddings(&serde_json::json!({ "data": [{"index":0}] })).is_err());
+    }
+}
+
+#[cfg(test)]
+mod live_api_tests {
+    use super::*;
+    use std::time::Duration;
+    use tauri::Listener;
+
+    /// Exercises the real Tauri commands and event channel against a live provider.
+    /// Run via `python3 ../scripts/live_api_check.py --model <model>` from source/.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "live network + Keychain smoke test; run scripts/live_api_check.py"]
+    async fn live_provider_smoke() {
+        let base_url = std::env::var("ATELIER_LIVE_BASE_URL").expect("ATELIER_LIVE_BASE_URL required");
+        let api_key = std::env::var("ATELIER_LIVE_API_KEY").unwrap_or_default();
+        let protocol = std::env::var("ATELIER_LIVE_PROTOCOL").unwrap_or_else(|_| "openai".into());
+        let model = std::env::var("ATELIER_LIVE_MODEL").expect("ATELIER_LIVE_MODEL required");
+        let account = std::env::var("ATELIER_LIVE_KEYCHAIN_ACCOUNT").unwrap_or_default();
+
+        if !account.is_empty() {
+            let stored = keychain_get(account.clone()).unwrap();
+            assert_eq!(stored.as_deref(), Some(api_key.as_str()), "keychain_get must return the stored provider key for {account}");
+            println!("LIVE keychain_get ok (service={KEYCHAIN_SERVICE}, account={account}, value hidden)");
+        }
+
+        let models = list_models(ModelsRequest {
+            base_url: base_url.clone(),
+            api_key: api_key.clone(),
+            protocol: protocol.clone(),
+        }).await.expect("live list_models failed");
+        assert!(!models.is_empty(), "provider returned an empty model list");
+        println!("LIVE list_models ok: count={}, requested_model_present={}", models.len(), models.iter().any(|m| m == &model));
+
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let listener_id = handle.listen("chat-stream", move |event| {
+            if let Ok(value) = serde_json::from_str::<Value>(event.payload()) {
+                let _ = tx.send(value);
+            }
+        });
+
+        let sid = format!("live-smoke-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+        chat_stream(handle.clone(), ChatRequest {
+            stream_id: sid.clone(),
+            protocol: protocol.clone(),
+            base_url: base_url.clone(),
+            api_key: api_key.clone(),
+            model: model.clone(),
+            messages: vec![ChatMessage { role: "user".into(), content: "Reply with exactly one word: PONG".into() }],
+            temperature: Some(0.0),
+            top_p: None,
+            top_k: None,
+            frequency_penalty: None,
+            presence_penalty: None,
+            repetition_penalty: None,
+            seed: None,
+            stop_sequences: None,
+            reasoning_mode: None,
+            reasoning_effort: None,
+            thinking_budget: None,
+            max_tokens: Some(64),
+        }).await.expect("chat_stream command rejected the request");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+        let mut text = String::new();
+        let mut delta_count = 0usize;
+        let mut http_status: Option<u64> = None;
+        let mut content_type: Option<String> = None;
+        let mut usage: Option<Value> = None;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for chat-stream events; partial text={text:?}");
+            let event = tokio::time::timeout(remaining, rx.recv()).await
+                .expect("chat-stream event timed out")
+                .expect("chat-stream channel closed before done");
+            if event.get("streamId").and_then(Value::as_str) != Some(sid.as_str()) {
+                continue;
+            }
+            match event.get("kind").and_then(Value::as_str) {
+                Some("delta") => {
+                    if let Some(chunk) = event.get("text").and_then(Value::as_str) {
+                        text.push_str(chunk);
+                        delta_count += 1;
+                    }
+                }
+                Some("diagnostic") => {
+                    if let Some(diag) = event.get("diagnostic") {
+                        if diag.get("kind").and_then(Value::as_str) == Some("response") {
+                            http_status = diag.get("status").and_then(Value::as_u64);
+                            content_type = diag.get("contentType").and_then(Value::as_str).map(str::to_string);
+                        }
+                        if diag.get("kind").and_then(Value::as_str) == Some("usage") {
+                            usage = diag.get("usage").cloned();
+                        }
+                    }
+                }
+                Some("error") => panic!("live chat_stream failed: {}", event.get("message").and_then(Value::as_str).unwrap_or("unknown error")),
+                Some("done") => break,
+                _ => {}
+            }
+        }
+        handle.unlisten(listener_id);
+
+        for _ in 0..20 {
+            if ABORT_MAP.lock().unwrap().get(&sid).is_none() { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ABORT_MAP.lock().unwrap().get(&sid).is_none(), "ABORT_MAP leaked stream entry after completion");
+        assert!(!text.trim().is_empty(), "stream finished with empty model text");
+        assert_eq!(http_status, Some(200), "expected HTTP 200 diagnostic, got {http_status:?}");
+        println!("LIVE chat_stream ok: http={http_status:?} content_type={content_type:?} deltas={delta_count} chars={} usage={usage:?}", text.trim().chars().count());
+        println!("LIVE model reply preview: {:?}", text.trim().chars().take(80).collect::<String>());
     }
 }
