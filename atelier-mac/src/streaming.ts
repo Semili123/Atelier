@@ -24,6 +24,12 @@ import { renderRichText } from "./format.ts";
 import { displayAssistantText } from "./chat-view.ts";
 import { renderRedactionAwareHtml } from "./play-panels.ts";
 import { stripMvuBlocks, buildMvuContextPrompt } from "../../atelier-core/src/mvu.ts";
+import { stripRedactTags } from "../../atelier-core/src/redaction.ts";
+import { guidePromptBlock } from "../../atelier-core/src/director.ts";
+import { recallMemoryBookEntries, formatMemoryBookPrompt } from "../../atelier-core/src/memory-book.ts";
+import { advanceSessionGuideAfterTurn, extractMemoryBookFacts } from "./narrative-controllers.ts";
+import { maybeAutoIllustrateMessage } from "./image-controller.ts";
+import { maybeAutoSpeakMessage } from "./tts-controller.ts";
 import { applySessionPresetMode, buildPlayPromptExtras, resolveForegroundRoute } from "../../atelier-core/src/play-settings.ts";
 import { clearSessionCandidates, generateCandidatesForSession } from "./candidate-controller.ts";
 import { runMvuSettlement } from "./mvu-controller.ts";
@@ -259,6 +265,14 @@ export async function finishStream(streamId: string, mode: "done" | "aborted" | 
     if (s.session.play?.autoCandidates) {
       void generateCandidatesForSession(s.session);
     }
+    if (s.session.director?.guideQueue?.some(g => g.status === "pending" || g.status === "active")) {
+      advanceSessionGuideAfterTurn(s.session);
+      scheduleSave();
+    }
+    if (s.session.memoryBookAuto === true) void extractMemoryBookFacts(s.session, { manual: false });
+    const lastStoryMsgId = [...s.session.messages].reverse().find(m => m.role === "assistant" && !m.excludeFromContext && m.content.trim())?.id;
+    maybeAutoIllustrateMessage(s.session, lastStoryMsgId);
+    maybeAutoSpeakMessage(s.session);
   }
 }
 
@@ -458,6 +472,16 @@ export function assembleActivePrompt(session: ChatSession, replaceMessageId?: st
   }
   if (mvuActive && session.mvu) {
     assembled.messages.push({ role: "system", content: buildMvuContextPrompt(session.mvu.statData) });
+  }
+  if (session.director) {
+    const guideBlock = guidePromptBlock(session.director);
+    if (guideBlock) assembled.messages.push({ role: "system", content: guideBlock });
+  }
+  if (session.memoryBook?.some(e => e.enabled !== false)) {
+    const query = session.messages.filter(m => !m.excludeFromContext && !m.isSystem).slice(-2).map(m => stripRedactTags(stripMvuBlocks(m.content))).join("\n");
+    const recalled = recallMemoryBookEntries(session.memoryBook, query, 10);
+    const memBlock = formatMemoryBookPrompt(recalled);
+    if (memBlock) assembled.messages.push({ role: "system", content: memBlock });
   }
   if (group && speaker) {
     const block = buildGroupInstruction(group, speaker, members);

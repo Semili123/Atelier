@@ -3,6 +3,8 @@ import type { CharacterCard, ChatMessage, ChatSession } from "@core/types.ts";
 import { stripMvuBlocks } from "../../atelier-core/src/mvu.ts";
 import { stripRedactTags } from "../../atelier-core/src/redaction.ts";
 import { renderCandidateDock, renderRedactionAwareHtml } from "./play-panels.ts";
+import { renderDiceCardHtml } from "../../atelier-core/src/dice.ts";
+import { getTtsPlaybackStatus } from "./tts-controller.ts";
 import { state, streaming, convQuery, chatError, notice, quickPanel, draft, pendingCommand, ruleRenderGeneration, root, set, belongsToSession, highlightMessageId } from "./app-state.ts";
 import { activeCharacter, activeSession, sceneCard, importedCommands } from "./app-domain.ts";
 import { escapeHtml, avatarStyle, avatarInner, renderRichText, colorDialogue, fmtStart, fmtDay } from "./format.ts";
@@ -140,6 +142,15 @@ function renderMessage(msg: ChatMessage, _char: CharacterCard, isLast: boolean):
   });
   const parsed = isUser ? null : parseResponseOptions(stripMvuBlocks(shown), Boolean(msg.aborted));
   const body = renderMessageBodyHtml(shown, isUser, session, `${session.id}:${msg.id}`);
+  const isDiceMsg = Boolean(msg.dice);
+  const imageItems = msg.images ?? [];
+  const ttsPlayingKey = getTtsPlaybackStatus().key;
+  const isSpeakingThis = ttsPlayingKey === `msg:${msg.id}` && getTtsPlaybackStatus().status !== "idle";
+  const diceCardHtml = msg.dice ? `<div class="msg-dice-wrap" data-rule-message="${escapeHtml(msg.id)}">${renderDiceCardHtml(msg.dice)}</div>` : "";
+  const imagesHtml = imageItems.length ? `<div class="msg-images-block" data-rule-message="${escapeHtml(msg.id)}">
+    <div class="msg-image-grid">${imageItems.map((url, idx) => `<button type="button" class="msg-image-btn" data-action="gallery-open-image" data-id="${escapeHtml(msg.id)}" data-index="${idx}" title="点击看大图"><img src="${escapeHtml(url)}" alt="${escapeHtml(msg.imageMeta?.caption || "剧情配图")}" loading="lazy" /></button>`).join("")}</div>
+    <div class="msg-image-caption"><span>${escapeHtml(msg.imageMeta?.caption || msg.content.replace(/^🎨\s*/, "") || "剧情配图")}</span>${msg.imageMeta?.model ? `<small>${escapeHtml(msg.imageMeta.model)}${msg.imageMeta.size ? ` · ${escapeHtml(msg.imageMeta.size)}` : ""}</small>` : ""}</div>
+  </div>` : "";
   const choices = parsed?.options.length ? `<div class="response-options" aria-label="角色提供的备选行动">
     <span class="response-options-label">备选行动</span>
     ${parsed.options.map((option, index) => `<button class="response-option" data-action="choose-response-option"
@@ -150,6 +161,7 @@ function renderMessage(msg: ChatMessage, _char: CharacterCard, isLast: boolean):
   const variants = msg.alternatives ?? [];
   const variantIndex = msg.alternativeIndex ?? 0;
   const controls = streaming ? "" : `<div class="message-actions">
+    ${!isDiceMsg ? `<button data-action="play2-speak-message" data-id="${escapeHtml(msg.id)}" title="${isTtsMessageTitle(isSpeakingThis)}">${isSpeakingThis ? "⏹ 停止" : "🔊 朗读"}</button><button data-action="play2-illustrate-message" data-id="${escapeHtml(msg.id)}" title="根据这条消息调用生图 API 配图">🎨 配图</button>` : ""}
     <button data-action="edit-message" data-id="${escapeHtml(msg.id)}">${uiIcon("edit")} 编辑</button>
     <button data-action="fork-chat" data-id="${escapeHtml(msg.id)}" title="从这条消息创建新对话">${uiIcon("branch")} 从此分支</button>
     ${!isUser && isLast ? `<button data-action="regenerate">${uiIcon("sync")} 重新生成</button>` : ""}
@@ -172,7 +184,7 @@ function renderMessage(msg: ChatMessage, _char: CharacterCard, isLast: boolean):
   </div>` : "";
   return `
     <div class="msg ${isUser ? "user" : "assistant"}${highlightMessageId === msg.id ? " msg-highlight" : ""}" data-msg-id="${escapeHtml(msg.id)}">
-      ${body ? `<div class="msg-bubble" data-rule-message="${escapeHtml(msg.id)}">${body}</div>` : ""}
+      ${diceCardHtml || imagesHtml || (body ? `<div class="msg-bubble" data-rule-message="${escapeHtml(msg.id)}">${body}</div>` : "")}
       ${choices}${greetingPicker}
       <div class="msg-meta">${meta}${swipes}</div>
       ${controls}
@@ -268,4 +280,8 @@ export function applyDisplayRules(): void {
 export function displayAssistantText(text: string): string {
   const session = activeSession();
   return expandChatMacros(text, activeCharacter().name, session.personaName);
+}
+
+function isTtsMessageTitle(active: boolean): string {
+  return active ? "停止朗读这条消息" : "用 API 语音朗读这条消息（首次需在本局设置开启）";
 }

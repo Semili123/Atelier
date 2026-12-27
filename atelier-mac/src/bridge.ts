@@ -182,6 +182,35 @@ export async function importStateBackup(raw: unknown): Promise<AppState> {
 }
 
 /** Keychain account name for a provider's API key. */
+export interface TtsApiBridgeRequest {
+  baseUrl: string;
+  apiKey?: string;
+  model: string;
+  voice: string;
+  input: string;
+  speed?: number;
+  responseFormat?: string;
+}
+
+export async function synthesizeTtsApi(request: TtsApiBridgeRequest): Promise<{ audioBase64: string; mimeType: string }> {
+  if (!isTauri()) throw new Error("API 语音配音需要在 Mac 桌面版运行");
+  return invoke<{ audioBase64: string; mimeType: string }>("tts_synthesize", { request });
+}
+
+export interface ImageApiBridgeRequest {
+  baseUrl: string;
+  apiKey?: string;
+  model: string;
+  prompt: string;
+  size?: string;
+  quality?: string;
+}
+
+export async function generateImageApi(request: ImageApiBridgeRequest): Promise<{ images: Array<{ dataBase64: string; mimeType: string; revisedPrompt?: string }> }> {
+  if (!isTauri()) throw new Error("API AI 配图需要在 Mac 桌面版运行");
+  return invoke<{ images: Array<{ dataBase64: string; mimeType: string; revisedPrompt?: string }> }>("image_generate", { request });
+}
+
 export function secretAccount(providerId: string): string {
   return `provider:${providerId}`;
 }

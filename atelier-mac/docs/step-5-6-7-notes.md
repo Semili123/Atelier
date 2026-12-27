@@ -72,7 +72,7 @@
 
 ## 验证与测试包
 
-- `sh scripts/verify.sh`（位于 `source/scripts/verify.sh`）：依次检查 `atelier-core` / `atelier-mac` 的 `tsc --noEmit`、前端 `node --experimental-strip-types --test tests/*.test.ts` 和 Rust `cargo test --lib`。初始 Git 基线提交 `cbcc872` 为前端 **205/205**、Rust **31/31**；安全加固后为前端 **210/210**，新增第一批/第二批酒馆玩法后为前端 **225/225**、Rust 常规 **32 通过 + 2 个 `#[ignore]` 手动测试**（真实 API 联调与真实钥匙串 CRUD，避免日常构建触发系统授权框）。注意需先在 `atelier-core` 与 `atelier-mac` 各自执行过 `npm ci`/`npm install`，否则共享核心中的 `js-tiktoken` 解析会失败。
+- `sh scripts/verify.sh`（位于 `source/scripts/verify.sh`）：依次检查 `atelier-core` / `atelier-mac` 的 `tsc --noEmit`、前端 `node --experimental-strip-types --test tests/*.test.ts` 和 Rust `cargo test --lib`。初始 Git 基线提交 `cbcc872` 为前端 **205/205**、Rust **31/31**；安全加固后为前端 **210/210**，新增第一批/第二批酒馆玩法后为前端 **225/225**，叠加第三批/第四批（叙事智能与 API TTS/配图/AI 改卡）后为前端 **236/236**、Rust 常规 **36 通过 + 2 个 `#[ignore]` 手动测试**（真实 API 联调与真实钥匙串 CRUD，避免日常构建触发系统授权框）。注意需先在 `atelier-core` 与 `atelier-mac` 各自执行过 `npm ci`/`npm install`，否则共享核心中的 `js-tiktoken` 解析会失败。
 - 浏览器 E2E（`vite preview` 托管构建产物，DOM 级真实点击/文件对话框上传/下载落盘校验）在第 7 步迭代中已通过：新建群聊、添加/移出成员、保存群设置、刷新后群与 `activeGroupId` 恢复、切回私聊、导出/导入 ST `.json`、跨角色移动、全局搜索跳转、正则无损往返、世界书触发诊断面板、向量检索设置面板。当前 `tests/step7-e2e.test.ts` 与 `tests/workspace-flows.test.ts` 提供源码级回归断言；本仓库未内置 Playwright 依赖，重跑浏览器 DOM E2E 需另备浏览器自动化环境。
 - 打包脚本：`atelier-mac/scripts/package-release.sh [迭代标签]` 默认标签为 `test`，输出到 `source/releases/Atelier-<version>-macos-<arch>-<标签>/`（含 `Atelier.app`、zip、`README.md` 与 `SHA256SUMS`）。脚本在打包前自动调用 `verify.sh`，且拒绝覆盖同名迭代目录，因此每次验证建议使用新标签（如 `baseline`、`hardened`）。
 - 顶层 `Atelier/` 下曾存放一份手动归档的 `Atelier.app`、`Atelier-0.1.0-macos-arm64-test.zip` 与 `README.md`（2026-12-27 18:37 构建）；`source/releases/` 属于 `.gitignore` 忽略的本地产物目录，不再依赖清理后保留的旧迭代目录。

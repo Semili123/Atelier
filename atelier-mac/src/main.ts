@@ -131,6 +131,9 @@ import { escapeHtml, fmtStart, fmtDay, hexToRgb, contrastOn, avatarStyle, avatar
 import { renderTopbar, convItems, renderSidebar, renderChat, applyDisplayRules, displayAssistantText } from "./chat-view.ts";
 import { setInspector, renderInspector, applyTheme, setAccent, setDialogueColor } from "./inspector-view.ts";
 import { registerRenderer, showToast } from "./app-render.ts";
+import { renderGlobalLightbox } from "./play2-panels.ts";
+import { warmTtsKeyFlag } from "./tts-controller.ts";
+import { warmImageKeyFlag } from "./image-controller.ts";
 import { applyMotion, beginMotionFrame, type MotionFrame, type MotionSnapshot } from "./motion.ts";
 import { activeCharacter, activeSession, sessionMemory, findChatSession, sceneCard, memoryText, markMemoryDirty, withWorldBooks, activePreset, editorWorldEntries, activeProvider, editingProvider, providerKey, previewModel, contextPreset, providerDraft, importedCommands, saveSessionDraft, restoreSessionDraft, runTrackedExtension, applyPersona, newSession, PREVIEW_CONTEXT_WINDOW } from "./app-domain.ts";
 import { fileToAvatar, fileToSceneImage, pickAvatarFor } from "./media.ts";
@@ -315,6 +318,7 @@ function render(): void {
         ${renderInspector()}
       </div>
       ${renderModals()}
+      ${renderGlobalLightbox()}
     </div>
   `;
   enhanceSelects(root);
@@ -385,6 +389,8 @@ function render(): void {
 
 async function init(): Promise<void> {
   set.state(await loadState());
+  void warmTtsKeyFlag();
+  void warmImageKeyFlag();
   set.state(normalizeState(state));
   set.loginDraft(loginPersona(state)?.name ?? "");
   set.loginVisible(!(state.onboardingComplete && loginDraft.trim()));

@@ -1184,6 +1184,253 @@ fn summarize_error(raw: &str) -> String {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+
+// ---------------------------------------------------------------------------
+// API TTS (/audio/speech) & API Images (/images/generations)
+// ---------------------------------------------------------------------------
+
+use base64::Engine as _;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TtsApiRequest {
+    base_url: String,
+    api_key: Option<String>,
+    model: String,
+    voice: String,
+    input: String,
+    speed: Option<f32>,
+    response_format: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TtsApiResponse {
+    audio_base64: String,
+    mime_type: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageApiRequest {
+    base_url: String,
+    api_key: Option<String>,
+    model: String,
+    prompt: String,
+    size: Option<String>,
+    quality: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GeneratedImageData {
+    data_base64: String,
+    mime_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revised_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageApiResponse {
+    images: Vec<GeneratedImageData>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ParsedImageItem {
+    b64: Option<String>,
+    url: Option<String>,
+    revised_prompt: Option<String>,
+}
+
+fn api_endpoint_url(base_url: &str, suffix: &str) -> Result<String, String> {
+    let mut trimmed = base_url.trim().trim_end_matches('/').to_string();
+    for chat_suffix in ["/chat/completions", "/completions"] {
+        if trimmed.to_lowercase().ends_with(chat_suffix) {
+            trimmed = trimmed[..trimmed.len() - chat_suffix.len()].trim_end_matches('/').to_string();
+        }
+    }
+    let parsed = reqwest::Url::parse(&trimmed).map_err(|e| format!("接口地址不是合法 URL：{e}"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("接口地址协议必须为 http 或 https".into());
+    }
+    let lower = trimmed.to_lowercase();
+    let suffix_lower = suffix.to_lowercase();
+    if lower.ends_with(&suffix_lower) {
+        return Ok(trimmed);
+    }
+    if suffix_lower == "/audio/speech" && lower.ends_with("/audio") {
+        return Ok(format!("{trimmed}/speech"));
+    }
+    Ok(format!("{trimmed}{suffix}"))
+}
+
+fn build_tts_body(req: &TtsApiRequest) -> Value {
+    let mut body = json!({
+        "model": req.model.trim(),
+        "voice": req.voice.trim(),
+        "input": req.input,
+        "response_format": req.response_format.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("mp3"),
+    });
+    if let Some(speed) = req.speed {
+        if speed.is_finite() {
+            body["speed"] = json!((speed.clamp(0.25, 4.0) * 100.0).round() / 100.0);
+        }
+    }
+    body
+}
+
+fn tts_mime_for(format: &str) -> &'static str {
+    match format {
+        "wav" => "audio/wav",
+        "opus" => "audio/ogg",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
+        _ => "audio/mpeg",
+    }
+}
+
+fn build_image_body(req: &ImageApiRequest) -> Value {
+    let mut body = json!({
+        "model": req.model.trim(),
+        "prompt": req.prompt.trim(),
+        "n": 1,
+    });
+    if let Some(size) = req.size.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "auto") {
+        body["size"] = json!(size);
+    }
+    if let Some(q) = req.quality.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "auto") {
+        body["quality"] = json!(q);
+    }
+    body
+}
+
+fn parse_image_items(value: &Value) -> Result<Vec<ParsedImageItem>, String> {
+    if let Some(err) = value.get("error") {
+        let msg = err.get("message").and_then(Value::as_str).unwrap_or("上游返回错误");
+        return Err(format!("生图接口返回错误：{msg}"));
+    }
+    let data = value.get("data").and_then(Value::as_array).ok_or_else(|| "生图接口响应缺少 data 数组".to_string())?;
+    let mut out = Vec::new();
+    for item in data {
+        let b64 = item.get("b64_json").and_then(Value::as_str).map(str::to_string).filter(|s| !s.trim().is_empty());
+        let url = item.get("url").and_then(Value::as_str).map(str::to_string).filter(|s| !s.trim().is_empty());
+        if b64.is_none() && url.is_none() { continue; }
+        out.push(ParsedImageItem {
+            b64, url,
+            revised_prompt: item.get("revised_prompt").and_then(Value::as_str).map(str::to_string),
+        });
+    }
+    if out.is_empty() { return Err("生图接口没有返回图片（b64_json 或 url 均为空）".into()); }
+    Ok(out)
+}
+
+fn image_mime_from_bytes(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) { "image/png" }
+    else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) { "image/jpeg" }
+    else if bytes.starts_with(b"GIF8") { "image/gif" }
+    else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" { "image/webp" }
+    else { "image/png" }
+}
+
+fn clean_error_text(raw: &str) -> String {
+    raw.chars().take(300).collect()
+}
+
+#[tauri::command]
+async fn tts_synthesize(request: TtsApiRequest) -> Result<TtsApiResponse, String> {
+    if request.model.trim().is_empty() || request.voice.trim().is_empty() {
+        return Err("TTS 模型与音色不能为空".into());
+    }
+    if request.input.trim().is_empty() || request.input.chars().count() > 6000 {
+        return Err("TTS 朗读文本为空或超过 6000 字上限".into());
+    }
+    let url = api_endpoint_url(&request.base_url, "/audio/speech")?;
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(90)).build().map_err(|e| e.to_string())?;
+    let mut req = client.post(&url).header("Content-Type", "application/json").json(&build_tts_body(&request));
+    if let Some(key) = request.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.map_err(|e| format!("TTS 请求失败：{e}"))?;
+    let status = resp.status();
+    let content_type = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let bytes = resp.bytes().await.map_err(|e| format!("读取 TTS 音频失败：{e}"))?;
+    if !status.is_success() {
+        let text = String::from_utf8_lossy(&bytes);
+        return Err(format!("TTS 接口错误（HTTP {}）：{}", status.as_u16(), clean_error_text(&text)));
+    }
+    let format = request.response_format.as_deref().unwrap_or("mp3");
+    let audio_bytes: Vec<u8> = if content_type.contains("application/json") {
+        let val: Value = serde_json::from_slice(&bytes).map_err(|_| format!("TTS 返回了非音频 JSON：{}", clean_error_text(&String::from_utf8_lossy(&bytes))))?;
+        if let Some(err) = val.get("error") {
+            return Err(format!("TTS 接口返回错误：{}", clean_error_text(&err.to_string())));
+        }
+        let b64 = ["audio_base64", "audio", "data"].iter().find_map(|k| val.get(k).and_then(Value::as_str)).ok_or_else(|| "TTS JSON 响应中未找到 audio 音频字段".to_string())?;
+        base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|e| format!("TTS 音频 base64 解码失败：{e}"))?
+    } else {
+        bytes.to_vec()
+    };
+    if audio_bytes.is_empty() || audio_bytes.len() > 30 * 1024 * 1024 {
+        return Err("TTS 返回音频为空或超过 30 MB 上限".into());
+    }
+    let mime_type = if content_type.starts_with("audio/") {
+        content_type.split(';').next().unwrap_or("audio/mpeg").trim().to_string()
+    } else {
+        tts_mime_for(format).to_string()
+    };
+    Ok(TtsApiResponse { audio_base64: base64::engine::general_purpose::STANDARD.encode(audio_bytes), mime_type })
+}
+
+#[tauri::command]
+async fn image_generate(request: ImageApiRequest) -> Result<ImageApiResponse, String> {
+    if request.model.trim().is_empty() || request.prompt.trim().is_empty() || request.prompt.chars().count() > 4000 {
+        return Err("生图模型或提示词为空（或超过 4000 字上限）".into());
+    }
+    let url = api_endpoint_url(&request.base_url, "/images/generations")?;
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(180)).build().map_err(|e| e.to_string())?;
+    let mut req = client.post(&url).header("Content-Type", "application/json").json(&build_image_body(&request));
+    if let Some(key) = request.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.map_err(|e| format!("生图请求失败：{e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| format!("读取生图响应失败：{e}"))?;
+    if !status.is_success() {
+        return Err(format!("生图接口错误（HTTP {}）：{}", status.as_u16(), clean_error_text(&text)));
+    }
+    let value: Value = serde_json::from_str(&text).map_err(|e| format!("生图响应不是有效 JSON（{e}）：{}", clean_error_text(&text)))?;
+    let items = parse_image_items(&value)?;
+    let mut images = Vec::new();
+    for item in items.into_iter().take(2) {
+        let raw_bytes = if let Some(b64) = item.b64 {
+            let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+            base64::engine::general_purpose::STANDARD.decode(cleaned).map_err(|e| format!("生图 b64_json 解码失败：{e}"))?
+        } else if let Some(img_url) = item.url {
+            let parsed = reqwest::Url::parse(&img_url).map_err(|e| format!("生图 URL 非法：{e}"))?;
+            if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                return Err("生图 URL 协议仅支持 http/https".into());
+            }
+            // 下载第三方 CDN 图片时不携带 API Key，避免凭据泄露
+            let img_resp = client.get(&img_url).send().await.map_err(|e| format!("下载生成图片失败：{e}"))?;
+            if !img_resp.status().is_success() {
+                return Err(format!("下载生成图片失败（HTTP {}）", img_resp.status().as_u16()));
+            }
+            img_resp.bytes().await.map_err(|e| format!("读取生成图片字节失败：{e}"))?.to_vec()
+        } else { continue };
+        if raw_bytes.is_empty() || raw_bytes.len() > 25 * 1024 * 1024 {
+            return Err("生成图片字节为空或超过 25 MB 上限".into());
+        }
+        let mime = image_mime_from_bytes(&raw_bytes).to_string();
+        images.push(GeneratedImageData {
+            data_base64: base64::engine::general_purpose::STANDARD.encode(raw_bytes),
+            mime_type: mime,
+            revised_prompt: item.revised_prompt,
+        });
+    }
+    if images.is_empty() { return Err("未获得可用图片".into()); }
+    Ok(ImageApiResponse { images })
+}
+
 pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -1206,7 +1453,9 @@ pub fn run() {
             keychain_delete,
             list_models,
             chat_stream,
-            chat_abort
+            chat_abort,
+            tts_synthesize,
+            image_generate
         ])
         .run(tauri::generate_context!())
         .expect("error while running Atelier");
@@ -1214,6 +1463,60 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        api_endpoint_url, build_image_body, build_tts_body, image_mime_from_bytes, parse_image_items,
+        ImageApiRequest, TtsApiRequest,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn media_endpoint_urls_normalize_suffixes() {
+        assert_eq!(api_endpoint_url("https://api.example.com/v1/", "/audio/speech").unwrap(), "https://api.example.com/v1/audio/speech");
+        assert_eq!(api_endpoint_url("https://api.example.com/v1/audio", "/audio/speech").unwrap(), "https://api.example.com/v1/audio/speech");
+        assert_eq!(api_endpoint_url("https://api.example.com/v1/chat/completions", "/images/generations").unwrap(), "https://api.example.com/v1/images/generations");
+        assert!(api_endpoint_url("ftp://example.com/v1", "/audio/speech").is_err());
+        assert!(api_endpoint_url("", "/audio/speech").is_err());
+    }
+
+    #[test]
+    fn tts_body_omits_invalid_speed_and_uses_snake_case_format() {
+        let req = TtsApiRequest {
+            base_url: "https://api.example.com/v1".into(), api_key: None, model: "tts-1".into(), voice: "alloy".into(),
+            input: "你好".into(), speed: None, response_format: Some("wav".into()),
+        };
+        let b = build_tts_body(&req);
+        assert_eq!(b["response_format"], "wav");
+        assert!(b.get("speed").is_none());
+        let req2 = TtsApiRequest { speed: Some(9.5), ..req };
+        assert_eq!(build_tts_body(&req2)["speed"], 4.0);
+    }
+
+    #[test]
+    fn image_body_and_response_parsing_cover_b64_url_and_error() {
+        let req = ImageApiRequest {
+            base_url: "https://api.example.com/v1".into(), api_key: None, model: "dall-e-3".into(), prompt: "雨夜".into(),
+            size: Some("1024x1024".into()), quality: None,
+        };
+        let b = build_image_body(&req);
+        assert_eq!(b["size"], "1024x1024");
+        assert!(b.get("quality").is_none());
+        assert!(b.get("response_format").is_none());
+
+        let parsed = parse_image_items(&json!({"data":[{"b64_json":"AAAA"},{"url":"https://cdn.example.com/a.png","revised_prompt":"rp"}]})).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1].revised_prompt.as_deref(), Some("rp"));
+        assert!(parse_image_items(&json!({"error":{"message":"bad prompt"}})).unwrap_err().contains("bad prompt"));
+        assert!(parse_image_items(&json!({"data":[]})).is_err());
+    }
+
+    #[test]
+    fn image_magic_bytes_mime_detection() {
+        assert_eq!(image_mime_from_bytes(&[0x89, b'P', b'N', b'G', 1]), "image/png");
+        assert_eq!(image_mime_from_bytes(&[0xFF, 0xD8, 0xFF, 0]), "image/jpeg");
+        let mut webp = b"RIFF\0\0\0\0WEBP".to_vec();
+        webp.extend_from_slice(&[1, 2]);
+        assert_eq!(image_mime_from_bytes(&webp), "image/webp");
+    }
     #[test]
     fn merges_provider_usage_without_losing_input_tokens() {
         let mut usage = None;

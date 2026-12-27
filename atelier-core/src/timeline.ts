@@ -39,6 +39,7 @@ export function captureStoryCheckpoint(session: ChatSession, label: string, id: 
     worldEffects: session.worldEffects ? structuredClone(session.worldEffects) : undefined,
     macroVariables: session.macroVariables ? structuredClone(session.macroVariables) : undefined,
     mvu: session.mvu ? structuredClone(session.mvu) : undefined,
+    guideQueue: session.director ? structuredClone(session.director.guideQueue) : undefined,
     greetingIndex: session.greetingIndex,
   };
 }
@@ -47,6 +48,10 @@ export function restoreStoryCheckpoint(session: ChatSession, checkpoint: StoryCh
   session.messages = checkpoint.messages.map(message => structuredClone(message));
   if (checkpoint.mvu) session.mvu = structuredClone(checkpoint.mvu);
   else delete session.mvu;
+  if (checkpoint.guideQueue) {
+    if (session.director) session.director.guideQueue = structuredClone(checkpoint.guideQueue);
+    else session.director = { guideQueue: structuredClone(checkpoint.guideQueue), chat: [], autoAdvance: true };
+  }
   if (checkpoint.memorySummary !== undefined) session.memorySummary = checkpoint.memorySummary;
   else delete session.memorySummary;
   if (checkpoint.memory) session.memory = structuredClone(checkpoint.memory);

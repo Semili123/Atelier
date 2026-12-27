@@ -264,6 +264,8 @@ def write_readme(path: Path, version: str, arch: str, source_commit: str) -> Non
 - SillyTavern 正则与聊天记录导入导出、跨角色移动会话、全局消息搜索跳转、多角色群聊
 - OpenAI 兼容、Anthropic、Ollama、KoboldAI/KoboldCpp 流式接口，API Key 通过原生 SecItem API 写入 macOS 钥匙串
 - 严格 CSP 与 QuickJS WASM 隔离扩展沙盒（默认最小权限），禁用远程脚本与 JS eval
+- 叙事工坊（对标 DSH Tavern 第三批）：剧情罗盘多路线推演与盲盒分叉试玩、故事导演 Guide 队列与脑暴、本地确定性 AI 检定骰子、相关度召回事实记忆簿
+- 表现与生态（第四批）：OpenAI 兼容 API TTS 角色配音（分段预取与角色音色路由）、API AI 配图与分支画廊（图片存媒体分片、排除出模型上下文）、AI 改卡工作台与角色卡体检（白名单局部 Patch + 自动版本快照）
 
 ## 使用
 解压后将 `Atelier.app` 拖入“应用程序”。这是未公证的开发测试版（ad-hoc 签名，SHA-256 与 codesign 校验见 `SHA256SUMS`），首次打开请右键选择“打开”。若首次读取旧版测试包写入的 API Key 时弹出钥匙串访问授权，请选择“始终允许”。

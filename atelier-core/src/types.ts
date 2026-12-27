@@ -263,6 +263,127 @@ export interface SessionPlaySettings {
   mvuRules?: string;
 }
 
+// ---------- 第三批：叙事智能 ----------
+export interface DiceRollRecord {
+  id: string;
+  label: string;
+  formula: string;
+  rolls: number[];
+  total: number;
+  breakdown: string;
+  attributeName?: string;
+  attributeValue?: number;
+  dc?: number;
+  outcome?: "critical" | "success" | "failure" | "fumble";
+  detail?: string;
+  createdAt: string;
+}
+
+export type RouteHorizon = "short" | "mid" | "long";
+export interface StoryRouteOption {
+  id: string;
+  horizon: RouteHorizon;
+  title: string;
+  /** 给模型/分叉用的真实剧情方向（盲盒模式揭晓前不直接展示）。 */
+  direction: string;
+  /** 防剧透盲盒下展示的悬念描述。 */
+  tease: string;
+  routeTag?: string;
+}
+
+export interface StoryCompassState {
+  routes: StoryRouteOption[];
+  generatedAt?: string;
+  anchorMessageId?: string;
+  blindBox: boolean;
+  revealedIds: string[];
+}
+
+export interface GuideItem {
+  id: string;
+  text: string;
+  turns: number;
+  elapsed: number;
+  status: "pending" | "active" | "done" | "skipped";
+  createdAt: string;
+}
+
+export interface DirectorTurn {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  createdAt: string;
+}
+
+export interface SessionDirectorState {
+  guideQueue: GuideItem[];
+  chat: DirectorTurn[];
+  autoAdvance: boolean;
+}
+
+export type MemoryFactCategory = "fact" | "relationship" | "item" | "location" | "event" | "promise";
+export interface MemoryBookEntry {
+  id: string;
+  content: string;
+  category: MemoryFactCategory;
+  pinned: boolean;
+  enabled: boolean;
+  turnIndex?: number;
+  sourceMessageId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ---------- 第四批：API TTS / AI 配图与画廊 / AI 改卡体检 ----------
+export interface TtsSessionSettings {
+  enabled: boolean;
+  autoRead: boolean;
+  providerId?: string;
+  /** 覆盖接口地址（留空使用所选平台的 Base URL）。 */
+  baseUrl?: string;
+  model: string;
+  voice: string;
+  speed: number;
+  responseFormat: "mp3" | "opus" | "wav" | "flac" | "aac";
+  /** 角色名 -> 音色名映射。 */
+  characterVoices: Record<string, string>;
+  /** 是否使用独立 TTS Keychain 密钥（而非所选平台密钥）。 */
+  useCustomKey?: boolean;
+}
+
+export interface ImageGenSettings {
+  enabled: boolean;
+  autoIllustrate: boolean;
+  providerId?: string;
+  baseUrl?: string;
+  model: string;
+  size: string;
+  quality?: string;
+  stylePrompt: string;
+  negativePrompt?: string;
+  useCustomKey?: boolean;
+}
+
+export interface CardAuditIssue {
+  code: string;
+  severity: "error" | "warn" | "info";
+  title: string;
+  detail: string;
+  path?: string;
+}
+
+export interface CardAuditReport {
+  score: number;
+  issues: CardAuditIssue[];
+  stats: { totalChars: number; worldEntries: number; greetings: number };
+}
+
+export interface CardPatchOperation {
+  op: "add" | "replace" | "remove";
+  path: string;
+  value?: unknown;
+}
+
 export interface ChatMessage {
   id: string;
   role: Role;
@@ -295,6 +416,11 @@ export interface ChatMessage {
   isSystem?: boolean;
   /** 导入 ST 聊天记录时保留的原始消息字段（extra、swipe_info 等），用于无损导出。 */
   sourceEntry?: Record<string, unknown>;
+  /** AI 检定骰子结果卡（原文 content 为自然语言摘要，可直接进入上下文）。 */
+  dice?: DiceRollRecord;
+  /** 消息内嵌 AI 配图（运行时 data URL，落盘时自动抽取为 media:// 媒体分片）。 */
+  images?: string[];
+  imageMeta?: { prompt: string; model?: string; size?: string; negativePrompt?: string; caption?: string };
 }
 
 export interface ChatSession {
@@ -342,6 +468,14 @@ export interface ChatSession {
   play?: SessionPlaySettings;
   /** 当前分支生效的 MVU 变量状态与结算回执。 */
   mvu?: SessionMvuState;
+  /** 第三批：剧情罗盘、故事导演 Guide 队列、事实记忆簿。 */
+  compass?: StoryCompassState;
+  director?: SessionDirectorState;
+  memoryBook?: MemoryBookEntry[];
+  memoryBookAuto?: boolean;
+  /** 第四批：API TTS 配音与 API AI 配图本局配置。 */
+  tts?: TtsSessionSettings;
+  imageGen?: ImageGenSettings;
   /** 按分支隔离的历史原文召回冷却（key = messageId），避免同一原文反复占用上下文。 */
   recallCooldowns?: Record<string, { branchId: string; turn: number; hash: string; at: number }>;
   createdAt: string;
@@ -360,6 +494,7 @@ export interface StoryCheckpoint {
   worldEffects?: Record<string, WorldEffect>;
   macroVariables?: ChatSession["macroVariables"];
   mvu?: SessionMvuState;
+  guideQueue?: GuideItem[];
   greetingIndex?: number;
 }
 

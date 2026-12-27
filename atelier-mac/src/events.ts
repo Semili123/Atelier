@@ -5,6 +5,8 @@ import { modelPromptsFor } from "./model-prompts.ts";
 import { updateWorldEntryField } from "./world-entry-form.ts";
 import { parseResponseOptions } from "./response-options.ts";
 import { handlePlayClick, handlePlayChange } from "./play-events.ts";
+import { handlePlay2Click, handlePlay2Change } from "./play2-events.ts";
+import { closeLightbox } from "./image-controller.ts";
 import { stripRedactTags } from "../../atelier-core/src/redaction.ts";
 import { applyConversationStyle, syncConversationStyleDisplay } from "./conversation-settings.ts";
 import { SAMPLER_FIELDS } from "./sampler.ts";
@@ -44,6 +46,7 @@ import { markQuickPanelClosed } from "./motion.ts";
 export function bindEvents(): void {
   document.addEventListener("change", (event) => {
     if (handlePlayChange(event.target)) return;
+    if (handlePlay2Change(event.target)) return;
     const el = event.target as HTMLSelectElement | null;
     if (el?.id === "group-speaker-select") { set.groupPreferredSpeaker(el.value); render(); return; }
     const target = event.target as HTMLElement | null;
@@ -115,6 +118,7 @@ export function bindEvents(): void {
     if (!target) return;
     const action = target.dataset.action;
     if (action && handlePlayClick(action, target)) return;
+    if (action && handlePlay2Click(action, target)) return;
     if (action === "toggle-tree-children") {
       const id = target.dataset.id ?? "";
       if (collapsedBranches.has(id)) collapsedBranches.delete(id); else collapsedBranches.add(id);
@@ -864,7 +868,7 @@ export function bindEvents(): void {
       setInspector(action === "open-settings" && !state.inspectorOpen);
     } else if (action === "settings-tab") {
       const tab = target.dataset.tab;
-      if (tab === "status" || tab === "play" || tab === "api" || tab === "appearance" || tab === "generation" || tab === "memory" || tab === "extensions" || tab === "prompts" || tab === "diagnostics" || tab === "data") {
+      if (tab === "status" || tab === "play" || tab === "story" || tab === "gallery" || tab === "cardlab" || tab === "api" || tab === "appearance" || tab === "generation" || tab === "memory" || tab === "extensions" || tab === "prompts" || tab === "diagnostics" || tab === "data") {
         setInspector(true, tab);
       }
     } else if (action === "create-backup") {
@@ -1083,6 +1087,7 @@ export function bindEvents(): void {
 
   document.addEventListener("change", (event) => {
     if (handlePlayChange(event.target)) return;
+    if (handlePlay2Change(event.target)) return;
     const sillyInput = event.target as HTMLInputElement;
     if (sillyInput.dataset.sillyToggle) {
       const pkg = state.sillyPackages?.find(p => p.id === sillyInput.dataset.sillyToggle);
@@ -1756,6 +1761,7 @@ export function bindEvents(): void {
       el.click();
     }
     if (event.key === "Escape") {
+      closeLightbox();
       if (previewOpen || contextBindingOpen || rulesOpen) {
         set.previewOpen(false); set.contextBindingOpen(false); set.rulesOpen(false); render(); return;
       }
