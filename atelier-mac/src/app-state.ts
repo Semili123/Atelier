@@ -16,7 +16,7 @@ import type {
   WorldInfoEntry,
 } from "@core/types.ts";
 
-export type SettingsTab = "memory" | "api" | "appearance" | "generation" | "extensions" | "prompts" | "diagnostics" | "data";
+export type SettingsTab = "status" | "play" | "memory" | "api" | "appearance" | "generation" | "extensions" | "prompts" | "diagnostics" | "data";
 export type CharacterTab = "card" | "prompt" | "world" | "versions";
 export type ChatDialog = { kind: "manage" | "group-new" | "group-members" } | { kind: "edit-message" | "delete-message" | "delete-chat" | "branch"; id: string };
 export type ExperienceTab = "persona" | "memory";

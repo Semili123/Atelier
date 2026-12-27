@@ -25,7 +25,7 @@
   - `tests/step6-vector-ext.test.ts`（向量世界书、ST 正则往返与扩展权限过滤）
   - `tests/step7-chat-ops.test.ts` / `tests/step7-e2e.test.ts`（ST 聊天记录、跨角色移动、全局搜索与群聊）
   - `tests/dsh-alignment.test.ts`（剧情时间线检查点/回滚、迟到流丢弃与错误契约）
-- 初始 Git 基线（`cbcc872`）为前端 205/205、Rust 31/31；安全加固后的当前版本为前端 **210/210**、Rust 常规 **32 通过 + 2 个手动联调测试忽略**。另有 `python3 scripts/verify_web_sandbox.py` 在真实 WKWebView 中验证 CSP 与 QuickJS WASM Worker。
+- 初始 Git 基线（`cbcc872`）为前端 205/205、Rust 31/31；安全加固后为前端 **210/210**，新增第一批/第二批酒馆玩法后为前端 **225/225**、Rust 常规 **32 通过 + 2 个手动联调测试忽略**。另有 `python3 scripts/verify_web_sandbox.py` 在真实 WKWebView 中验证 CSP 与 QuickJS WASM Worker。
 - 样本目录：`tests/st-samples/`
 
 ---

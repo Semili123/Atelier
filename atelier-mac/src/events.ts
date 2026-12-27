@@ -4,6 +4,8 @@ import { logInWithName } from "./onboarding.ts";
 import { modelPromptsFor } from "./model-prompts.ts";
 import { updateWorldEntryField } from "./world-entry-form.ts";
 import { parseResponseOptions } from "./response-options.ts";
+import { handlePlayClick, handlePlayChange } from "./play-events.ts";
+import { stripRedactTags } from "../../atelier-core/src/redaction.ts";
 import { applyConversationStyle, syncConversationStyleDisplay } from "./conversation-settings.ts";
 import { SAMPLER_FIELDS } from "./sampler.ts";
 import { EXTENSION_CATALOG, parseExtension } from "./extensions.ts";
@@ -41,6 +43,7 @@ import { markQuickPanelClosed } from "./motion.ts";
 
 export function bindEvents(): void {
   document.addEventListener("change", (event) => {
+    if (handlePlayChange(event.target)) return;
     const el = event.target as HTMLSelectElement | null;
     if (el?.id === "group-speaker-select") { set.groupPreferredSpeaker(el.value); render(); return; }
     const target = event.target as HTMLElement | null;
@@ -111,6 +114,7 @@ export function bindEvents(): void {
     const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action]");
     if (!target) return;
     const action = target.dataset.action;
+    if (action && handlePlayClick(action, target)) return;
     if (action === "toggle-tree-children") {
       const id = target.dataset.id ?? "";
       if (collapsedBranches.has(id)) collapsedBranches.delete(id); else collapsedBranches.add(id);
@@ -338,7 +342,8 @@ export function bindEvents(): void {
       const session = activeSession();
       const last = session.messages[session.messages.length - 1];
       if (last?.id !== target.dataset.id || last.role !== "assistant" || last.aborted) return;
-      const choice = parseResponseOptions(displayAssistantText(last.content)).options[Number(target.dataset.index)];
+      const rawChoice = parseResponseOptions(displayAssistantText(last.content)).options[Number(target.dataset.index)];
+      const choice = rawChoice ? stripRedactTags(rawChoice) : "";
       if (!choice) return;
       set.draft([draft.trim(), choice].filter(Boolean).join("\n"));
       set.pendingCommand(null);
@@ -859,7 +864,7 @@ export function bindEvents(): void {
       setInspector(action === "open-settings" && !state.inspectorOpen);
     } else if (action === "settings-tab") {
       const tab = target.dataset.tab;
-      if (tab === "api" || tab === "appearance" || tab === "generation" || tab === "memory" || tab === "extensions" || tab === "prompts" || tab === "diagnostics" || tab === "data") {
+      if (tab === "status" || tab === "play" || tab === "api" || tab === "appearance" || tab === "generation" || tab === "memory" || tab === "extensions" || tab === "prompts" || tab === "diagnostics" || tab === "data") {
         setInspector(true, tab);
       }
     } else if (action === "create-backup") {
@@ -1077,6 +1082,7 @@ export function bindEvents(): void {
   });
 
   document.addEventListener("change", (event) => {
+    if (handlePlayChange(event.target)) return;
     const sillyInput = event.target as HTMLInputElement;
     if (sillyInput.dataset.sillyToggle) {
       const pkg = state.sillyPackages?.find(p => p.id === sillyInput.dataset.sillyToggle);

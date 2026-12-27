@@ -1,5 +1,8 @@
 /** 顶栏、对话列表与消息流视图。 */
-import type { CharacterCard, ChatMessage } from "@core/types.ts";
+import type { CharacterCard, ChatMessage, ChatSession } from "@core/types.ts";
+import { stripMvuBlocks } from "../../atelier-core/src/mvu.ts";
+import { stripRedactTags } from "../../atelier-core/src/redaction.ts";
+import { renderCandidateDock, renderRedactionAwareHtml } from "./play-panels.ts";
 import { state, streaming, convQuery, chatError, notice, quickPanel, draft, pendingCommand, ruleRenderGeneration, root, set, belongsToSession, highlightMessageId } from "./app-state.ts";
 import { activeCharacter, activeSession, sceneCard, importedCommands } from "./app-domain.ts";
 import { escapeHtml, avatarStyle, avatarInner, renderRichText, colorDialogue, fmtStart, fmtDay } from "./format.ts";
@@ -104,7 +107,15 @@ export function renderSidebar(): string {
   `;
 }
 
-export function renderMessage(msg: ChatMessage, _char: CharacterCard, isLast: boolean): string {
+export function renderMessageBodyHtml(shown: string, isUser: boolean, session: ChatSession, msgKey: string): string {
+  const cleaned = stripMvuBlocks(shown);
+  const kind = session.play?.redactKind ?? "bar";
+  if (isUser) return renderRedactionAwareHtml(cleaned, t => colorDialogue(escapeHtml(t)), msgKey, kind) ?? colorDialogue(escapeHtml(cleaned));
+  const text = parseResponseOptions(cleaned, false).text;
+  return renderRedactionAwareHtml(text, renderRichText, msgKey, kind) ?? renderRichText(text);
+}
+
+function renderMessage(msg: ChatMessage, _char: CharacterCard, isLast: boolean): string {
   const isUser = msg.role === "user";
   const session = activeSession();
   const metaParts: string[] = [];
@@ -115,6 +126,7 @@ export function renderMessage(msg: ChatMessage, _char: CharacterCard, isLast: bo
   }
   if (!isUser && msg.model) metaParts.push(msg.model);
   if (!isUser && msg.aborted) metaParts.push("已中止");
+  if (!isUser && session.mvu?.receipts?.some(r => r.messageId === msg.id)) metaParts.push("MVU 已结算");
   const userAvatar = isUser ? state.userPersonas?.find((p) => p.id === msg.personaId)?.avatarUrl : undefined;
   const meta = metaParts.length ? `<span class="message-attribution">${userAvatar ? `<img src="${escapeHtml(userAvatar)}" alt="" />` : ""}${escapeHtml(metaParts.join(" · "))}</span>` : "";
   const preset = state.presets.find(p => p.id === session.presetId) ?? state.presets[0];
@@ -126,13 +138,13 @@ export function renderMessage(msg: ChatMessage, _char: CharacterCard, isLast: bo
     characterName: _char.name,
     userName: session.personaName || "用户",
   });
-  const parsed = isUser ? null : parseResponseOptions(shown, Boolean(msg.aborted));
-  const body = isUser ? colorDialogue(escapeHtml(shown)) : renderRichText(parsed?.text ?? "");
+  const parsed = isUser ? null : parseResponseOptions(stripMvuBlocks(shown), Boolean(msg.aborted));
+  const body = renderMessageBodyHtml(shown, isUser, session, `${session.id}:${msg.id}`);
   const choices = parsed?.options.length ? `<div class="response-options" aria-label="角色提供的备选行动">
     <span class="response-options-label">备选行动</span>
     ${parsed.options.map((option, index) => `<button class="response-option" data-action="choose-response-option"
       data-id="${escapeHtml(msg.id)}" data-index="${index}" ${!isLast || streaming || msg.aborted ? "disabled" : ""}
-      title="填入输入框">${escapeHtml(option)}</button>`).join("")}
+      title="填入输入框">${escapeHtml(stripRedactTags(option))}</button>`).join("")}
     ${isLast && !streaming && !msg.aborted ? '<small>点击选项填入输入框</small>' : ""}
   </div>` : "";
   const variants = msg.alternatives ?? [];
@@ -186,7 +198,7 @@ export function renderChat(): string {
     pendingBubble = `
       <div class="msg assistant" id="stream-msg">
         <div class="msg-bubble assistant ${hasText ? "streaming" : "pending"}" id="stream-bubble">${
-          hasText ? renderRichText(parseResponseOptions(displayAssistantText(streaming.text), true).text) : `<span class="pending-text">${state.settings.deepThinking ? "深度思考中…" : escapeHtml(streaming.speakerName ?? char.name) + " 正在组织语言…"}</span>`
+          hasText ? (renderRedactionAwareHtml(parseResponseOptions(displayAssistantText(stripMvuBlocks(streaming.text)), true).text, renderRichText, `stream:${streaming.streamId}`, session.play?.redactKind ?? "bar") ?? renderRichText(parseResponseOptions(displayAssistantText(stripMvuBlocks(streaming.text)), true).text)) : `<span class="pending-text">${state.settings.deepThinking ? "深度思考中…" : escapeHtml(streaming.speakerName ?? char.name) + " 正在组织语言…"}</span>`
         }</div>
         <div class="msg-meta" id="stream-meta">${escapeHtml(streaming.model)}</div>
       </div>`;
@@ -207,7 +219,7 @@ export function renderChat(): string {
         <h1>${group ? "👥 " + escapeHtml(group.name) : escapeHtml(char.name)}</h1>
         <span class="sub">${group ? `${group.memberIds.length} 位角色 · ${group.strategy === "mention" ? "点名优先" : "轮流发言"}` : escapeHtml(session.title || sceneCard(char, session).scenario || char.description)}</span>
         <div class="spacer"></div>
-        ${session.groupId ? `<button class="ghost-btn" data-action="group-open-members">成员管理</button><button class="ghost-btn" data-action="group-next-speaker" ${streaming ? "disabled" : ""} title="让下一位角色接话">下一位发言</button><select id="group-speaker-select" title="指定发言角色（默认自动按策略）" ${streaming ? "disabled" : ""}><option value="" ${!groupPreferredSpeaker ? "selected" : ""}>自动发言</option>${(state.groups?.find(g => g.id === session.groupId)?.memberIds ?? []).map(mid => { const m = state.characters.find(c => c.id === mid); return m ? `<option value="${escapeHtml(m.id)}" ${groupPreferredSpeaker === m.id ? "selected" : ""}>${escapeHtml(m.name)}</option>` : ""; }).join("")}</select>` : `<button class="ghost-btn" data-action="open-context-binding" ${streaming ? "disabled" : ""} title="卡版本、世界书、人设、常驻指导与提示词预设">${uiIcon("card")} 资料 / 上下文</button>`}<button class="ghost-btn" data-action="manage-chats" ${streaming ? "disabled" : ""}>${uiIcon("branch")} 对话与分支</button>
+        ${session.groupId ? `<button class="ghost-btn" data-action="group-open-members">成员管理</button><button class="ghost-btn" data-action="group-next-speaker" ${streaming ? "disabled" : ""} title="让下一位角色接话">下一位发言</button><select id="group-speaker-select" title="指定发言角色（默认自动按策略）" ${streaming ? "disabled" : ""}><option value="" ${!groupPreferredSpeaker ? "selected" : ""}>自动发言</option>${(state.groups?.find(g => g.id === session.groupId)?.memberIds ?? []).map(mid => { const m = state.characters.find(c => c.id === mid); return m ? `<option value="${escapeHtml(m.id)}" ${groupPreferredSpeaker === m.id ? "selected" : ""}>${escapeHtml(m.name)}</option>` : ""; }).join("")}</select>` : `<button class="ghost-btn" data-action="open-context-binding" ${streaming ? "disabled" : ""} title="卡版本、世界书、人设、常驻指导与提示词预设">${uiIcon("card")} 资料 / 上下文</button>`}<button class="ghost-btn head-play-btn" data-action="open-play-tab" data-tab="status" ${streaming ? "disabled" : ""} title="查看当前会话的 MVU 状态卡与结算回执">酒馆状态</button><button class="ghost-btn head-play-btn" data-action="open-play-tab" data-tab="play" ${streaming ? "disabled" : ""} title="本局设置：预设、前后台模型、候选项与 MVU">本局设置</button><button class="ghost-btn" data-action="manage-chats" ${streaming ? "disabled" : ""}>${uiIcon("branch")} 对话与分支</button>
       </div>
       <div class="messages-wrap">
         <div class="messages" id="messages">
@@ -218,6 +230,7 @@ export function renderChat(): string {
         </button>
       </div>
       <div class="composer">
+        ${renderCandidateDock(session)}
         ${quickPanel ? renderQuickPanel(quickPanel, state.quickPhrases ?? [], [...(state.quickCommands ?? []), ...importedCommands()], escapeHtml) : ""}
         <div class="composer-box">
           <button class="composer-command prompt-preview-button" data-action="open-prompt-preview" title="预览发送给模型的提示词" aria-label="提示词预览" ${streaming ? "disabled" : ""}>${uiIcon("prompt")}<span>提示词</span></button>
@@ -247,7 +260,7 @@ export function applyDisplayRules(): void {
       characterName: activeCharacter().name,
       userName: session.personaName || "用户",
     });
-    const html = message.role === "user" ? colorDialogue(escapeHtml(shown)) : renderRichText(parseResponseOptions(shown, Boolean(message.aborted)).text);
+    const html = renderMessageBodyHtml(shown, message.role === "user", session, `${session.id}:${message.id}`);
     if (node.innerHTML !== html) node.innerHTML = html;
   }
 }

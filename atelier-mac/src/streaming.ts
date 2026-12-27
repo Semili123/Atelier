@@ -22,6 +22,11 @@ import { newId, nowIso } from "./state.ts";
 import { state, draft, chatError, notice, quickPanel, pendingCommand, streaming, streamController, stickBottom, requestDiagnostics, set, scheduleSave, type StreamingState } from "./app-state.ts";
 import { renderRichText } from "./format.ts";
 import { displayAssistantText } from "./chat-view.ts";
+import { renderRedactionAwareHtml } from "./play-panels.ts";
+import { stripMvuBlocks, buildMvuContextPrompt } from "../../atelier-core/src/mvu.ts";
+import { applySessionPresetMode, buildPlayPromptExtras, resolveForegroundRoute } from "../../atelier-core/src/play-settings.ts";
+import { clearSessionCandidates, generateCandidatesForSession } from "./candidate-controller.ts";
+import { runMvuSettlement } from "./mvu-controller.ts";
 import { showToast } from "./app-render.ts";
 import { streamCharacterName, activeCharacter, activeSession, sceneCard, memoryText, markMemoryDirty, activePreset, activeProvider, providerKey, previewModel, contextPreset, runTrackedExtension } from "./app-domain.ts";
 import { resolveSessionContext } from "./context-binding.ts";
@@ -50,7 +55,8 @@ export function updateStreamingBubble(): void {
     render();
     return;
   }
-  el.innerHTML = renderRichText(parseResponseOptions(displayAssistantText(streaming.text), true).text);
+  const streamShown = parseResponseOptions(displayAssistantText(stripMvuBlocks(streaming.text)), true).text;
+  el.innerHTML = renderRedactionAwareHtml(streamShown, renderRichText, `stream:${streaming.streamId}`, streaming.session.play?.redactKind ?? "bar") ?? renderRichText(streamShown);
   el.classList.remove("pending");
   el.classList.add("streaming");
   const messagesEl = document.getElementById("messages");
@@ -72,6 +78,7 @@ function currentVariantState(session: ChatSession) {
     macroVariables: session.macroVariables ? structuredClone(session.macroVariables) : undefined,
     worldEffects: session.worldEffects ? structuredClone(session.worldEffects) : undefined,
     memorySummary: session.memorySummary,
+    mvu: session.mvu ? structuredClone(session.mvu) : undefined,
   };
 }
 
@@ -102,6 +109,8 @@ export function switchMessageAlternative(session: ChatSession, msgId: string, in
   if (target.worldEffects) session.worldEffects = structuredClone(target.worldEffects);
   if (target.memorySummary !== undefined) session.memorySummary = target.memorySummary;
   else delete session.memorySummary;
+  if (target.mvu) session.mvu = structuredClone(target.mvu);
+  else if (session.mvu) delete session.mvu;
   msg.alternativeIndex = clamped;
   msg.contextContent = undefined;
   msg.content = msg.alternatives[clamped];
@@ -243,6 +252,14 @@ export async function finishStream(streamId: string, mode: "done" | "aborted" | 
   render();
   scheduleSave();
   if (mode === "done" && commitable) maybeAutoSummarize(s.ownerKey ?? s.charId, s.session);
+  if (mode === "done" && commitable && finalText.trim()) {
+    if (s.session.play?.mvuEnabled && s.session.mvu && s.session.play.mvuAutoSettle !== false) {
+      void runMvuSettlement(s.session);
+    }
+    if (s.session.play?.autoCandidates) {
+      void generateCandidatesForSession(s.session);
+    }
+  }
 }
 
 export function abortStream(): void {
@@ -265,7 +282,8 @@ export async function sendMessage(command?: QuickCommand, override?: string): Pr
   const activeCommand = command ?? attached;
   const text = (override ?? draft).trim();
   if (!text && !activeCommand?.rewrite) return;
-  const provider = activeProvider();
+  const fgRoute = resolveForegroundRoute(state.providers, session, { activeProviderId: state.settings.activeProviderId, activeModel: state.settings.activeModel });
+  const provider = state.providers.find(p => p.id === fgRoute.providerId) ?? activeProvider();
   if (!provider) return;
   if (!provider.baseUrl.trim()) {
     set.chatError("当前平台还没有 Base URL，请在右侧「模型平台」中补全");
@@ -273,7 +291,7 @@ export async function sendMessage(command?: QuickCommand, override?: string): Pr
     render();
     return;
   }
-  if (!state.settings.activeModel.trim()) {
+  if (!fgRoute.model.trim()) {
     set.chatError("当前平台还没有可选模型，请在右侧补全模型列表后再试");
     set.notice("");
     render();
@@ -296,6 +314,7 @@ export async function sendMessage(command?: QuickCommand, override?: string): Pr
     excludeFromContext: activeCommand && (activeCommand.temporary || !activeCommand.keepText) || undefined,
     promptInstruction: activeCommand?.keepPrompt && !activeCommand.temporary ? activeCommand.prompt : undefined };
   session.messages.push(userMsg);
+  clearSessionCandidates(session.id);
   session.updatedAt = nowIso();
   advanceStory(session);
   if (override === undefined) set.draft("");
@@ -308,7 +327,7 @@ export async function sendMessage(command?: QuickCommand, override?: string): Pr
 
 }
 
-export function assembleActivePrompt(session: ChatSession, replaceMessageId?: string, command?: QuickCommand, currentMessageId?: string, persistVariables = false, preferredSpeakerId = "", presetDraft?: ReturnType<typeof activePreset>) {
+export function assembleActivePrompt(session: ChatSession, replaceMessageId?: string, command?: QuickCommand, currentMessageId?: string, persistVariables = false, preferredSpeakerId = "", presetDraft?: ReturnType<typeof activePreset>, modelOverride?: string) {
   const group = session.groupId ? state.groups?.find(g => g.id === session.groupId) : undefined;
   const members = group ? group.memberIds.map(id => state.characters.find(c => c.id === id)).filter((c): c is NonNullable<typeof c> => Boolean(c)) : [];
   const speaker = group ? (chooseNextSpeaker(group, session.messages, members, preferredSpeakerId || groupPreferredSpeaker || undefined) ?? members[0]) : undefined;
@@ -322,9 +341,11 @@ export function assembleActivePrompt(session: ChatSession, replaceMessageId?: st
   const personaId = resolved?.personaId ?? session.personaId;
   const personaPlacement = resolved?.personaPlacement ?? session.personaPlacement;
   const personaDepth = resolved?.personaDepth ?? session.personaDepth;
-  const provider = activeProvider();
-  const extendedPreset = applyExtensions(preset, state.extensions ?? []);
-  const modelInstructions = modelPromptText(provider.modelPrompts, state.settings.activeModel);
+  const sessionPreset = applySessionPresetMode(preset, session.play);
+  const fgRoute = resolveForegroundRoute(state.providers, session, { activeProviderId: state.settings.activeProviderId, activeModel: state.settings.activeModel });
+  const provider = state.providers.find(p => p.id === fgRoute.providerId) ?? activeProvider();
+  const extendedPreset = applyExtensions(sessionPreset, state.extensions ?? []);
+  const modelInstructions = modelPromptText(provider.modelPrompts, modelOverride || fgRoute.model);
   if (modelInstructions) extendedPreset.systemPrompt = [extendedPreset.systemPrompt, modelInstructions].filter(Boolean).join("\n\n");
   const rag = ragContext(session.messages, replaceMessageId, currentMessageId);
   const macroVariables = {
@@ -339,8 +360,8 @@ export function assembleActivePrompt(session: ChatSession, replaceMessageId?: st
   ];
   const scripts = promptScripts(allRules, {
     cardExtensions: char.extensions as Record<string, unknown> | undefined,
-    presetExtensions: (preset.sourceSettings?.extensions as Record<string, unknown> | undefined) ??
-      (preset.sourceSettings?.regex_scripts ? { regex_scripts: preset.sourceSettings.regex_scripts } : undefined),
+    presetExtensions: (sessionPreset.sourceSettings?.extensions as Record<string, unknown> | undefined) ??
+      (sessionPreset.sourceSettings?.regex_scripts ? { regex_scripts: sessionPreset.sourceSettings.regex_scripts } : undefined),
   });
   const expandForRegex = (text: string) => expandMacros(text, {
     character: { name: charName, description: "", personality: "", scenario: "", firstMessage: "", exampleDialogues: [] },
@@ -360,7 +381,7 @@ export function assembleActivePrompt(session: ChatSession, replaceMessageId?: st
       if (m.promptInstruction) kept.push({ m: { ...m, role: "system" }, raw: m.promptInstruction });
       return;
     }
-    const rawContent = m.contextContent ?? m.content;
+    const rawContent = stripMvuBlocks(m.contextContent ?? m.content);
     historyCount++;
     const baseText = m.role === "assistant" ? parseResponseOptions(rawContent).text || "（提供了备选行动）" : rawContent;
     kept.push({
@@ -431,6 +452,13 @@ export function assembleActivePrompt(session: ChatSession, replaceMessageId?: st
       role: "system", content: `【本次重写指导】\n${session.pendingGuidance.trim()}\n（仅对本次生成生效）`,
     });
   }
+  const mvuActive = Boolean(session.play?.mvuEnabled && session.mvu);
+  for (const extra of buildPlayPromptExtras(session.play, mvuActive)) {
+    assembled.messages.push({ role: "system", content: extra });
+  }
+  if (mvuActive && session.mvu) {
+    assembled.messages.push({ role: "system", content: buildMvuContextPrompt(session.mvu.statData) });
+  }
   if (group && speaker) {
     const block = buildGroupInstruction(group, speaker, members);
     const pos = assembled.messages.length ? assembled.messages.length : 0;
@@ -441,8 +469,11 @@ export function assembleActivePrompt(session: ChatSession, replaceMessageId?: st
 
 export async function startResponse(session: ChatSession, replaceMessageId?: string, command?: QuickCommand, currentMessageId?: string, preferredSpeakerId = ""): Promise<void> {
   if (streaming) return;
-  const provider = activeProvider();
-  if (!provider?.baseUrl.trim() || !state.settings.activeModel.trim()) {
+  clearSessionCandidates(session.id);
+  const fgRoute = resolveForegroundRoute(state.providers, session, { activeProviderId: state.settings.activeProviderId, activeModel: state.settings.activeModel });
+  const provider = state.providers.find(p => p.id === fgRoute.providerId) ?? activeProvider();
+  const foregroundModel = fgRoute.model.trim();
+  if (!provider?.baseUrl.trim() || !foregroundModel) {
     set.chatError("请先在设置中选择模型平台和模型。");
     render();
     return;
@@ -453,9 +484,9 @@ export async function startResponse(session: ChatSession, replaceMessageId?: str
   const sessionPreset = (): ReturnType<typeof activePreset> => {
     if (session.groupId) {
       const base = activePreset();
-      return { ...base, worldInfo: structuredClone(base.worldInfo) };
+      return applySessionPresetMode({ ...base, worldInfo: structuredClone(base.worldInfo) }, session.play);
     }
-    return resolveSessionContext(state, session, ownerCard).preset;
+    return applySessionPresetMode(resolveSessionContext(state, session, ownerCard).preset, session.play);
   };
   const presetDraft = sessionPreset();
   set.chatError("");
@@ -465,7 +496,7 @@ export async function startResponse(session: ChatSession, replaceMessageId?: str
   // 同步占位，堵住 beforeWorld 与向量预热 await 期间的并发发起窗口
   set.streaming({ streamId, charId: char.id, sessionId: session.id,
     ownerKey: session.groupId ? `group:${session.groupId}` : char.id,
-    session, model: state.settings.activeModel, text: "", replaceMessageId, command, preparing: true });
+    session, model: foregroundModel, text: "", replaceMessageId, command, preparing: true });
   render();
   // ESM 活绑定：set.streaming() 写入模块绑定，但 TS 控制流分析看不到，
   // 在 `if (streaming) return` 之后会把 streaming 收窄成 null。这里显式回读。
@@ -488,13 +519,13 @@ export async function startResponse(session: ChatSession, replaceMessageId?: str
       }
     }
   }
-  let assembled = assembleActivePrompt(session, replaceMessageId, command, currentMessageId, false, preferredSpeakerId, presetDraft);
+  let assembled = assembleActivePrompt(session, replaceMessageId, command, currentMessageId, false, preferredSpeakerId, presetDraft, foregroundModel);
   const vecCfg = resolveVectorConfig(state.settings, state.providers);
   if (vecCfg && vecCfg.mode !== "local") {
     try {
       await warmVectorIndex(presetDraft.worldInfo, session.messages.at(-1)?.content ?? "", vecCfg, providerKey(provider.id));
       if (liveStream()?.streamId !== streamId) return;
-      assembled = assembleActivePrompt(session, replaceMessageId, command, currentMessageId, false, preferredSpeakerId, presetDraft);
+      assembled = assembleActivePrompt(session, replaceMessageId, command, currentMessageId, false, preferredSpeakerId, presetDraft, foregroundModel);
     } catch { /* 外部向量不可用时自动回退内置向量 */ }
   }
   if (liveStream()?.streamId !== streamId) return;
@@ -512,8 +543,9 @@ export async function startResponse(session: ChatSession, replaceMessageId?: str
     else lastUser.content = result.text;
   }
 
-  assembled.totalTokens = assembled.messages.reduce((sum, message) => sum + countTokens(message.content, state.settings.activeModel) + 4, 0);
-  const model = state.settings.activeModel;
+  const model = foregroundModel;
+  session.modelId = model;
+  assembled.totalTokens = assembled.messages.reduce((sum, message) => sum + countTokens(message.content, model) + 4, 0);
   const diagnostic = makeRequestDiagnostic(streamId, assembled, presetDraft, model, provider.protocol, session);
   diagnostic.status = "streaming"; diagnostic.startedAt = performance.now();
   requestDiagnostics.unshift(diagnostic);

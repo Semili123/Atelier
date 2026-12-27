@@ -1,10 +1,10 @@
 {
   "schema": 1,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "arch": "arm64",
-  "artifact": "Atelier-0.2.0-macos-arm64.zip",
-  "sourceSha256": "1d4c46124aea4a8fa816dac54088d5079946a9e430adba456af6fbe9dcbd3c4e",
-  "sourceCommit": "31602423556f4829d2108dc6e399aacece02ae02",
-  "packagedAt": "2026-12-27T21:12:03+08:00",
+  "artifact": "Atelier-0.3.0-macos-arm64.zip",
+  "sourceSha256": "b4af142c4da5d46cf0fc26f45da2b440e17bbeab25fab0cc96655d1d82b59ce0",
+  "sourceCommit": "134d3ee0d494cbd900f37208e6218fd8a7025213",
+  "packagedAt": "2026-12-27T22:04:32+08:00",
   "keepArchives": 2
 }

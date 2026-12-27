@@ -15,6 +15,8 @@ import { renderModelPrompts } from "./model-prompts.ts";
 import { renderPresetManager, renderDiagnostics } from "./prompt-manager.ts";
 import { renderSampler } from "./sampler.ts";
 import { renderDataSettings } from "./backup-panel.ts";
+import { renderMvuStatusPanel, renderPlaySettingsPanel } from "./play-panels.ts";
+import { activeSession } from "./app-domain.ts";
 
 export function setInspector(open: boolean, tab = settingsTab): void {
   state.inspectorOpen = open;
@@ -62,16 +64,17 @@ export function renderInspector(): string {
     <aside class="inspector ${state.inspectorOpen ? "" : "closed"}">
       <div class="settings-head">
         <div class="row">
-          <div class="settings-heading" style="flex:1">设置</div>
+          <div class="settings-heading" style="flex:1">${settingsTab === "status" ? "酒馆状态" : settingsTab === "play" ? "本局设置" : "设置"}</div>
           <button class="settings-close" data-action="close-settings" aria-label="关闭设置" title="关闭设置">${uiIcon("close")}</button>
         </div>
         <nav class="settings-tabs" aria-label="设置分类">
-          ${([["api", "模型"], ["generation", "生成"], ["prompts", "提示词"], ["memory", "记忆"], ["extensions", "扩展"], ["diagnostics", "诊断"], ["appearance", "外观"], ["data", "数据"]] as const).map(([id, label]) =>
+          ${([["status", "酒馆状态"], ["play", "本局设置"], ["api", "模型"], ["generation", "生成"], ["prompts", "提示词"], ["memory", "记忆"], ["extensions", "扩展"], ["diagnostics", "诊断"], ["appearance", "外观"], ["data", "数据"]] as const).map(([id, label]) =>
             `<button class="settings-tab ${settingsTab === id ? "selected" : ""}" data-action="settings-tab" data-tab="${id}" aria-pressed="${settingsTab === id}">${uiIcon(id)}<span>${label}</span></button>`
           ).join("")}
         </nav>
       </div>
       <div class="inspector-scroll" data-tab="${settingsTab}">
+        ${settingsTab === "status" ? renderMvuStatusPanel(activeSession()) : settingsTab === "play" ? renderPlaySettingsPanel(activeSession()) : ""}
         ${settingsTab === "appearance" ? `<div class="section">
           <div class="section-title">界面模式</div>
           <div class="mode-options">

@@ -214,6 +214,55 @@ export interface Preset {
   usePresetSampling?: boolean;
 }
 
+export interface MvuPatchOperation {
+  op: "add" | "replace" | "remove" | "delta";
+  path: string;
+  value?: unknown;
+}
+
+export interface MvuChange {
+  path: string;
+  op: string;
+  before?: unknown;
+  after?: unknown;
+}
+
+export interface MvuReceipt {
+  id: string;
+  at: string;
+  messageId?: string;
+  model?: string;
+  summary?: string;
+  manual?: boolean;
+  changes: MvuChange[];
+}
+
+export interface SessionMvuState {
+  /** 对应 DSH / MagVarUpdate 中的 stat_data 变量树。 */
+  statData: Record<string, unknown>;
+  updatedAt: string;
+  initializedFrom?: string;
+  receipts?: MvuReceipt[];
+  lastError?: string;
+}
+
+/** 本局设置：只覆盖当前会话，不修改全局默认配置。 */
+export interface SessionPlaySettings {
+  /** 格式 `${providerId}::${model}` 或纯模型名；空 = 跟随全局模型。 */
+  foregroundModelId?: string;
+  /** 格式同上；空 = 跟随前台模型。 */
+  backgroundModelId?: string;
+  presetMode?: "inherit" | "none";
+  candidateCount?: "few" | "medium" | "many";
+  autoCandidates?: boolean;
+  candidateAction?: "fill" | "send";
+  redactionPrompt?: boolean;
+  redactKind?: "bar" | "glitch";
+  mvuEnabled?: boolean;
+  mvuAutoSettle?: boolean;
+  mvuRules?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: Role;
@@ -237,6 +286,7 @@ export interface ChatMessage {
     macroVariables?: ChatSession["macroVariables"];
     worldEffects?: Record<string, WorldEffect>;
     memorySummary?: string;
+    mvu?: SessionMvuState;
   }>;
   /** 群聊发言角色 id 与名字（或导入 ST 时的 name）。 */
   speakerId?: string;
@@ -288,6 +338,10 @@ export interface ChatSession {
   familyAnchor?: string;
   /** 权威剧情时间线：分支、单调递增 revision 与可回退检查点。 */
   timeline?: StoryTimeline;
+  /** 本局设置（前后台模型、候选数量、预设模式、MVU 与涂黑开关）。 */
+  play?: SessionPlaySettings;
+  /** 当前分支生效的 MVU 变量状态与结算回执。 */
+  mvu?: SessionMvuState;
   /** 按分支隔离的历史原文召回冷却（key = messageId），避免同一原文反复占用上下文。 */
   recallCooldowns?: Record<string, { branchId: string; turn: number; hash: string; at: number }>;
   createdAt: string;
@@ -305,6 +359,7 @@ export interface StoryCheckpoint {
   memory?: ChatMemory;
   worldEffects?: Record<string, WorldEffect>;
   macroVariables?: ChatSession["macroVariables"];
+  mvu?: SessionMvuState;
   greetingIndex?: number;
 }
 
