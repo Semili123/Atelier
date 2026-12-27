@@ -12,9 +12,10 @@
     "preview:web": "vite preview",
     "tauri": "tauri",
     "dev": "tauri dev",
-    "build": "npm run build:tauri && npm run package:release",
+    "build": "python3 ../scripts/iterate_release.py --bump none",
     "build:tauri": "tauri build --bundles app",
-    "package:release": "sh scripts/package-release.sh"
+    "package:release": "python3 ../scripts/iterate_release.py --bump none",
+    "iterate": "python3 ../scripts/iterate_release.py"
   },
   "dependencies": {
     "@jitl/quickjs-wasmfile-release-sync": "^0.32.0",

@@ -1,0 +1,19 @@
+#!/bin/sh
+# 模型/Agent 无关兜底：任何 git commit 后检查源码指纹与旧版残留。
+# 已是最新时毫秒级退出；有代码变化时自动升版本、打包、清理并生成独立 release 提交。
+set -u
+if [ "${ATELIER_RELEASE_HOOK_DISABLE:-0}" = "1" ]; then
+  exit 0
+fi
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+if [ ! -f "$ROOT/scripts/iterate_release.py" ]; then
+  exit 0
+fi
+cd "$ROOT" || exit 0
+echo "[atelier-hook] 检查提交后是否需要迭代打包与旧版清理…"
+python3 "$ROOT/scripts/iterate_release.py" --from-hook --commit
+rc=$?
+if [ $rc -ne 0 ]; then
+  echo "[atelier-hook] 自动迭代打包未成功。代码提交已保留，但新软件包尚未生成；修复后请运行 python3 scripts/iterate_release.py。" >&2
+fi
+exit $rc

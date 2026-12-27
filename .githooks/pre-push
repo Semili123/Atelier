@@ -1,0 +1,6 @@
+#!/bin/sh
+# 禁止推送“代码已改但未打包 / 顶层残留旧版软件”的状态。
+set -eu
+ROOT=$(git rev-parse --show-toplevel)
+cd "$ROOT"
+exec python3 "$ROOT/scripts/check_release_needed.py"
