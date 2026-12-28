@@ -1,83 +1,6 @@
 import AppKit
 import Foundation
-import Security
 import SwiftUI
-
-enum SidebarMode: String, CaseIterable {
-    case play = "游玩"
-    case cards = "卡片"
-}
-
-enum MainContentTab: String, CaseIterable {
-    case chat = "对话"
-    case gallery = "画廊"
-}
-
-enum InspectorTab: String {
-    case status = "酒馆状态"
-    case session = "本局设置"
-}
-
-/// 原生样品专属钥匙串条目（service 与 Tauri 正式版隔离，绝不修改正式版写入的 com.atelier.mac 条目）。
-enum NativeKeychain {
-    static let service = "com.atelier.native-sample"
-
-    static func read(account: String, service: String = service) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-
-    @discardableResult
-    static func save(account: String, secret: String) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        let data = Data(secret.utf8)
-        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if status == errSecSuccess { return true }
-        if status == errSecItemNotFound {
-            var add = query
-            add[kSecValueData as String] = data
-            add[kSecAttrLabel as String] = "Atelier Native 样品 API Key"
-            return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
-        }
-        return false
-    }
-
-    @discardableResult
-    static func delete(account: String, service: String = service) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
-    }
-
-    /// 只读正式版 `com.atelier.mac` 中已保存的 Key，并复制到原生版自己的条目；不修改正式版条目。
-    static func importLegacyKey(providerId: String) -> Bool {
-        let legacyService = "com.atelier.mac"
-        let accounts = ["provider:\(providerId)", "api_key"]
-        for account in accounts {
-            if let secret = read(account: account, service: legacyService), !secret.isEmpty {
-                return save(account: "provider:\(providerId)", secret: secret)
-            }
-        }
-        return false
-    }
-}
 
 /// API Key 本地存储：保存在数据目录的 native-api-keys.json，权限 0600。
 /// 不再在启动/读模型/保存时访问系统钥匙串，避免 ad-hoc 签名更新后每次启动弹出钥匙串密码框。
@@ -146,23 +69,12 @@ final class Store: ObservableObject {
     @Published var providerName: String = "自定义"
     @Published var personaName: String = "玩家"
     @Published var contextLength: Int = 8192
-    @Published var quickPhrases: [QuickPhrase] = []
-    @Published var quickCommands: [QuickCommand] = []
     @Published var loadError: String? = nil
 
     // 界面选择状态
-    @Published var sidebarMode: SidebarMode = .play
-    @Published var mainTab: MainContentTab = .chat
-    @Published var inspectorTab: InspectorTab = .status
     @Published var sidebarSelection: String? = nil
     @Published var selectedSessionKey: String? = nil
     @Published var selectedCharacterId: String? = nil
-    @Published var cardDetailId: String? = nil
-    @Published var showInspector: Bool = true
-    @Published var showCommandPalette: Bool = false
-    @Published var showDiceSheet: Bool = false
-    @Published var settingsTab: String = "model"
-    @Published var focusMode: Bool = false
     @Published var sidebarQuery: String = ""
     @Published var statusBanner: String? = nil
 
@@ -184,7 +96,6 @@ final class Store: ObservableObject {
     @Published var fontSize: Double = 15
     @Published var useSerifFont: Bool = true
 
-    private var imageCache: [String: NSImage] = [:]
     private var rawFileDicts: [String: [String: Any]] = [:]
     private var sessionFilePathByKey: [String: String] = [:]
     private var generationTask: Task<Void, Never>?
@@ -310,27 +221,6 @@ final class Store: ObservableObject {
                     worldEntries: worldEntries
                 )
             }
-            quickPhrases = JSONField.list(lib["quickPhrases"]).compactMap { raw in
-                guard let p = raw as? [String: Any] else { return nil }
-                let id = JSONField.string(p["id"])
-                guard !id.isEmpty else { return nil }
-                return QuickPhrase(id: id, name: JSONField.string(p["name"], default: "短语"), text: JSONField.string(p["text"]))
-            }
-            quickCommands = JSONField.list(lib["quickCommands"]).compactMap { raw in
-                guard let c = raw as? [String: Any] else { return nil }
-                let id = JSONField.string(c["id"])
-                guard !id.isEmpty else { return nil }
-                return QuickCommand(
-                    id: id,
-                    name: JSONField.string(c["name"], default: "指令"),
-                    mode: JSONField.string(c["mode"], default: "direct"),
-                    text: JSONField.string(c["text"]),
-                    prompt: JSONField.string(c["prompt"]),
-                    rewrite: JSONField.bool(c["rewrite"]),
-                    keepPrompt: JSONField.bool(c["keepPrompt"]),
-                    temporary: JSONField.bool(c["temporary"])
-                )
-            }
             let defaultPersonaId = JSONField.string(lib["defaultPersonaId"])
             let personas = JSONField.list(lib["userPersonas"]).compactMap { $0 as? [String: Any] }
             personaName = (personas.first(where: { JSONField.string($0["id"]) == defaultPersonaId }) ?? personas.first)
@@ -378,12 +268,8 @@ final class Store: ObservableObject {
                     personality: JSONField.string(dict["personality"]),
                     scenario: JSONField.string(dict["scenario"]),
                     firstMessage: JSONField.string(dict["firstMessage"]),
-                    alternateGreetings: JSONField.list(dict["alternateGreetings"]).map { JSONField.string($0) },
-                    tags: JSONField.list(dict["tags"]).map { JSONField.string($0) },
                     avatarURL: resolveMediaURL(JSONField.string(dict["avatarUrl"])),
-                    portraitURL: resolveMediaURL(JSONField.string(dict["portraitUrl"])),
-                    loreEntries: lore,
-                    creatorNotes: JSONField.string(src["creator_notes"])
+                    loreEntries: lore
                 ))
             }
             characters = loadedChars.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -462,8 +348,6 @@ final class Store: ObservableObject {
                 alternativeIndex: idx
             ))
         }
-        let mvu = JSONField.dict(s["mvu"])
-        let statData = JSONField.dict(mvu["statData"])
         return SessionItem(
             id: id,
             characterId: charId,
@@ -472,7 +356,6 @@ final class Store: ObservableObject {
             updatedAt: updated,
             messages: msgs,
             isArchived: archived,
-            mvuStatData: statData,
             modelId: JSONField.string(s["modelId"]),
             presetId: JSONField.string(s["presetId"])
         )
@@ -487,15 +370,6 @@ final class Store: ObservableObject {
         if raw.hasPrefix("file://") { return URL(string: raw) }
         if raw.hasPrefix("/") { return URL(fileURLWithPath: raw) }
         return nil
-    }
-
-    func cachedImage(for url: URL?, maxPixel: CGFloat = 640) -> NSImage? {
-        guard let url = url else { return nil }
-        let key = "\(url.path)#\(Int(maxPixel))"
-        if let cached = imageCache[key] { return cached }
-        let img = NSImage.loadResized(from: url, maxPixel: maxPixel)
-        if let img = img { imageCache[key] = img }
-        return img
     }
 
     var sessionsByCharacter: [String: [SessionItem]] {
@@ -588,10 +462,6 @@ final class Store: ObservableObject {
         UserDefaults.standard.set(enabled, forKey: streamEnabledDefaultsKey)
     }
 
-    var runnableQuickCommands: [QuickCommand] {
-        quickCommands.filter { $0.mode == "direct" || $0.mode == "fill" }
-    }
-
     var canSendDraft: Bool {
         guard let s = currentSession, !s.isArchived, !isGenerating else { return false }
         return !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -605,29 +475,11 @@ final class Store: ObservableObject {
         currentSession?.messages.last?.role == "assistant"
     }
 
-    func sessionForCharacter(_ card: CharacterCard) -> SessionItem? {
-        let own = sessions.filter { $0.characterId == card.id }
-        return own.first(where: { !$0.isArchived }) ?? own.first
-    }
-
     func selectSession(_ item: SessionItem) {
         if isGenerating { stopGenerating() }
         selectedCharacterId = item.characterId
         selectedSessionKey = item.key
         sidebarSelection = "sess:\(item.key)"
-        cardDetailId = nil
-        mainTab = .chat
-    }
-
-    func openCardDetail(_ card: CharacterCard) {
-        selectedCharacterId = card.id
-        let own = sessions.filter { $0.characterId == card.id }
-        if currentSession?.characterId != card.id, let firstSess = own.first(where: { !$0.isArchived }) ?? own.first {
-            selectedSessionKey = firstSess.key
-            sidebarSelection = "sess:\(firstSess.key)"
-        }
-        cardDetailId = card.id
-        showInspector = true
     }
 
     // MARK: - 对话引擎与存档写入
@@ -640,39 +492,6 @@ final class Store: ObservableObject {
     func hasStoredAPIKey(for providerId: String) -> Bool {
         if let env = ProcessInfo.processInfo.environment["ATELIER_API_KEY"], !env.isEmpty { return true }
         return !(NativeSecretFile.read(nativeSecretURL, account: "provider:\(providerId)") ?? "").isEmpty
-    }
-
-    func hasStoredAPIKey() -> Bool {
-        guard let pid = currentProvider?.id else { return false }
-        return hasStoredAPIKey(for: pid)
-    }
-
-    @discardableResult
-    func saveAPIKey(_ key: String) -> Bool {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let pid = currentProvider?.id, !trimmed.isEmpty else { return false }
-        return NativeSecretFile.save(nativeSecretURL, account: "provider:\(pid)", secret: trimmed)
-    }
-
-    /// 仅在用户主动点击「读取旧版 Key」时访问一次系统钥匙串，把找到的 Key 复制进本地文件。
-    @discardableResult
-    func importLegacyAPIKey() -> Bool {
-        guard let pid = currentProvider?.id else { return false }
-        return importLegacyAPIKey(providerId: pid)
-    }
-
-    @discardableResult
-    func importLegacyAPIKey(providerId: String) -> Bool {
-        let accounts = ["provider:\(providerId)", "api_key"]
-        let services = ["com.atelier.mac", NativeKeychain.service]
-        for service in services {
-            for account in accounts {
-                if let secret = NativeKeychain.read(account: account, service: service), !secret.isEmpty {
-                    return NativeSecretFile.save(nativeSecretURL, account: "provider:\(providerId)", secret: secret)
-                }
-            }
-        }
-        return false
     }
 
     func apiKeyForProviderID(_ providerId: String) -> String {
@@ -851,36 +670,13 @@ final class Store: ObservableObject {
         return (provider, model, key)
     }
 
-    func applyQuickPhrase(_ phrase: QuickPhrase) {
-        guard !isGenerating else { return }
-        draftText += phrase.text
-    }
-
-    func applyQuickCommand(_ command: QuickCommand) {
-        guard !isGenerating else { return }
-        if command.mode == "fill" {
-            let piece = command.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !piece.isEmpty {
-                draftText = draftText.isEmpty ? piece : draftText + "\n" + piece
-            }
-            return
-        }
-        if command.rewrite, isLastMessageAssistant {
-            regenerateLast(extraInstruction: command.prompt)
-            return
-        }
-        let text = command.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || !command.name.isEmpty else { return }
-        sendMessage(text.isEmpty ? "（\(command.name)）" : text, extraInstruction: command.prompt)
-    }
-
     func sendCurrentDraft() {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         sendMessage(text)
     }
 
-    func sendMessage(_ rawText: String, extraInstruction: String = "") {
+    func sendMessage(_ rawText: String) {
         guard !isGenerating else { return }
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
@@ -915,8 +711,7 @@ final class Store: ObservableObject {
             preset: currentPreset,
             userName: personaName,
             history: updated.messages,
-            contextLength: contextLength,
-            extraInstruction: extraInstruction
+            contextLength: contextLength
         )
         beginGeneration(
             sessionKey: session.key,
@@ -928,7 +723,7 @@ final class Store: ObservableObject {
         )
     }
 
-    func regenerateLast(extraInstruction: String = "") {
+    func regenerateLast() {
         guard !isGenerating else { return }
         guard let session = currentSession, !session.isArchived else {
             statusBanner = "归档会话只读，无法重新生成。"
@@ -947,8 +742,7 @@ final class Store: ObservableObject {
             preset: currentPreset,
             userName: personaName,
             history: history,
-            contextLength: contextLength,
-            extraInstruction: extraInstruction
+            contextLength: contextLength
         )
         beginGeneration(
             sessionKey: session.key,
@@ -1011,12 +805,6 @@ final class Store: ObservableObject {
         lastStreamPublish = .distantPast
         statusBanner = nil
         promptSummary = PromptSummary(
-            messageCount: prompt.messages.count,
-            systemPromptChars: prompt.systemPromptChars,
-            matchedLoreTitles: prompt.matchedLoreTitles,
-            droppedHistoryCount: prompt.droppedHistoryCount,
-            model: model,
-            generatedAt: FormattingHelpers.nowISO(),
             streamed: streaming,
             thinking: level == .off ? "关闭" : "\(level.rawValue)（\(reasoningMode ?? "-")）"
         )
@@ -1229,7 +1017,7 @@ final class Store: ObservableObject {
         }
     }
 
-    // MARK: - 原生系统集成（外观 / 数据目录 / 导出副本）
+    // MARK: - 外观
 
     func applyAppearance() {
         switch appearanceChoice {
@@ -1239,29 +1027,6 @@ final class Store: ObservableObject {
         }
     }
 
-    func openDataFolderInFinder() {
-        NSWorkspace.shared.open(dataDirectory)
-    }
-
-    func exportCardJSON(_ card: CharacterCard) {
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = "\(card.name).json"
-        panel.allowedContentTypes = [.json]
-        panel.canCreateDirectories = true
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        let fileName = card.id.data(using: .utf8)?.map { String(format: "%02x", $0) }.joined() ?? ""
-        let src = shardsDirectory.appendingPathComponent("characters/\(fileName).json")
-        do {
-            let data = try Data(contentsOf: src)
-            try data.write(to: url, options: .atomic)
-            statusBanner = "已导出 \(card.name) 角色卡副本"
-        } catch {
-            let alert = NSAlert()
-            alert.messageText = "导出失败"
-            alert.informativeText = error.localizedDescription
-            alert.runModal()
-        }
-    }
 }
 
 enum SelfTest {
@@ -1292,14 +1057,13 @@ enum SelfTest {
         let after = try? FileManager.default.attributesOfItem(atPath: sessDir.path)[.modificationDate] as? Date
         check(before == after, "只读重载不修改分片目录")
         check((store.currentPreset?.authorNote ?? "").isEmpty == false, "预设 authorNote 对象字段已解析（非空）")
-        check(!store.quickPhrases.isEmpty && !store.runnableQuickCommands.isEmpty, "快捷短语与快捷指令已从 library.json 读取（\(store.quickPhrases.count)/\(store.runnableQuickCommands.count)）")
+        check(store.currentProvider != nil && store.selectedProvider != nil && !store.activeProviderId.isEmpty, "当前 API 通道与模型路由可解析（\(store.selectedProvider?.name ?? "无")）")
 
         // 纯逻辑自检：宏、世界书触发、上下文组装、SSE 解析
         let fixtureCard = CharacterCard(
             id: "fixture-card", name: "阿雨", description: "{{user}}的朋友。", personality: "", scenario: "",
-            firstMessage: "", alternateGreetings: [], tags: [], avatarURL: nil, portraitURL: nil,
-            loreEntries: [LoreEntry(id: "lore-rain", title: "雨伞", keys: ["雨"], content: "{{char}}总带一把黑伞。", enabled: true, constant: false)],
-            creatorNotes: ""
+            firstMessage: "", avatarURL: nil,
+            loreEntries: [LoreEntry(id: "lore-rain", title: "雨伞", keys: ["雨"], content: "{{char}}总带一把黑伞。", enabled: true, constant: false)]
         )
         let fixturePreset = PresetInfo(
             id: "fixture-preset", name: "夹具", temperature: 0.8, topP: 0.95,

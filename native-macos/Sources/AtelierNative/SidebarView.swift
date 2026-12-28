@@ -125,42 +125,6 @@ struct SidebarView: View {
         }
     }
 
-    private var cardsList: some View {
-        List(selection: Binding(
-            get: { store.cardDetailId.map { "card:\($0)" } },
-            set: { newVal in
-                guard let newVal, newVal.hasPrefix("card:") else { return }
-                let id = String(newVal.dropFirst(5))
-                if let card = store.characters.first(where: { $0.id == id }) {
-                    store.openCardDetail(card)
-                }
-            }
-        )) {
-            Section("人物卡库 · \(filteredCards.count)") {
-                ForEach(filteredCards) { card in
-                    CardSidebarRow(card: card, image: store.cachedImage(for: card.avatarURL, maxPixel: 120))
-                        .tag("card:\(card.id)")
-                        .contextMenu {
-                            Button("查看卡片详情") { store.openCardDetail(card) }
-                            Divider()
-                            Button("导出角色卡 JSON…") { store.exportCardJSON(card) }
-                        }
-                }
-            }
-        }
-        .listStyle(.sidebar)
-    }
-
-    private var filteredCards: [CharacterCard] {
-        let q = store.sidebarQuery.trimmingCharacters(in: .whitespaces)
-        if q.isEmpty { return store.characters }
-        return store.characters.filter {
-            $0.name.localizedCaseInsensitiveContains(q)
-                || $0.description.localizedCaseInsensitiveContains(q)
-                || $0.tags.contains(where: { $0.localizedCaseInsensitiveContains(q) })
-        }
-    }
-
     private func filteredSessions(for card: CharacterCard) -> [SessionItem] {
         let all = (store.sessionsByCharacter[card.id] ?? []).sorted { $0.createdAt > $1.createdAt }
         let q = store.sidebarQuery.trimmingCharacters(in: .whitespaces)
@@ -194,38 +158,6 @@ struct SessionRow: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-        }
-        .padding(.vertical, 2)
-    }
-}
-
-struct CardSidebarRow: View {
-    let card: CharacterCard
-    let image: NSImage?
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Group {
-                if let image = image {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(Color.secondary.opacity(0.15))
-                        .overlay(Image(systemName: "person.crop.square").foregroundStyle(.secondary))
-                }
-            }
-            .frame(width: 36, height: 42)
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(card.name)
-                    .font(.system(size: 12.5, weight: .medium))
-                Text("\(card.worldBookTitle) · \(card.alternateGreetings.count) 备选开场")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
         }
         .padding(.vertical, 2)
     }

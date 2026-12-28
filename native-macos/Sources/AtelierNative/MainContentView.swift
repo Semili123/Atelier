@@ -208,56 +208,12 @@ struct ComposerFooter: View {
 
     private var composerToolbar: some View {
         HStack(spacing: 6) {
-            if AppFeatureFlags.quickActionsMenu {
-                quickMenuButton
-            }
             modelMenu
             thinkingMenu
             streamToggleButton
             Spacer(minLength: 4)
             sendOrStopButton
         }
-    }
-
-    private var quickMenuButton: some View {
-        Menu {
-            if !store.quickPhrases.isEmpty {
-                Section("快捷短语") {
-                    ForEach(store.quickPhrases) { phrase in
-                        Button(phrase.name + "  " + phrase.text) {
-                            store.applyQuickPhrase(phrase)
-                            editorFocused = true
-                        }
-                    }
-                }
-            }
-            if !store.runnableQuickCommands.isEmpty {
-                Section("快捷指令") {
-                    ForEach(store.runnableQuickCommands) { cmd in
-                        Button(cmd.name + (cmd.rewrite ? "（重写上一条）" : "")) {
-                            store.applyQuickCommand(cmd)
-                            if !cmd.rewrite { editorFocused = true }
-                        }
-                    }
-                }
-            }
-            Divider()
-            Button("清空输入草稿") { store.draftText = "" }
-                .disabled(store.draftText.isEmpty || store.isGenerating)
-        } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 26, height: 26)
-                .background(Circle().fill(Color.primary.opacity(0.055)))
-                .overlay(Circle().stroke(Color(nsColor: .separatorColor).opacity(0.40), lineWidth: 0.75))
-                .contentShape(Circle())
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .disabled(store.isGenerating)
-        .help("快捷短语与快捷指令（来自 library.json）")
     }
 
     private var orderedProviders: [ProviderConfig] {

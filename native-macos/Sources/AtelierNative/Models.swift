@@ -17,21 +17,8 @@ struct CharacterCard: Identifiable, Hashable {
     let personality: String
     let scenario: String
     let firstMessage: String
-    let alternateGreetings: [String]
-    let tags: [String]
     let avatarURL: URL?
-    let portraitURL: URL?
     let loreEntries: [LoreEntry]
-    let creatorNotes: String
-
-    var allGreetings: [String] {
-        let all = [firstMessage] + alternateGreetings
-        return all.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    }
-
-    var worldBookTitle: String {
-        return "\(loreEntries.count) 条世界书"
-    }
 }
 
 struct ChatMessage: Identifiable, Hashable {
@@ -78,7 +65,6 @@ struct SessionItem: Identifiable, Hashable {
     var updatedAt: String
     var messages: [ChatMessage]
     let isArchived: Bool
-    let mvuStatData: [String: Any]
     var modelId: String
     let presetId: String
 
@@ -132,23 +118,6 @@ struct ProviderConfig: Identifiable, Hashable {
     let models: [String]
 }
 
-struct QuickPhrase: Identifiable, Hashable {
-    let id: String
-    let name: String
-    let text: String
-}
-
-struct QuickCommand: Identifiable, Hashable {
-    let id: String
-    let name: String
-    let mode: String
-    let text: String
-    let prompt: String
-    let rewrite: Bool
-    let keepPrompt: Bool
-    let temporary: Bool
-}
-
 /// 一轮对话送入模型的消息（纯值，便于自检与 SSE 区分层测试）
 struct ChatTurnMessage: Codable, Equatable {
     let role: String
@@ -156,12 +125,6 @@ struct ChatTurnMessage: Codable, Equatable {
 }
 
 struct PromptSummary: Equatable {
-    let messageCount: Int
-    let systemPromptChars: Int
-    let matchedLoreTitles: [String]
-    let droppedHistoryCount: Int
-    let model: String
-    let generatedAt: String
     let streamed: Bool
     let thinking: String
 }

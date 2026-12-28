@@ -205,3 +205,12 @@ MVU 后台结算与事件回执、剧情罗盘/故事导演/AI 检定骰子联�
 - **模型列表优化**：设置页用结构化列表替代原始多行文本框，支持筛选、A→Z 排序（去重）、单个移除、手动添加、清空；拉取接口后自动按名称排序。对话框模型菜单当前会话模型置顶、其余按本地化自然排序，降低 13+ 模型长菜单的查找成本。
 - **关闭每次启动的钥匙串授权**：根因是原生版为 ad-hoc 签名，每次重新编译/发布签名的 cdhash 变化，而系统钥匙串条目的 ACL 绑定旧签名，启动时 `hasStoredAPIKey`/读 Key 触发系统密码弹窗并卡住主线程。修复为 `NativeSecretFile`：API Key 存入数据目录 `native-api-keys.json`（`provider:<id>` -> Key，原子写入，权限 `0600`，不放进 `shards/`），启动、设置页状态、保存通道、测试连接与发送请求全部只读该文件；`NativeKeychain` 仅在用户主动点击「读取旧版 Key」时访问一次，作为一次性迁移入口，旧钥匙串条目保留不删。真实用户现有 Key 已通过 `security` CLI 迁移到 `~/Library/Application Support/com.atelier.mac/native-api-keys.json`（0600，未输出明文），旧 Tauri 钥匙串与本机旧条目未改动。
 - **验证**：`SELF_TEST PASSED (22/22)`；隔离副本 `/tmp/atelier_native_e2e/chtest`（含真实 `meta.json` 与 `native-api-keys.json` 副本）新构建启动未弹出 SecurityAgent，设置页显示「Key 已配置」，点击「测试连接并获取模型」成功获取 13→15 个模型且未访问钥匙串；新增测试通道写入 `meta.json`、保留 `modelPrompts` 与 18 个 settings 键、当前会话模型更新而其他会话不变；保存通道后模型列表保持完整；清理测试实例，未写入真实 `shards/`。
+
+## 十二、API 通道表单优化与无用代码清理
+
+用户反馈设置页「读取旧版 Key」报错，要求优化 API 通道形式、查明该功能作用并清理无用功能与代码。
+
+- **读取旧版 Key 的作用与结论**：它是一次性迁移入口，仅在用户点击时按需读取旧版 Tauri 钥匙串 `com.atelier.mac` 或原生旧条目 `com.atelier.native-sample`（account=`provider:<id>` 或 `api_key`），复制到本地 `native-api-keys.json`。由于当前 Key 已迁到本地文件，而 ad-hoc 签名更新后旧钥匙串条目的 ACL 不再匹配、读取会触发密码框或返回空，该入口已失去作用并成为干扰，故连同 `NativeKeychain`、`importLegacyAPIKey`、`Security` 依赖一并删除；旧钥匙串条目本身未删。
+- **API 通道表单**：由单列堆叠（通道列表 + 编辑表单 + 模型列表同处一页）改为原生分栏：左侧 236pt 通道列表（当前标记、协议/Base URL、模型数、Key 状态；点击切换编辑，右键可设为当前/删除）；右侧固定顶栏（通道标题、当前标记、设为当前/删除）与底栏（测试连接并获取模型/取消/保存更改），中间 grouped Form 编辑连接信息与模型列表。切换通道或新建时重置表单滚动位置；输入框统一左对齐，占位文本正确显示在框内；测试连接/保存结果显示在底栏上方并可关闭。
+- **无引用功能清理**：删除 `InspectorPanelView.swift`、`Sheets.swift`、`AppFeatureFlags.swift`；删除旧设置页（Prompt/Lore/Appearance/Data）与 Sidebar 卡片列表；清理 Store 中旧界面状态与无调用方法（`openCardDetail`、`exportCardJSON`、`openDataFolderInFinder`、`saveAPIKey`、`hasStoredAPIKey()`、`importLegacyAPIKey`、快捷短语/指令读取与应用、缓存图片、mvuStatData 解析），简化 `CharacterCard` / `SessionItem` / `PromptSummary` 数据模型，移除 `PromptBuilder` 已无入口的 `extraInstruction` 参数。
+- **验证**：`SELF-TEST PASSED (22/22)`（原快捷短语自检替换为当前 API 通道与模型路由自检）；隔离副本 `/tmp/atelier_native_e2e/ui_check` 新构建实测：设置窗口分栏布局正常，无钥匙串弹窗；点击「测试连接并获取模型」拉取 15 个模型并显示在列表；点击「保存更改」写回 `meta.json`（15 个模型，保留 `modelPrompts` 与 18 个 settings 键），`native-api-keys.json` 仍为 0600；点击「新增通道」进入新通道编辑态正常。真实 `shards/` 未被测试写入。
