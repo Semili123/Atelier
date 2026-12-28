@@ -140,3 +140,15 @@ DSH 的整洁不是因为它功能少，而是因为它严格执行了三条**�
 
 当前样品已把「聊天」做成真实可用的一环，但相对 Tauri 正式版仍有明确差距，不放假入口：
 MVU 后台结算与事件回执、剧情罗盘/故事导演/AI 检定骰子联动、候选分支重写、记忆簿/RAG、改卡与体检、TTS/AI 配图写回、STScript 指令、正则脚本、多会话新建/分支管理、完整 `save_shard` 并发锁与外部 mtime 冲突检测，以及 Ollama/Anthropic 的真机联调。推荐下一步仍按路线 B1 接入本地 Rust/TS 引擎桥，由 `atelier-core` 统一提示词与 MVU 结算。
+
+## 八、原生版接管统一发布（v0.8.0，2026-12-28）
+
+用户要求「打包清理过时的版本，进行迭代」。此前 `native-macos/` 被排除在 `iterate_release.py` 指纹之外，导致原生版改动只停留在 `source/native-macos/build/` 开发构建，外层仍是旧 Tauri v0.7.0。本轮将统一发布目标切换为方案 B 原生版（第四节/第六节中「不触发 Tauri 发布指纹、外层仍为 v0.7.0」的阶段性描述由本节取代）：
+
+- **发布工具**：`scripts/iterate_release.py` 默认 `--target native`；`native-macos/VERSION` 作为版本号唯一来源，`native-macos/scripts/build_app.sh` 读取它写入 `CFBundleShortVersionString` / `CFBundleVersion`。原生源码指纹范围：`native-macos/Sources/`、`Package.swift`、`scripts/build_app.sh`、图标 `atelier-mac/src-tauri/icons/icon.icns`（纯版本号变化被归一化忽略）。
+- **打包链路**：Swift release 编译 → `SELF-TEST PASSED (17/17)` → 组装并 ad-hoc 签名 `AtelierNative.app` → 以 `Atelier.app` 名称复制到暂存目录 → `codesign --verify --deep --strict` → zip（`Atelier-0.8.0-macos-arm64.zip`）→ 解压后复验 codesign 与主二进制 SHA-256 → 写 README/SHA256SUMS 并校验 → 替换外层 `Atelier.app`、归档旧 zip、清理超量旧版。
+- **清理结果**：`archive/` 仅保留最近 1 个历史回滚包 `Atelier-0.7.0-macos-arm64.zip`（旧 Tauri 完整版）；`Atelier-0.5.0` / `Atelier-0.6.0` 旧归档已清理；开发构建副本 `native-macos/build/` 打包成功后已清除；`archive/finder-duplicate-unpacks/` 与用户数据目录未触碰。
+- **版本迭代**：首次从 Tauri 目标切换到 native 目标时脚本自动升 minor：`0.7.0 -> 0.8.0`。发布状态由 `RELEASE.json` 记录 `target: native`、版本、指纹与产物；Git 生成 `41cc68f feat(release): 原生方案 B 接管默认发布并接入自动版本迭代` 与 `90f864f chore(release): v0.8.0` 两个提交。
+- **遗留入口**：旧 Tauri 源码保留；`--target tauri`（以及 `atelier-mac/package.json` 的 `build` / `package:release` / `iterate` 脚本）继续指向遗留 Tauri 打包链路；钩子、`check_release_needed.py` 与 `watch_and_release.py` 均自动跟随新的默认原生目标。
+- **验证**：`python3 scripts/test_iterate_release.py` 8 项通过；`python3 scripts/check_release_needed.py` 返回 0；外层 `shasum -a 256 -c SHA256SUMS` 通过；顶层 `Atelier.app` Info.plist 显示 `Atelier` / `0.8.0`，`codesign --verify --deep --strict` 通过；zip 解压后 codesign 通过且主二进制哈希与顶层一致（`a60c163d...`）；顶层 `AtelierNative --self-test` 输出 `SELF-TEST PASSED (17/17)`。
+- **注意**：本版仍使用样品专属钥匙串 `com.atelier.native-sample`，首次使用需在「设置 → 模型与 API」填入 API Key；旧 Tauri v0.7.0 可从 `archive/Atelier-0.7.0-macos-arm64.zip` 解压回退。
