@@ -47,7 +47,7 @@ DEFAULT_TARGET = TARGET_NATIVE
 
 # Native（默认目标）
 REL_NATIVE_VERSION = "native-macos/VERSION"
-NATIVE_RUNTIME_DIRS = ["native-macos/Sources"]
+NATIVE_RUNTIME_DIRS = ["native-macos/Sources", "native-macos/Resources"]
 NATIVE_RUNTIME_FILES = [
     "native-macos/Package.swift",
     "native-macos/scripts/build_app.sh",
@@ -313,28 +313,25 @@ def release_status(repo_root: Path = REPO_ROOT, output_dir: Path = DEFAULT_OUTPU
 def write_readme(path: Path, version: str, arch: str, source_commit: str, target: str = DEFAULT_TARGET) -> None:
     stamp = dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
     if target == TARGET_NATIVE:
-        path.write_text(f"""# Atelier {version} macOS {arch}
+        path.write_text(f"""# 灯下 Fablewick {version} macOS {arch}
 
-Atelier 的纯 AppKit / SwiftUI 原生版（方案 B，无 WKWebView，不依赖 Tauri 网页壳）。本包由统一迭代发布脚本生成于 {stamp}，对应 Git 提交 `{source_commit}`。
+灯下（Fablewick）的纯 AppKit / SwiftUI 原生版（无 WKWebView，不依赖 Tauri 网页壳）。应用与图标已完成品牌升级；为保持数据目录（`com.atelier.mac`）、API Key 与自动升级链路连续，技术包名仍沿用 `Atelier.app` 与 `Atelier-<版本>-macos-{arch}.zip`。本包由统一迭代发布脚本生成于 {stamp}，对应 Git 提交 `{source_commit}`。
 
 ## 当前能力
-- 纯原生三栏界面：左侧「人物卡 + 游玩会话」统一分组侧栏（卡头含头像/计数/详情入口，其下缩进列会话，搜索同时匹配卡与会话，不再有游玩/卡片分段），中栏「对话 / 画廊」页签与原生输入区（`+` 快捷菜单、模型/思考/流式切换），右栏 Inspector（酒馆状态 / 本局设置 / 人物卡详情），独立 `⌘,` 设置窗口五页签（模型与 API / 提示词 / 记忆与世界书 / 外观 / 数据）
-- API AI 绘画与画廊：输入画面提示词或留空自动按当前会话最新剧情规划画面（失败回退清洗正文），可选生图模型/尺寸/画质/画风/反向词、开关每轮自动配图、停止绘制；调用 OpenAI 兼容 `/images/generations`，图片保存到本地 `media/` 并作为不进入模型上下文的独立配图消息追加到当前会话；网格只展示当前会话 AI 配图，支持预览与提示词、在访达显示、导出原图、复制提示词与原提示词重绘替换
-- 换模型无感：切换模型或跨通道选择模型时不弹提示、仅更新模型胶囊与菜单勾选
-- 开场白控制标签清理：人物卡开场白/回复中的 `<UpdateVariable>`、`<JSONPatch>`、`<Analysis>`、`StatusPlaceHolderImpl/` 等 MVU 变量块与状态占位符不再显示为原始代码，正文、流式输出、复制、侧栏/开场白预览与模型上下文统一过滤，磁盘原始消息保持不变
-- 原生功能入口：命令面板（⌘K）、命运骰子（⌘D）、人物卡详情与导出 JSON、外部人物卡 JSON 只读预览、酒馆菜单与快捷键、专注阅读、预设与角色世界书浏览
-- 真实流式/非流式对话（OpenAI 兼容已真机联调；Anthropic / Ollama 已实现请求与解析），输入区可切换模型、思考等级（关/低/中/高）与流式/非流式
-- 多模型 API 通道：设置窗口采用左侧通道列表 + 右侧编辑区分栏布局，可新增/编辑/删除/切换 API 通道（名称、OpenAI 兼容 / Anthropic / Ollama 协议、Base URL、API Key、模型列表），测试连接后可自动拉取模型；通道写回 `meta.json` 的 `providers` 并保留未知字段
-- 模型列表：设置页支持筛选、逐模型「显示」复选框（写回 `meta.json` 的 `hiddenModels`）、「全部显示」、单个移除、手动添加与批量拉取，不做排序并保留 API 原始顺序；对话框模型菜单按通道分组，仅显示已勾选模型并保持原顺序（当前会话若使用已隐藏模型会保留并标注），选择其他通道模型时自动切换当前通道
-- API Key 本地保存：写入数据目录 `native-api-keys.json`（权限 0600），启动、设置与对话全程不访问系统钥匙串；旧版钥匙串导入入口及代码已移除
-- 提示词组装：预设、角色设定、玩家人格、世界书关键词/常驻与 6000 字预算、作者注、基础宏、历史裁剪
-- 消息操作：复制、重新生成、多版本切换（alternatives）、停止生成保留部分内容、默认/指定开场白；会话原子写回当前进行中会话分片（保留未知字段）
+- 三栏原生界面：左侧「人物卡 + 游玩会话」统一侧栏，中栏「对话 / 画廊」与输入区，右栏「酒馆状态 / 本局设置 / 提示词诊断 / 人物卡详情」，`⌘,` 设置窗口含模型与 API、提示词、记忆与世界书、外观、扩展与语音、数据六页签
+- 灯下动效与按钮规范：短弹簧按压、悬停提亮、页签滑动下划线、面板显隐、画廊卡片悬停抬升、输入框聚焦暖光、正文流式平滑贴底滚动；primary / secondary / soft / ghost / danger 五类按钮与四档尺寸，自动遵循系统「减弱动态效果」
+- 会话与数据安全：新建/分支/重命名/归档/删除、消息编辑/删除/从此分支、时间线检查点回滚/撤销、自动备份保留 5 份、备份包导出/导入、分片外部修改 mtime 保护
+- 提示词与世界书：预设条目、宏变量指令与条件宏、角色卡高级提示字段、世界书次关键词/正则键/整词匹配/深度注入、Token 预算裁剪、提示词诊断
+- 记忆与 RAG：会话记忆总结、事实提取、记忆簿管理、本地 384 维向量索引、RAG 文档召回与重建
+- 卡片、群聊与扩展：角色卡可视化编辑、PNG/JSON 导入导出、卡片体检、AI 改卡；多角色群聊、@点名与轮流发言；SillyTavern 正则导入导出、JavaScriptCore 本地扩展、TTS 朗读
+- 对话与画廊：OpenAI 兼容 / Anthropic / Ollama 流式与非流式、思考等级、多版本切换、API AI 绘画与画廊（画风/反向词/重绘替换/导出原图）
+- 品牌：灯下（Fablewick）—— 灯焰、书页与灯弧组成的新图标，全界面暖琥珀强调色与原生材质
 
 ## 使用
-解压后将 `Atelier.app` 拖入“应用程序”。这是未公证的本地开发版（ad-hoc 签名，SHA-256 与 codesign 校验见 `SHA256SUMS`），首次打开请右键选择“打开”。首次使用请在「设置」中配置 API 通道并填入 API Key。
+解压后将 `Atelier.app` 拖入“应用程序”（系统显示名称为「灯下」）。这是未公证的本地开发版（ad-hoc 签名，SHA-256 与 codesign 校验见 `SHA256SUMS`），首次打开请右键选择“打开”。首次使用请在「设置 → 模型与 API」中配置通道并填入 API Key。
 
 ## 尚未移植
-MVU 后台结算与事件回执、剧情罗盘/故事导演/AI 检定联动、候选分支重写、记忆簿/RAG、改卡与体检、TTS 角色配音、STScript 与正则脚本、多会话新建/分支管理、并发写锁与外部 mtime 冲突检测。完整的旧 Tauri 版 v0.7.0 压缩包保留在 `archive/` 中可回退。
+MVU 后台结算、剧情罗盘/故事导演/AI 检定联动、叙事阻尼器与候选分支重写（第 4 批主线）；`.charx` 直接导入暂只提示不支持；旧 Tauri 的 state 备份格式需先在旧版导入后重新导出原生备份包。
 
 ## 版本与清理规则
 主文件夹只保留当前版本；旧压缩包自动归档到 `archive/` 并限制保留数量，旧中间发布目录与开发构建副本自动清理。数据目录（用户聊天与配置）不受清理影响。

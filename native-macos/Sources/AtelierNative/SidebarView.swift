@@ -11,14 +11,17 @@ struct SidebarView: View {
     var body: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.secondary.opacity(0.16))
-                        .frame(width: 24, height: 24)
-                        .overlay(Image(systemName: "book.closed").font(.system(size: 12, weight: .semibold)))
-                    Text("Atelier")
-                        .font(.system(size: 14, weight: .semibold))
-                    Spacer()
+                HStack(spacing: 9) {
+                    BrandMark(size: 28)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(Brand.chineseName)
+                            .font(.system(size: 14.5, weight: .semibold, design: .rounded))
+                        Text(Brand.englishName.uppercased())
+                            .font(.system(size: 7.5, weight: .semibold, design: .rounded))
+                            .tracking(1.7)
+                            .foregroundStyle(.tertiary)
+                    }
+                    Spacer(minLength: 4)
                     Text("\(store.characters.count) 张卡 · \(store.sessions.count) 个游玩")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.tertiary)
@@ -29,12 +32,11 @@ struct SidebarView: View {
                     store.cardEditorId = nil
                     store.showCardEditor = true
                 } label: {
-                    Label("选择人物卡 · 新建 / 导入", systemImage: "plus.circle")
+                    Label("选择人物卡 · 新建 / 导入", systemImage: "plus.circle.fill")
                         .font(.callout)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
+                .lmButton(.primary, size: .regular, fullWidth: true)
                 .help("打开人物卡编辑器：选择开场白、新建、导入 PNG/JSON")
             }
             .padding(.horizontal, 12)
@@ -70,7 +72,7 @@ struct SidebarView: View {
                         Label("设置", systemImage: "gearshape")
                             .font(.callout)
                     }
-                    .buttonStyle(.borderless)
+                    .lmButton(.ghost, size: .small)
                     .help("打开系统设置窗口 (⌘,)")
 
                     Spacer()
@@ -157,7 +159,9 @@ struct SidebarView: View {
                     if let own = store.sessionForCharacter(card) {
                         Button("打开最近游玩") { store.selectSession(own) }
                     }
-                    Button(isCollapsed ? "展开游玩记录" : "折叠游玩记录") { toggle(card.id) }
+                    Button(isCollapsed ? "展开游玩记录" : "折叠游玩记录") {
+                        Motion.animate(Motion.snappy) { toggle(card.id) }
+                    }
                     Divider()
                     Button("编辑人物卡…") { store.cardEditorId = card.id; store.showCardEditor = true }
                     Button("导入人物卡（PNG/JSON）…") { importCardFromSidebar() }
@@ -310,6 +314,8 @@ struct CardGroupRow: View {
     let sessionCount: Int
     let isDetailActive: Bool
     let isCollapsed: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovered = false
 
     var body: some View {
         HStack(spacing: 9) {
@@ -326,6 +332,8 @@ struct CardGroupRow: View {
             }
             .frame(width: 30, height: 30)
             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .scaleEffect(hovered && !reduceMotion ? 1.05 : 1)
+            .shadow(color: .black.opacity(hovered ? 0.18 : 0), radius: 5, y: 2)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
@@ -335,7 +343,8 @@ struct CardGroupRow: View {
                     if isDetailActive {
                         Image(systemName: "info.circle.fill")
                             .font(.system(size: 10))
-                            .foregroundStyle(.tint)
+                            .foregroundStyle(Brand.accent)
+                            .transition(.scale.combined(with: .opacity))
                     }
                 }
                 Text("\(sessionCount) 个游玩 · \(card.loreEntries.count) 条世界书")
@@ -344,10 +353,28 @@ struct CardGroupRow: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
-            Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+            Image(systemName: "chevron.right")
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(.tertiary)
+                .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                .motion(Motion.snappy, value: isCollapsed)
         }
-        .padding(.vertical, 3)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(isDetailActive ? Brand.accent.opacity(0.09) : Color.primary.opacity(hovered ? 0.055 : 0))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(isDetailActive ? Brand.accent.opacity(0.28) : Color.clear, lineWidth: 0.75)
+        )
+        .onHover { inside in
+            if reduceMotion { hovered = inside } else {
+                withAnimation(Motion.hover) { hovered = inside }
+            }
+        }
+        .motion(Motion.hover, value: hovered)
+        .motion(Motion.snappy, value: isDetailActive)
     }
 }

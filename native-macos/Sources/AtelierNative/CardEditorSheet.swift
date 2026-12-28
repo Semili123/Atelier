@@ -24,10 +24,18 @@ struct CardEditorSheet: View {
                     .font(.headline)
                 Spacer()
                 Button("导入 PNG/JSON…") { importCard() }
-                Button("导出 JSON…") { exportJSON() }.disabled(draft.name.isEmpty)
-                Button("导出 PNG…") { exportPNG() }.disabled(draft.name.isEmpty)
-                Button("保存") { save() }.buttonStyle(.borderedProminent)
+                    .lmButton(.secondary, size: .small)
+                Button("导出 JSON…") { exportJSON() }
+                    .lmButton(.secondary, size: .small)
+                    .disabled(draft.name.isEmpty)
+                Button("导出 PNG…") { exportPNG() }
+                    .lmButton(.secondary, size: .small)
+                    .disabled(draft.name.isEmpty)
+                Button("保存") { save() }
+                    .lmButton(.primary, size: .small)
+                    .keyboardShortcut(.defaultAction)
                 Button("关闭") { dismiss() }
+                    .lmButton(.ghost, size: .small)
             }
             .padding(12)
             Divider()
@@ -134,15 +142,19 @@ struct CardEditorSheet: View {
                         VStack(alignment: .leading, spacing: 8) {
                             TextField("例如：把描述压缩到 300 字，并给性格补充“外冷内热”", text: $instruction)
                             HStack {
-                                Button(isBusy ? "生成中…" : "生成修改预览") { requestPatch() }.disabled(isBusy || instruction.trimmingCharacters(in: .whitespaces).isEmpty || draft.name.isEmpty)
+                                Button(isBusy ? "生成中…" : "生成修改预览") { requestPatch() }
+                                    .lmButton(.secondary, size: .small)
+                                    .disabled(isBusy || instruction.trimmingCharacters(in: .whitespaces).isEmpty || draft.name.isEmpty)
                                 if !pendingOps.isEmpty {
                                     Button("应用全部 \(pendingOps.count) 项修改") {
                                         draft = CardTools.applyPatch(pendingOps, to: draft)
                                         tagsText = draft.tags.joined(separator: ", ")
                                         pendingOps = []
                                         aiMessage = "已应用到草稿，记得点“保存”。"
-                                    }.buttonStyle(.borderedProminent)
+                                    }
+                                    .lmButton(.primary, size: .small)
                                     Button("放弃") { pendingOps = []; aiMessage = "" }
+                                        .lmButton(.ghost, size: .small)
                                 }
                             }
                             if !aiMessage.isEmpty { Text(aiMessage).font(.caption).foregroundStyle(.secondary) }

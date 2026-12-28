@@ -308,7 +308,7 @@ struct ModelSettingsPane: View {
                             activate(p)
                         }
                     }
-                    .buttonStyle(.bordered)
+                    .lmButton(.secondary, size: .small)
                     .help("切换到该通道，并让当前会话优先使用该通道的模型")
                 }
                 Button(role: .destructive) {
@@ -316,7 +316,7 @@ struct ModelSettingsPane: View {
                 } label: {
                     Label("删除", systemImage: "trash")
                 }
-                .buttonStyle(.bordered)
+                .lmButton(.secondary, size: .small)
                 .disabled(store.providers.count <= 1)
                 .help(store.providers.count <= 1 ? "至少保留一个 API 通道" : "删除当前编辑的通道")
             }
@@ -347,7 +347,7 @@ struct ModelSettingsPane: View {
                     Button("全部显示") {
                         draftHiddenModels = []
                     }
-                    .buttonStyle(.bordered)
+                    .lmButton(.secondary, size: .small)
                     .help("重新显示该通道的全部模型")
                 }
                 Button("清空") {
@@ -355,7 +355,7 @@ struct ModelSettingsPane: View {
                     draftHiddenModels = []
                     newModelName = ""
                 }
-                .buttonStyle(.bordered)
+                .lmButton(.secondary, size: .small)
                 .disabled(draftModels.isEmpty)
             }
             HStack(spacing: 6) {
@@ -452,7 +452,7 @@ struct ModelSettingsPane: View {
                     .frame(maxWidth: .infinity)
                     .onSubmit { addDraftModel() }
                 Button("添加") { addDraftModel() }
-                    .buttonStyle(.bordered)
+                    .lmButton(.secondary, size: .small)
                     .disabled(newModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
@@ -475,17 +475,17 @@ struct ModelSettingsPane: View {
                         Text(isProbing ? "正在测试连接…" : "测试连接并获取模型")
                     }
                 }
-                .buttonStyle(.bordered)
+                .lmButton(.secondary, size: .small)
                 .disabled(isProbing || draftId.isEmpty || draftBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 if isCreating {
                     Button("取消") { cancelNew() }
-                        .buttonStyle(.bordered)
+                        .lmButton(.secondary, size: .small)
                 }
                 Spacer()
                 Button(isCreating ? "添加通道" : "保存更改") {
                     saveDraft()
                 }
-                .buttonStyle(.borderedProminent)
+                .lmButton(.primary, size: .small)
                 .disabled(!canSaveDraft)
             }
         }
@@ -1026,7 +1026,7 @@ struct DataSettingsPane: View {
                     Button("在访达中打开…") { store.openDataFolderInFinder() }
                     Button("重新读取磁盘分片") { store.reloadFromDisk() }
                 }
-                .buttonStyle(.bordered)
+                .lmButton(.secondary, size: .small)
                 Text("发送消息后，原生版会把当前会话写回 sessions/<角色>.json 的 current 分片（原子写入，保留未知字段）；归档会话与人物卡分片保持只读。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1038,7 +1038,7 @@ struct DataSettingsPane: View {
                     Button("导入备份包…") { importBackupFromPanel(store) }
                     Button("恢复最近自动备份") { _ = store.restoreLatestAutoBackup() }
                 }
-                .buttonStyle(.bordered)
+                .lmButton(.secondary, size: .small)
                 Text("每次启动自动保留最近 5 份自动备份（数据目录 backups/）；分片被外部修改时写入会被拒绝并提示，避免覆盖磁盘上的新内容。导入备份包前会自动做安全备份，旧 Tauri 的 state 备份格式需先在旧版导入后重新导出。")
                     .font(.caption)
                     .foregroundStyle(.secondary)

@@ -17,11 +17,12 @@ struct AtelierNativeApp: App {
     @StateObject private var store = Store()
 
     var body: some Scene {
-        WindowGroup("Atelier Native") {
+        WindowGroup("\(Brand.chineseName) \(Brand.englishName)") {
             RootSplitView()
                 .environmentObject(store)
                 .frame(minWidth: 1060, minHeight: 680)
                 .background(WindowConfigurator())
+                .tint(Brand.accent)
         }
         .windowToolbarStyle(.unifiedCompact(showsTitle: true))
         .defaultSize(width: 1280, height: 800)
@@ -81,7 +82,7 @@ struct AtelierNativeApp: App {
 
             CommandGroup(after: .sidebar) {
                 Button(store.showInspector ? "隐藏右侧栏" : "显示右侧栏") {
-                    withAnimation { store.showInspector.toggle() }
+                    Motion.animate(Motion.panel) { store.showInspector.toggle() }
                 }
                 .keyboardShortcut("v", modifiers: [.command, .option])
 
@@ -100,13 +101,14 @@ struct AtelierNativeApp: App {
         Settings {
             NativeSettingsRootView()
                 .environmentObject(store)
+                .tint(Brand.accent)
         }
         .defaultSize(width: 940, height: 720)
     }
 
     private func previewExternalCard() {
         let panel = NSOpenPanel()
-        panel.title = "选择人物卡 JSON（只读预览，不写入 Atelier 数据目录）"
+        panel.title = "选择人物卡 JSON（只读预览，不写入\(Brand.chineseName)数据目录）"
         panel.allowedContentTypes = [.json]
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -137,7 +139,7 @@ struct WindowConfigurator: NSViewRepresentable {
         let view = NSView()
         DispatchQueue.main.async {
             if let window = view.window {
-                window.title = "Atelier"
+                window.title = Brand.chineseName
                 window.minSize = NSSize(width: 1040, height: 660)
                 window.isReleasedWhenClosed = false
             }
@@ -148,7 +150,7 @@ struct WindowConfigurator: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         DispatchQueue.main.async {
             if let window = nsView.window {
-                window.title = "Atelier"
+                window.title = Brand.chineseName
                 }
         }
     }

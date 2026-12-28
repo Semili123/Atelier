@@ -3,57 +3,90 @@ import SwiftUI
 
 struct InspectorPanelView: View {
     @EnvironmentObject var store: Store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var tabNamespace
+    @State private var hoveredTab: InspectorTab?
 
     var body: some View {
         VStack(spacing: 0) {
             if let detailId = store.cardDetailId,
                let card = store.characters.first(where: { $0.id == detailId }) {
                 CardDetailPanel(card: card)
+                    .id("detail-\(detailId)")
+                    .transition(.opacity.combined(with: .move(edge: .trailing)))
             } else {
                 tabHeader
                 Divider()
-                switch store.inspectorTab {
-                case .status: StatusContextForm()
-                case .session: SessionSettingsForm()
-                case .diagnostics: PromptDiagnosticsView()
+                Group {
+                    switch store.inspectorTab {
+                    case .status: StatusContextForm()
+                    case .session: SessionSettingsForm()
+                    case .diagnostics: PromptDiagnosticsView()
+                    }
                 }
+                .id(store.inspectorTab)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(LamplitAmbientBackground())
+        .motion(Motion.snappy, value: store.inspectorTab)
+        .motion(Motion.snappy, value: store.cardDetailId)
     }
 
     private var tabHeader: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 4) {
             ForEach([InspectorTab.status, InspectorTab.session, InspectorTab.diagnostics], id: \.self) { tab in
+                let selected = store.inspectorTab == tab
+                let hovered = hoveredTab == tab
                 Button {
-                    store.inspectorTab = tab
+                    Motion.animate(Motion.snappy) { store.inspectorTab = tab }
                 } label: {
                     VStack(spacing: 5) {
                         Text(tab.rawValue)
-                            .font(.system(size: 12.5, weight: store.inspectorTab == tab ? .semibold : .regular))
-                            .foregroundStyle(store.inspectorTab == tab ? .primary : .secondary)
-                        Rectangle()
-                            .fill(store.inspectorTab == tab ? Color.accentColor : Color.clear)
-                            .frame(height: 2)
+                            .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? Color.primary : (hovered ? Color.primary.opacity(0.82) : Color.secondary))
+                        ZStack {
+                            if selected {
+                                LamplitTabUnderline(height: 2)
+                                    .matchedGeometryEffect(id: "inspectorTabUnderline", in: tabNamespace)
+                            }
+                        }
+                        .frame(height: 2)
                     }
-                    .frame(minWidth: 64)
+                    .frame(minWidth: 62)
+                    .padding(.top, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.primary.opacity(hovered && !selected ? 0.05 : 0))
+                    )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(LamplitPressableStyle())
+                .onHover { inside in
+                    if reduceMotion {
+                        hoveredTab = inside ? tab : (hoveredTab == tab ? nil : hoveredTab)
+                    } else {
+                        withAnimation(Motion.hover) {
+                            hoveredTab = inside ? tab : (hoveredTab == tab ? nil : hoveredTab)
+                        }
+                    }
+                }
             }
-            Spacer()
+            Spacer(minLength: 2)
             Button {
-                store.showInspector = false
+                Motion.animate(Motion.panel) { store.showInspector = false }
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 9.5, weight: .semibold))
             }
-            .buttonStyle(.plain)
+            .lmCircleButton(.neutral, diameter: 24)
             .help("收起右侧栏 (⌘⌥V)")
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 10)
-        .frame(height: 38)
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 2)
+        .frame(height: 40)
     }
 }
 
@@ -67,27 +100,28 @@ struct CardDetailPanel: View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Button {
-                    store.cardDetailId = nil
+                    Motion.animate(Motion.snappy) { store.cardDetailId = nil }
                 } label: {
                     Label("返回", systemImage: "chevron.left")
                         .labelStyle(.titleAndIcon)
                         .font(.callout)
                 }
-                .buttonStyle(.borderless)
+                .lmButton(.ghost, size: .small)
                 Spacer()
                 Text(card.name)
                     .font(.headline)
                     .lineLimit(1)
                 Spacer()
                 Button {
-                    store.cardDetailId = nil
-                    store.showInspector = false
+                    Motion.animate(Motion.panel) {
+                        store.cardDetailId = nil
+                        store.showInspector = false
+                    }
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 9.5, weight: .semibold))
                 }
-                .buttonStyle(.plain)
+                .lmCircleButton(.neutral, diameter: 24)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
@@ -129,8 +163,7 @@ struct CardDetailPanel: View {
                                 Label(ownSession == nil ? "暂无磁盘会话" : "打开会话", systemImage: "play.fill")
                                     .frame(maxWidth: .infinity)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .lmButton(.primary, size: .small)
                             .disabled(ownSession == nil)
                             .help(ownSession == nil ? "只读模式不新建会话" : "打开该角色在磁盘上的会话")
                         }
@@ -145,8 +178,7 @@ struct CardDetailPanel: View {
                             openNativeSettingsWindow()
                         }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(LamplitButtonStyle(kind: .secondary, size: .small))
 
                     GroupBox {
                         DisclosureGroup(isExpanded: $expandedInfo) {
@@ -219,7 +251,7 @@ struct CardDetailPanel: View {
                                                         store.mainTab = .chat
                                                     }
                                                 }
-                                                .buttonStyle(.link)
+                                                .lmButton(.soft, size: .mini)
                                                 .font(.caption)
                                                 .help("把这段开场白写入该角色的空会话，然后开始对话")
                                             }
@@ -298,13 +330,13 @@ struct StatusContextForm: View {
                     }
                     HStack(spacing: 16) {
                         Button("打开人物卡 ↗") { store.openCardDetail(card) }
-                            .buttonStyle(.link)
+                            .lmButton(.soft, size: .mini)
                             .font(.callout)
                         Button("打开世界书 ↗") {
                             store.settingsTab = "memory"
                             openNativeSettingsWindow()
                         }
-                        .buttonStyle(.link)
+                        .lmButton(.soft, size: .mini)
                         .font(.callout)
                     }
                     .padding(.top, 2)
@@ -385,7 +417,7 @@ struct StatusContextForm: View {
                             store.settingsTab = "memory"
                             openNativeSettingsWindow()
                         }
-                        .buttonStyle(.link)
+                        .lmButton(.soft, size: .mini)
                         .font(.caption)
                     }
                 }
@@ -494,17 +526,17 @@ struct SessionSettingsForm: View {
                         store.settingsTab = "model"
                         openNativeSettingsWindow()
                     }
-                    .buttonStyle(.link)
+                    .lmButton(.soft, size: .mini)
                     Button("查看预设提示词…") {
                         store.settingsTab = "prompts"
                         openNativeSettingsWindow()
                     }
-                    .buttonStyle(.link)
+                    .lmButton(.soft, size: .mini)
                     Button("查看世界书…") {
                         store.settingsTab = "memory"
                         openNativeSettingsWindow()
                     }
-                    .buttonStyle(.link)
+                    .lmButton(.soft, size: .mini)
                 }
             } else {
                 Section {

@@ -5,7 +5,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 APP="$HERE/build/AtelierNative.app"
 BIN_DIR="$HERE/.build/release"
-ICON_SRC="$REPO/atelier-mac/src-tauri/icons/icon.icns"
+ICON_SRC="$HERE/Resources/AppIcon.icns"
 VERSION="$(tr -d '[:space:]' < "$HERE/VERSION")"
 if [[ -n "${ATELIER_NATIVE_VERSION:-}" && "${ATELIER_NATIVE_VERSION}" != "$VERSION" ]]; then
   echo "VERSION mismatch: VERSION=$VERSION, ATELIER_NATIVE_VERSION=${ATELIER_NATIVE_VERSION}" >&2
@@ -53,7 +53,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleDevelopmentRegion</key>
   <string>zh_CN</string>
   <key>CFBundleDisplayName</key>
-  <string>Atelier</string>
+  <string>灯下</string>
   <key>CFBundleExecutable</key>
   <string>AtelierNative</string>
   <key>CFBundleIconFile</key>
@@ -63,7 +63,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>Atelier</string>
+  <string>灯下</string>
+  <key>CFBundleGetInfoString</key>
+  <string>灯下 Fablewick · 本地 AI 角色故事工作室</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>

@@ -179,7 +179,7 @@ enum CardTools {
             "alternate_greetings": card.alternateGreetings,
             "character_book": ["name": card.sourceCharacterBookName.isEmpty ? "\(card.name) 世界书" : card.sourceCharacterBookName, "entries": card.loreEntries.map(ShardParsing.loreDictForCard)],
             "tags": card.tags,
-            "creator": "Atelier",
+            "creator": "灯下 Fablewick",
             "character_version": card.characterVersion,
             "extensions": ["depth_prompt": ["prompt": card.depthPrompt, "depth": card.depthPromptDepth, "role": card.depthPromptRole]]
         ]

@@ -77,7 +77,7 @@ struct PromptDiagnosticsView: View {
                     Text("发送一条消息或重新生成后，这里会显示分段 token 预算、世界书命中/跳过原因、记忆与 RAG 召回以及历史裁剪情况。")
                         .font(.caption).foregroundStyle(.secondary)
                     Button("按当前会话计算诊断") { store.refreshPromptDiagnostics() }
-                        .buttonStyle(.borderedProminent)
+                        .lmButton(.primary, size: .small)
                 }
             }
             .padding(12)

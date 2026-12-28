@@ -517,7 +517,7 @@ extension Store {
             let data = try Data(contentsOf: url)
             guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   JSONField.string(root["format"]) == "atelier-backup" else {
-                throw NSError(domain: "AtelierNative", code: 2, userInfo: [NSLocalizedDescriptionKey: "这不是 Atelier 备份文件。"])
+                throw NSError(domain: "AtelierNative", code: 2, userInfo: [NSLocalizedDescriptionKey: "这不是灯下（Fablewick）备份文件。"])
             }
             if root["state"] != nil {
                 throw NSError(domain: "AtelierNative", code: 3, userInfo: [NSLocalizedDescriptionKey: "这是旧 Tauri 状态备份，请在旧版导入后使用原生版重新导出备份。"])

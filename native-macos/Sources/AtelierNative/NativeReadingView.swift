@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 enum ReaderTextViewRegistry {
@@ -91,6 +92,7 @@ struct NativeReadingView: NSViewRepresentable {
         private var previousLastId: String = ""
         private var previousVersionIndex: Int = 0
         private var stickToBottom: Bool = true
+        private var lastScrollAnimationTime: CFTimeInterval = 0
         private var frameObserver: NSObjectProtocol?
         private var scrollObserver: NSObjectProtocol?
 
@@ -284,12 +286,12 @@ struct NativeReadingView: NSViewRepresentable {
                 guard let self, let tv, let scroll = tv.enclosingScrollView else { return }
                 self.fitWidth(textView: tv, scrollView: scroll)
                 if wantsBottom {
-                    self.scrollToBottom(textView: tv, scrollView: scroll)
+                    self.scrollToBottom(textView: tv, scrollView: scroll, animated: true)
                     // AppKit 会在本轮 runloop 后按完整文本重排并自动撑高 NSTextView，
                     // 下一拍再贴底一次，避免停在旧高度对应的位置。
                     DispatchQueue.main.async { [weak self, weak tv] in
                         guard let self, let tv else { return }
-                        self.scrollToBottom(textView: tv, scrollView: scroll)
+                        self.scrollToBottom(textView: tv, scrollView: scroll, animated: true)
                     }
                 } else if isSameSession {
                     scroll.contentView.scroll(to: NSPoint(x: 0, y: previousOffset))
@@ -303,14 +305,32 @@ struct NativeReadingView: NSViewRepresentable {
 
         private func scrollToBottomIfNeeded(textView tv: NSTextView, scrollView scroll: NSScrollView) {
             guard stickToBottom else { return }
-            scrollToBottom(textView: tv, scrollView: scroll)
+            scrollToBottom(textView: tv, scrollView: scroll, animated: true)
         }
 
-        private func scrollToBottom(textView tv: NSTextView, scrollView scroll: NSScrollView? = nil) {
+        /// 贴底滚动：流式追加时用 0.16s easeOut 平滑追随，而不是每个 token 瞬移；
+        /// 离底部较远或系统开启「减弱动态效果」时保持瞬时定位。
+        private func scrollToBottom(textView tv: NSTextView, scrollView scroll: NSScrollView? = nil, animated: Bool = false) {
             guard let scroll = scroll ?? tv.enclosingScrollView else { return }
             let maxY = max(0, tv.frame.height - scroll.contentSize.height)
-            scroll.contentView.scroll(to: NSPoint(x: 0, y: maxY))
-            scroll.reflectScrolledClipView(scroll.contentView)
+            let target = NSPoint(x: 0, y: maxY)
+            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            if animated && !reduceMotion {
+                let now = CACurrentMediaTime()
+                guard now - lastScrollAnimationTime >= 0.055 else { return }
+                lastScrollAnimationTime = now
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = 0.17
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    ctx.allowsImplicitAnimation = true
+                    scroll.contentView.animator().setBoundsOrigin(target)
+                }, completionHandler: {
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                })
+            } else {
+                scroll.contentView.scroll(to: target)
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
         }
 
         private func fitWidth(textView tv: NSTextView, scrollView scroll: NSScrollView) {

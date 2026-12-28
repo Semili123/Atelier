@@ -59,8 +59,10 @@ struct ExtrasSettingsPane: View {
                     store.stopSpeaking()
                     store.speakLastAssistantMessage()
                 }
+                .lmButton(.primary, size: .small)
                 .disabled(store.isSpeaking)
                 Button("停止朗读") { store.stopSpeaking() }
+                    .lmButton(.secondary, size: .small)
                     .disabled(!store.isSpeaking)
             }
             if let notice = store.ttsNotice, !notice.isEmpty {
@@ -96,6 +98,7 @@ struct ExtrasSettingsPane: View {
                         store.statusBanner = "已打开群聊「\(g.name)」。在对话输入框发送消息，可用 @角色名 点名。"
                     }
                 }
+                .lmButton(.primary, size: .small)
                 .disabled(groupMembers.count < 2 || groupName.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             if !store.groups.isEmpty {
@@ -107,7 +110,9 @@ struct ExtrasSettingsPane: View {
                             Text("(\(g.memberIds.count) 人)").font(.caption).foregroundStyle(.secondary)
                             Spacer()
                             Button("打开") { store.openGroupSession(g) }
+                                .lmButton(.soft, size: .mini)
                             Button("删除", role: .destructive) { store.deleteGroup(g) }
+                                .lmButton(.danger, size: .mini)
                         }
                         HStack {
                             Text("发言方式").font(.caption).foregroundStyle(.secondary)
@@ -193,12 +198,16 @@ struct ExtrasSettingsPane: View {
                         store.addTextRule(name: ruleName.isEmpty ? "正则规则" : ruleName, pattern: rulePattern, flags: ruleFlags, replacement: ruleReplacement, scope: ruleScope, runOnPrompt: ruleRunPrompt, runOnDisplay: ruleRunDisplay)
                         ruleName = ""; rulePattern = ""; ruleReplacement = ""
                     }
+                    .lmButton(.secondary, size: .small)
                     .disabled(rulePattern.isEmpty)
                 }
             }
             HStack {
                 Button("导入 ST 正则 JSON…") { importRegex() }
-                Button("导出 ST 正则 JSON…") { exportRegex() }.disabled(store.textRules.isEmpty)
+                    .lmButton(.secondary, size: .small)
+                Button("导出 ST 正则 JSON…") { exportRegex() }
+                    .lmButton(.secondary, size: .small)
+                    .disabled(store.textRules.isEmpty)
             }
             if !regexNotice.isEmpty { Text(regexNotice).font(.caption).foregroundStyle(.secondary) }
         }
@@ -251,7 +260,9 @@ struct ExtrasSettingsPane: View {
             }
             HStack {
                 Button("导入扩展 JSON…") { importExtensionFile() }
+                    .lmButton(.secondary, size: .small)
                 Button("重新读取扩展目录（数据目录/extensions）") { store.reloadExtensionsFromDisk() }
+                    .lmButton(.secondary, size: .small)
             }
             DisclosureGroup("新建扩展") {
                 VStack(alignment: .leading, spacing: 6) {
@@ -263,6 +274,7 @@ struct ExtrasSettingsPane: View {
                         store.addExtension(name: extName, prompt: extPrompt, script: extScript)
                         extName = ""; extPrompt = ""; extScript = ""
                     }
+                    .lmButton(.secondary, size: .small)
                     .disabled(extName.trimmingCharacters(in: .whitespaces).isEmpty || (extPrompt.isEmpty && extScript.isEmpty))
                 }
             }
@@ -289,11 +301,15 @@ struct ExtrasSettingsPane: View {
             Stepper("RAG 召回数量：\(store.ragTopK)", value: $store.ragTopK, in: 1...16)
             HStack {
                 Button(store.isMemoryBusy ? "处理中…" : "立即总结当前会话") { store.startSummarizeMemory() }
+                    .lmButton(.primary, size: .small)
                     .disabled(store.isMemoryBusy || store.currentSession == nil)
                 Button(store.isMemoryBusy ? "处理中…" : "提取记忆事实") { store.startExtractMemoryFacts() }
+                    .lmButton(.secondary, size: .small)
                     .disabled(store.isMemoryBusy || store.currentSession == nil)
                 Button("重建向量索引") { _ = store.rebuildVectorIndices() }
+                    .lmButton(.secondary, size: .small)
                 Button("清空记忆总结") { store.clearMemorySummary() }
+                    .lmButton(.ghost, size: .small)
             }
             if let notice = store.memoryNotice, !notice.isEmpty {
                 Text(notice).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
@@ -349,6 +365,7 @@ struct ExtrasSettingsPane: View {
                     store.addRagDocument(title: ragTitle, content: ragContent, tags: ragTags)
                     ragTitle = ""; ragTags = ""; ragContent = ""
                 }
+                .lmButton(.secondary, size: .small)
                 .disabled(ragContent.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
@@ -359,6 +376,7 @@ struct ExtrasSettingsPane: View {
             Text("在右栏“提示词诊断”标签页可查看每轮的 token 预算分段、世界书命中/跳过原因、记忆与 RAG 召回和历史裁剪。")
                 .font(.caption).foregroundStyle(.secondary)
             Button("按当前会话计算一次诊断") { store.refreshPromptDiagnostics() }
+                .lmButton(.secondary, size: .small)
                 .disabled(store.currentSession == nil)
         }
     }

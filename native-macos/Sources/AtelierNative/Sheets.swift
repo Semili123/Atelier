@@ -60,7 +60,7 @@ struct CommandPaletteView: View {
                 Spacer()
                 Button("关闭") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                    .buttonStyle(.borderless)
+                    .lmButton(.ghost, size: .mini)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
@@ -241,9 +241,10 @@ struct DiceSheetView: View {
 
             HStack {
                 Button("关闭") { dismiss() }
+                    .lmButton(.secondary, size: .regular)
                 Spacer()
                 Button("掷骰", action: roll)
-                    .buttonStyle(.borderedProminent)
+                    .lmButton(.primary, size: .regular)
                     .keyboardShortcut(.defaultAction)
             }
         }

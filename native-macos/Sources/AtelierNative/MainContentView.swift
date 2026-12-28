@@ -22,7 +22,7 @@ struct RootSplitView: View {
                 .navigationSplitViewColumnWidth(min: 230, ideal: 256, max: 300)
         } detail: {
             MainContentView(openImagePreview: { galleryPreview = $0 })
-                .navigationTitle(store.currentGroup?.name ?? store.currentCharacter?.name ?? "Atelier")
+                .navigationTitle(store.currentGroup?.name ?? store.currentCharacter?.name ?? Brand.chineseName)
                 .navigationSubtitle(windowSubtitle)
                 .toolbar {
                     ToolbarItemGroup(placement: .primaryAction) {
@@ -42,7 +42,7 @@ struct RootSplitView: View {
                         .help("命令面板与快速跳转 (⌘K)")
 
                         Button {
-                            withAnimation { store.showInspector.toggle() }
+                            Motion.animate(Motion.panel) { store.showInspector.toggle() }
                         } label: {
                             Image(systemName: "sidebar.right")
                         }
@@ -91,13 +91,17 @@ struct RootSplitView: View {
             store.applyAppearance()
         }
         .onChange(of: store.focusMode) { _, focused in
-            if focused {
-                store.showInspector = false
-                columnVisibility = .detailOnly
-            } else {
-                columnVisibility = .doubleColumn
+            Motion.animate(Motion.panel) {
+                if focused {
+                    store.showInspector = false
+                    columnVisibility = .detailOnly
+                } else {
+                    columnVisibility = .doubleColumn
+                }
             }
         }
+        .motion(Motion.panel, value: store.showInspector)
+        .motion(Motion.panel, value: store.focusMode)
         .sheet(isPresented: $store.showCommandPalette) {
             CommandPaletteView()
                 .environmentObject(store)
@@ -147,6 +151,7 @@ struct RootSplitView: View {
                 .padding(.horizontal, 4)
                 HStack(spacing: 10) {
                     Button("关闭") { galleryPreview = nil }
+                        .lmButton(.ghost, size: .small)
                     Spacer()
                     if let prompt = item.prompt, !prompt.isEmpty {
                         Button("复制提示词") {
@@ -154,12 +159,14 @@ struct RootSplitView: View {
                             NSPasteboard.general.setString(prompt, forType: .string)
                             store.galleryNotice = "已复制生图提示词。"
                         }
+                        .lmButton(.secondary, size: .small)
                     }
                     Button("在访达中显示") {
                         NSWorkspace.shared.activateFileViewerSelecting([item.url])
                     }
+                    .lmButton(.secondary, size: .small)
                     Button("导出原图…") { exportGalleryImage(item) }
-                        .buttonStyle(.borderedProminent)
+                        .lmButton(.primary, size: .small)
                 }
             }
             .padding(16)
@@ -227,42 +234,81 @@ struct GalleryItem: Identifiable {
 
 struct MainContentView: View {
     @EnvironmentObject var store: Store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let openImagePreview: (GalleryPreviewItem) -> Void
     @State private var showGalleryStylePopover = false
+    @Namespace private var mainTabNamespace
+    @State private var hoveredTab: MainContentTab?
 
     var body: some View {
         VStack(spacing: 0) {
             tabBar
-            if store.mainTab == .chat {
-                chatPane
-                ComposerFooter()
-            } else {
-                galleryPane
+            ZStack {
+                if store.mainTab == .chat {
+                    VStack(spacing: 0) {
+                        chatPane
+                        ComposerFooter()
+                    }
+                    .transition(.asymmetric(
+                        insertion: .opacity.combined(with: .move(edge: .bottom)),
+                        removal: .opacity.combined(with: .scale(scale: 0.985, anchor: .center))
+                    ))
+                } else {
+                    galleryPane
+                        .transition(.asymmetric(
+                            insertion: .opacity.combined(with: .move(edge: .bottom)),
+                            removal: .opacity.combined(with: .scale(scale: 0.985, anchor: .center))
+                        ))
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .clipped()
+            .motion(Motion.snappy, value: store.mainTab)
             FooterView()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .clipped()
+        .background(LamplitAmbientBackground())
     }
 
     // DSH 式下划线双页签：对话 / 画廊；右侧保留当前人物卡入口
     private var tabBar: some View {
-        HStack(spacing: 24) {
+        HStack(spacing: 8) {
             ForEach(MainContentTab.allCases, id: \.self) { tab in
+                let selected = store.mainTab == tab
+                let hovered = hoveredTab == tab
                 Button {
-                    store.mainTab = tab
+                    Motion.animate(Motion.snappy) { store.mainTab = tab }
                 } label: {
-                    VStack(spacing: 6) {
+                    VStack(spacing: 5) {
                         Text(tab.rawValue)
-                            .font(.system(size: 13, weight: store.mainTab == tab ? .semibold : .regular))
-                            .foregroundStyle(store.mainTab == tab ? .primary : .secondary)
-                        Rectangle()
-                            .fill(store.mainTab == tab ? Color.accentColor : Color.clear)
-                            .frame(height: 2)
+                            .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? Color.primary : (hovered ? Color.primary.opacity(0.82) : Color.secondary))
+                        ZStack {
+                            if selected {
+                                LamplitTabUnderline()
+                                    .matchedGeometryEffect(id: "mainTabUnderline", in: mainTabNamespace)
+                            }
+                        }
+                        .frame(height: 2.5)
                     }
                     .frame(width: 64)
+                    .padding(.top, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.primary.opacity(hovered && !selected ? 0.05 : 0))
+                    )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(LamplitPressableStyle())
+                .onHover { inside in
+                    if reduceMotion {
+                        hoveredTab = inside ? tab : (hoveredTab == tab ? nil : hoveredTab)
+                    } else {
+                        withAnimation(Motion.hover) {
+                            hoveredTab = inside ? tab : (hoveredTab == tab ? nil : hoveredTab)
+                        }
+                    }
+                }
             }
             Spacer()
             if let card = store.currentCharacter {
@@ -271,14 +317,14 @@ struct MainContentView: View {
                 } label: {
                     Label("人物卡", systemImage: "person.crop.square")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
+                .lmButton(.ghost, size: .mini)
                 .help("在右栏打开 \(card.name) 的详情")
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 6)
+        .padding(.horizontal, 16)
+        .padding(.top, 5)
+        .padding(.bottom, 1)
         .overlay(alignment: .bottom) { Divider() }
     }
 
@@ -288,9 +334,8 @@ struct MainContentView: View {
         if msgs.isEmpty && !store.isGenerating {
             VStack(spacing: 12) {
                 Spacer()
-                Image(systemName: "text.bubble")
-                    .font(.system(size: 32, weight: .light))
-                    .foregroundStyle(.secondary)
+                BrandMark(size: 54)
+                    .padding(.bottom, 2)
                 Text("开始你们的故事")
                     .font(.headline)
                 if let group = store.currentGroup {
@@ -309,17 +354,19 @@ struct MainContentView: View {
                        let session = store.currentSession,
                        !session.isArchived,
                        !card.firstMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Button("载入默认开场白") {
-                            _ = store.seedGreeting()
+                        Button {
+                            Motion.animate(Motion.gentle) { _ = store.seedGreeting() }
+                        } label: {
+                            Label("载入默认开场白", systemImage: "sparkles")
                         }
-                        .buttonStyle(.borderedProminent)
+                        .lmButton(.primary, size: .regular)
                         .help("把人物卡的默认开场白写入当前会话，然后就可以开始对话")
                     }
                     if let card = store.currentCharacter {
                         Button("查看人物卡详情") {
                             store.openCardDetail(card)
                         }
-                        .buttonStyle(.bordered)
+                        .lmButton(.secondary, size: .regular)
                     }
                 }
                 Spacer()
@@ -327,7 +374,9 @@ struct MainContentView: View {
             }
             .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(nsColor: .textBackgroundColor))
+            .background(LamplitAmbientBackground())
+            .transition(.opacity.combined(with: .scale(scale: 0.985)))
+            .motion(Motion.gentle, value: msgs.isEmpty)
         } else {
             NativeReadingView(
                 character: store.currentCharacter,
@@ -344,6 +393,17 @@ struct MainContentView: View {
                 streamingText: store.streamingText,
                 isStreaming: store.promptSummary?.streamed ?? store.streamEnabled
             )
+            .overlay(alignment: .bottom) {
+                LinearGradient(
+                    colors: [Color(nsColor: .textBackgroundColor).opacity(0), Color(nsColor: .textBackgroundColor).opacity(0.92)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 22)
+                .allowsHitTesting(false)
+            }
+            .transition(.opacity)
+            .motion(Motion.gentle, value: msgs.isEmpty)
         }
     }
 
@@ -391,21 +451,21 @@ struct MainContentView: View {
             Divider()
             if items.isEmpty {
                 VStack(spacing: 10) {
-                    Image(systemName: "sparkles.rectangle.stack")
-                        .font(.system(size: 32, weight: .light))
-                        .foregroundStyle(.secondary)
+                    BrandMark(size: 46)
+                        .padding(.bottom, 2)
                     Text("还没有 AI 配图")
                         .font(.headline)
                     Text("在对话中聊到想定格的画面后，点击上方「生成配图」。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
-                    Text("Atelier 会调用所选生图模型为当前会话作画，并保存到本地 media 目录。")
+                    Text("\(Brand.chineseName) 会调用所选生图模型为当前会话作画，并保存到本地 media 目录。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(nsColor: .windowBackgroundColor))
+                .background(LamplitAmbientBackground())
+                .transition(.opacity.combined(with: .scale(scale: 0.985)))
             } else {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 16)], spacing: 16) {
@@ -415,10 +475,11 @@ struct MainContentView: View {
                     }
                     .padding(20)
                 }
-                .background(Color(nsColor: .windowBackgroundColor))
+                .background(LamplitAmbientBackground())
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .motion(Motion.gentle, value: items.count)
     }
 
     private var galleryControls: some View {
@@ -436,12 +497,12 @@ struct MainContentView: View {
                 }
                 Spacer()
                 Button {
-                    withAnimation(.easeInOut(duration: 0.15)) { showGalleryStylePopover.toggle() }
+                    Motion.animate(Motion.snappy) { showGalleryStylePopover.toggle() }
                 } label: {
                     Label(showGalleryStylePopover ? "收起画风与反向词" : "画风与反向词", systemImage: "slider.horizontal.3")
                         .font(.caption)
                 }
-                .buttonStyle(.borderless)
+                .lmButton(showGalleryStylePopover ? .soft : .ghost, size: .small)
                 .help("展开设置全局画风提示词与反向词")
             }
 
@@ -523,8 +584,7 @@ struct MainContentView: View {
                         }
                         .frame(minWidth: 84)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
+                    .lmButton(.secondary, size: .regular)
                     .accessibilityLabel("停止绘制")
                     .help("取消正在进行的配图请求，可稍后重新生成")
                 } else {
@@ -537,8 +597,7 @@ struct MainContentView: View {
                         }
                         .frame(minWidth: 84)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.regular)
+                    .lmButton(.primary, size: .regular)
                     .disabled(store.galleryModelChoices.isEmpty || store.currentSession == nil || store.currentSession?.isArchived == true)
                     .help("调用所选模型 /images/generations 生成一张配图并保存到当前会话")
                 }
@@ -547,6 +606,10 @@ struct MainContentView: View {
             if showGalleryStylePopover {
                 GalleryStyleSection()
                     .environmentObject(store)
+                    .transition(.asymmetric(
+                        insertion: .opacity.combined(with: .move(edge: .top)),
+                        removal: .opacity.combined(with: .scale(scale: 0.98, anchor: .top))
+                    ))
             }
 
             if let err = store.galleryError, !err.isEmpty {
@@ -562,9 +625,9 @@ struct MainContentView: View {
                     Button {
                         store.galleryError = nil
                     } label: {
-                        Image(systemName: "xmark").font(.caption2)
+                        Image(systemName: "xmark")
                     }
-                    .buttonStyle(.plain)
+                    .lmCircleButton(.neutral, diameter: 22)
                 }
             } else if let notice = store.galleryNotice, !notice.isEmpty {
                 HStack(alignment: .top, spacing: 6) {
@@ -580,7 +643,8 @@ struct MainContentView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(LamplitAmbientBackground())
+        .motion(Motion.snappy, value: showGalleryStylePopover)
     }
 }
 
@@ -612,9 +676,16 @@ private struct GalleryStyleSection: View {
                 }
             }
         }
-        .padding(10)
-        .background(Color.secondary.opacity(0.06))
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(11)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.primary.opacity(0.035))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.35), lineWidth: 0.75)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 
@@ -622,34 +693,57 @@ struct GalleryTile: View {
     let item: GalleryItem
     let store: Store
     let openPreview: (GalleryPreviewItem) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovered = false
 
     private var isRedrawing: Bool {
         store.galleryRedrawingId == item.messageId
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 7) {
             ZStack {
                 Color.secondary.opacity(0.08)
                 if let img = store.cachedImage(for: item.url, maxPixel: 800) {
                     Image(nsImage: img)
                         .resizable()
                         .scaledToFill()
+                        .scaleEffect(hovered && !reduceMotion ? 1.035 : 1)
                 } else {
                     Text("图片无法读取").font(.caption).foregroundStyle(.secondary)
                 }
                 if isRedrawing {
-                    Color.black.opacity(0.45)
+                    Color.black.opacity(0.48)
                     VStack(spacing: 6) {
                         ProgressView().controlSize(.small)
                         Text("重绘中…").font(.caption).foregroundStyle(.white)
                     }
+                    .transition(.opacity)
+                }
+                if hovered && !isRedrawing {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(6)
+                                .background(.ultraThinMaterial, in: Circle())
+                        }
+                        Spacer()
+                    }
+                    .padding(8)
+                    .transition(.opacity)
                 }
             }
             .frame(maxWidth: .infinity)
             .frame(height: 220)
             .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(hovered ? Brand.accent.opacity(0.38) : Color.black.opacity(0.06), lineWidth: 1)
+            )
             .contentShape(Rectangle())
             .onTapGesture {
                 if let img = store.cachedImage(for: item.url, maxPixel: 1600) {
@@ -678,13 +772,30 @@ struct GalleryTile: View {
                     store.startGalleryGeneration(reusePrompt: item.prompt, replaceMessageId: item.messageId)
                 } label: {
                     Image(systemName: "arrow.clockwise")
-                        .font(.caption)
                 }
-                .buttonStyle(.borderless)
+                .lmCircleButton(.neutral, diameter: 24)
                 .disabled(store.isGeneratingImage || item.prompt.isEmpty)
                 .help("用原提示词重新生成并替换这张配图")
             }
         }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.primary.opacity(hovered ? 0.055 : 0.025))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(hovered ? 0.10 : 0.04), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(hovered ? 0.16 : 0.05), radius: hovered ? 12 : 5, x: 0, y: hovered ? 6 : 2)
+        .scaleEffect(hovered && !reduceMotion ? 1.012 : 1)
+        .onHover { inside in
+            if reduceMotion { hovered = inside } else {
+                withAnimation(Motion.hover) { hovered = inside }
+            }
+        }
+        .motion(Motion.hover, value: hovered)
+        .motion(Motion.fade, value: isRedrawing)
         .help("点击预览 \(item.url.lastPathComponent)；标题：\(item.title)")
         .contextMenu {
             Button("预览大图") {
@@ -718,7 +829,9 @@ struct GalleryTile: View {
 
 struct ComposerFooter: View {
     @EnvironmentObject var store: Store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var editorFocused: Bool
+    @State private var hoverQuick = false
 
     var body: some View {
         Group {
@@ -735,7 +848,8 @@ struct ComposerFooter: View {
         .padding(.horizontal, 22)
         .padding(.top, 6)
         .padding(.bottom, 12)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Color.clear)
+        .motion(Motion.snappy, value: store.currentSession?.isArchived ?? false)
     }
 
     private var archivedNotice: some View {
@@ -748,7 +862,12 @@ struct ComposerFooter: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.35), lineWidth: 0.75)
+        )
+        .transition(.opacity.combined(with: .move(edge: .bottom)))
     }
 
     private var noSessionNotice: some View {
@@ -761,7 +880,12 @@ struct ComposerFooter: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.35), lineWidth: 0.75)
+        )
+        .transition(.opacity.combined(with: .move(edge: .bottom)))
     }
 
     // MARK: - 对话框
@@ -800,9 +924,12 @@ struct ComposerFooter: View {
                             .padding(.leading, 15)
                             .padding(.top, 11)
                             .allowsHitTesting(false)
+                            .transition(.opacity)
                     }
                 }
                 .frame(height: composerEditorHeight)
+                .motion(Motion.snappy, value: composerEditorHeight)
+                .motion(Motion.fade, value: store.draftText.isEmpty)
 
                 Rectangle()
                     .fill(Color(nsColor: .separatorColor).opacity(0.45))
@@ -814,17 +941,23 @@ struct ComposerFooter: View {
                     .padding(.vertical, 8)
             }
             .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .fill(.regularMaterial)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .strokeBorder(
-                        editorFocused ? Color.accentColor.opacity(0.80) : Color(nsColor: .separatorColor).opacity(0.60),
-                        lineWidth: editorFocused ? 1.4 : 1
+                        editorFocused ? Brand.accent.opacity(0.82) : Color(nsColor: .separatorColor).opacity(0.55),
+                        lineWidth: editorFocused ? 1.5 : 1
                     )
             )
-            .shadow(color: Color.black.opacity(0.10), radius: 10, x: 0, y: 4)
+            .shadow(
+                color: editorFocused ? Brand.accent.opacity(0.20) : Color.black.opacity(0.10),
+                radius: editorFocused ? 16 : 10,
+                x: 0,
+                y: editorFocused ? 6 : 4
+            )
+            .motion(Motion.snappy, value: editorFocused)
         }
     }
 
@@ -867,11 +1000,24 @@ struct ComposerFooter: View {
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(hoverQuick ? Color.primary : Color.secondary)
                 .frame(width: 26, height: 26)
-                .background(Circle().fill(Color.primary.opacity(0.055)))
-                .overlay(Circle().stroke(Color(nsColor: .separatorColor).opacity(0.40), lineWidth: 0.75))
+                .background(Circle().fill(Color.primary.opacity(hoverQuick ? 0.10 : 0.055)))
+                .overlay(
+                    Circle().stroke(
+                        hoverQuick ? Brand.accent.opacity(0.45) : Color(nsColor: .separatorColor).opacity(0.40),
+                        lineWidth: 0.75
+                    )
+                )
                 .contentShape(Circle())
+                .scaleEffect(hoverQuick && !reduceMotion ? 1.06 : 1)
+                .rotationEffect(.degrees(hoverQuick ? 90 : 0))
+                .onHover { inside in
+                    if reduceMotion { hoverQuick = inside } else {
+                        withAnimation(Motion.hover) { hoverQuick = inside }
+                    }
+                }
+                .animation(reduceMotion ? nil : Motion.hover, value: hoverQuick)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
@@ -988,7 +1134,7 @@ struct ComposerFooter: View {
                 chevron: false
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(LamplitPressableStyle())
         .fixedSize(horizontal: true, vertical: false)
         .disabled(store.isGenerating)
         .help(store.streamEnabled
@@ -997,32 +1143,7 @@ struct ComposerFooter: View {
     }
 
     private func pillLabel(icon: String, text: String, active: Bool, chevron: Bool) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: icon)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(active ? Color.accentColor : Color.secondary)
-            Text(text)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(active ? Color.primary : Color.primary.opacity(0.86))
-                .lineLimit(1)
-                .truncationMode(.middle)
-            if chevron {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 7.5, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-            }
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background(
-            Capsule(style: .continuous)
-                .fill(active ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.055))
-        )
-        .overlay(
-            Capsule(style: .continuous)
-                .stroke(active ? Color.accentColor.opacity(0.38) : Color(nsColor: .separatorColor).opacity(0.40), lineWidth: 0.75)
-        )
-        .contentShape(Capsule())
+        LamplitPillLabel(icon: icon, text: text, active: active, chevron: chevron, interactive: true)
     }
 
     private var sendOrStopButton: some View {
@@ -1032,56 +1153,38 @@ struct ComposerFooter: View {
                     store.stopGenerating()
                 } label: {
                     Image(systemName: "stop.fill")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 30, height: 30)
-                        .background(
-                            Circle().fill(
-                                LinearGradient(colors: [Color.red.opacity(0.92), Color.red.opacity(0.76)], startPoint: .topLeading, endPoint: .bottomTrailing)
-                            )
-                        )
-                        .shadow(color: Color.red.opacity(0.28), radius: 4, x: 0, y: 2)
                 }
-                .buttonStyle(.plain)
+                .lmCircleButton(.stop, diameter: 32)
                 .keyboardShortcut(".", modifiers: .command)
                 .help("停止生成并保留已生成内容 (⌘.)")
             } else {
                 Button {
-                    store.sendCurrentDraft()
+                    Motion.animate(Motion.bouncy) { store.sendCurrentDraft() }
                     editorFocused = true
                 } label: {
                     Image(systemName: "arrow.up")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 30, height: 30)
-                        .background(
-                            Circle().fill(
-                                store.canSendDraft
-                                ? AnyShapeStyle(LinearGradient(colors: [Color.accentColor, Color.accentColor.opacity(0.78)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                                : AnyShapeStyle(Color.secondary.opacity(0.30))
-                            )
-                        )
-                        .shadow(color: store.canSendDraft ? Color.accentColor.opacity(0.32) : .clear, radius: 4, x: 0, y: 2)
                 }
-                .buttonStyle(.plain)
+                .lmCircleButton(.primary, diameter: 32)
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(!store.canSendDraft)
                 .help(store.canSendDraft ? "发送并请求模型回复 (⌘↵)" : "输入内容后可发送 (⌘↵)")
             }
         }
+        .motion(Motion.snappy, value: store.isGenerating)
     }
 
     private var messageActionBar: some View {
         HStack(spacing: 10) {
             if store.isGenerating {
-                ProgressView()
-                    .controlSize(.small)
-                    .scaleEffect(0.70)
-                    .frame(width: 14, height: 14)
+                Image(systemName: "sparkles")
+                    .font(.caption)
+                    .foregroundStyle(Brand.accent)
+                    .symbolEffect(.pulse, options: .repeating)
                 Text(generatingStatusText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .contentTransition(.opacity)
                 Spacer()
                 Text("⌘. 停止")
                     .font(.caption2)
@@ -1092,8 +1195,7 @@ struct ComposerFooter: View {
                 } label: {
                     Label("复制", systemImage: "doc.on.doc")
                 }
-                .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
+                .lmButton(.ghost, size: .mini)
                 .disabled(store.lastAssistantMessage == nil)
                 .help("复制最后一条角色回复")
 
@@ -1102,8 +1204,7 @@ struct ComposerFooter: View {
                 } label: {
                     Label("重新生成", systemImage: "arrow.clockwise")
                 }
-                .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
+                .lmButton(.ghost, size: .mini)
                 .disabled(!store.isLastMessageAssistant)
                 .help("按当前上下文重新生成最后一条角色回复（保留旧版本，可左右切换）")
 
@@ -1113,19 +1214,23 @@ struct ComposerFooter: View {
                             store.switchAlternative(step: -1)
                         } label: {
                             Image(systemName: "chevron.left")
+                                .font(.system(size: 10, weight: .semibold))
                         }
-                        .buttonStyle(.borderless)
+                        .lmCircleButton(.neutral, diameter: 20)
                         .disabled(last.versionIndex <= 0)
                         .help("上一个版本")
                         Text("\(last.versionIndex + 1)/\(last.versionCount)")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
+                            .contentTransition(.numericText())
+                            .motion(Motion.snappy, value: last.versionIndex)
                         Button {
                             store.switchAlternative(step: 1)
                         } label: {
                             Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
                         }
-                        .buttonStyle(.borderless)
+                        .lmCircleButton(.neutral, diameter: 20)
                         .disabled(last.versionIndex >= last.versionCount - 1)
                         .help("下一个版本")
                     }
@@ -1142,6 +1247,8 @@ struct ComposerFooter: View {
         .font(.caption)
         .padding(.horizontal, 4)
         .padding(.vertical, 1)
+        .motion(Motion.snappy, value: store.isGenerating)
+        .motion(Motion.fade, value: generatingStatusText)
     }
 
     private var generatingStatusText: String {
@@ -1164,7 +1271,7 @@ struct FooterView: View {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "info.circle")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Brand.accent)
                         .padding(.top, 1)
                     Text(banner)
                         .font(.caption)
@@ -1173,24 +1280,27 @@ struct FooterView: View {
                         .textSelection(.enabled)
                     Spacer()
                     Button {
-                        store.statusBanner = nil
+                        Motion.animate(Motion.fade) { store.statusBanner = nil }
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
+                    .lmCircleButton(.neutral, diameter: 20)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(Color.secondary.opacity(0.08))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Brand.accent.opacity(0.075))
+                .overlay(alignment: .top) {
+                    Rectangle().fill(Brand.accent.opacity(0.16)).frame(height: 0.75)
+                }
+                .transition(.asymmetric(
+                    insertion: .opacity.combined(with: .move(edge: .bottom)),
+                    removal: .opacity.combined(with: .scale(scale: 0.99, anchor: .bottom))
+                ))
             }
             Divider()
             HStack(spacing: 6) {
-                Image(systemName: "bubble.left.and.text.bubble.right")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                Text("原生对话 · 会话分片随消息更新")
+                BrandMark(size: 14)
+                Text("\(Brand.chineseName) · 原生对话 · 会话分片随消息更新")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -1202,7 +1312,8 @@ struct FooterView: View {
             }
             .padding(.horizontal, 22)
             .padding(.vertical, 8)
-            .background(Color(nsColor: .windowBackgroundColor))
+            .background(LamplitAmbientBackground())
         }
+        .motion(Motion.snappy, value: store.statusBanner)
     }
 }

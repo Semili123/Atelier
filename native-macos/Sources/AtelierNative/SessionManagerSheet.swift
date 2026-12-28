@@ -23,12 +23,15 @@ struct SessionManagerSheet: View {
                             _ = store.createNewSession(for: cid)
                         }
                     }
+                    .lmButton(.secondary, size: .small)
                 }
                 Button("手动检查点") {
                     store.addManualCheckpoint(label: "手动检查点")
                 }
+                .lmButton(.secondary, size: .small)
                 .disabled(store.currentSession == nil)
                 Button("完成") { dismiss() }
+                    .lmButton(.primary, size: .small)
                     .keyboardShortcut(.defaultAction)
             }
             .padding(12)
