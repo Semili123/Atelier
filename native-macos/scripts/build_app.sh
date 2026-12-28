@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO="$(cd "$HERE/.." && pwd)"
+APP="$HERE/build/AtelierNative.app"
+BIN_DIR="$HERE/.build/release"
+ICON_SRC="$REPO/atelier-mac/src-tauri/icons/icon.icns"
+
+cd "$HERE"
+echo "==> swift build -c release"
+swift build -c release
+
+# 先跑数据解析与只读安全自检，不启动 GUI
+if [[ "${SKIP_SELF_TEST:-0}" != "1" ]]; then
+  echo "==> self-test (read-only data & mapping checks)"
+  "$BIN_DIR/AtelierNative" --self-test
+fi
+
+echo "==> assemble $APP"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BIN_DIR/AtelierNative" "$APP/Contents/MacOS/AtelierNative"
+if [[ -f "$ICON_SRC" ]]; then
+  cp "$ICON_SRC" "$APP/Contents/Resources/AppIcon.icns"
+fi
+
+cat > "$APP/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleDisplayName</key>
+  <string>Atelier Native</string>
+  <key>CFBundleExecutable</key>
+  <string>AtelierNative</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.atelier.native-sample</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Atelier Native</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSPrincipalClass</key>
+  <string>NSApplication</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.entertainment</string>
+</dict>
+</plist>
+PLIST
+
+# ad-hoc 本地签名，不开 App Sandbox 以便只读用户数据分片
+codesign --force --deep --sign - --identifier com.atelier.native-sample "$APP" >/dev/null 2>&1 || codesign --force --sign - "$APP"
+codesign --verify --deep --strict "$APP"
+
+echo "==> built: $APP"
