@@ -18,11 +18,8 @@ struct NativeSettingsRootView: View {
                 .tabItem { Label("外观", systemImage: "paintbrush") }
                 .tag("appearance")
             DataSettingsPane()
-                .tabItem { Label("扩展与数据", systemImage: "externaldrive") }
+                .tabItem { Label("数据", systemImage: "externaldrive") }
                 .tag("data")
-            MappingSettingsPane()
-                .tabItem { Label("功能整合对照", systemImage: "square.grid.2x2") }
-                .tag("mapping")
         }
         .padding(12)
         .frame(minWidth: 700, idealWidth: 760, minHeight: 480, idealHeight: 540)
@@ -30,7 +27,7 @@ struct NativeSettingsRootView: View {
         .onChange(of: store.settingsTab) { _, _ in normalizeTab() }
     }
 
-    private static let validTabs: Set<String> = ["model", "prompts", "memory", "appearance", "data", "mapping"]
+    private static let validTabs: Set<String> = ["model", "prompts", "memory", "appearance", "data"]
 
     private func normalizeTab() {
         if !Self.validTabs.contains(store.settingsTab) {
@@ -43,33 +40,27 @@ struct ModelSettingsPane: View {
     @EnvironmentObject var store: Store
     var body: some View {
         Form {
-            Section("接口与当前模型") {
+            Section("接口与当前模型（只读来自 meta.json）") {
                 LabeledContent("当前接口来源") {
                     Text(store.providerName).foregroundStyle(.secondary)
                 }
-                Picker("前台默认模型", selection: $store.selectedModel) {
-                    ForEach(store.models, id: \.self) { m in
-                        Text(m).tag(m)
-                    }
+                LabeledContent("当前激活模型") {
+                    Text(store.activeModel.isEmpty ? "未配置" : store.activeModel).foregroundStyle(.secondary)
                 }
             }
-            Section("已配置模型（只读来自 meta.json）") {
+            Section("已配置模型") {
                 ForEach(store.models, id: \.self) { m in
                     LabeledContent(m) {
-                        if m == store.selectedModel {
-                            Text("当前使用")
+                        if m == store.activeModel {
+                            Text("当前激活")
                                 .font(.caption)
                                 .foregroundStyle(Color.accentColor)
-                        } else {
-                            Button("设为当前") { store.selectedModel = m }
-                                .buttonStyle(.link)
-                                .font(.caption)
                         }
                     }
                 }
             }
             Section("安全边界") {
-                Text("API Key 仍保存在 macOS 钥匙串中，原生样品不读取、不上传、不写入钥匙串。模型选择与输入框、右栏「本局设置」保持同步；样品不调用模型 API。")
+                Text("API Key 保存在 macOS 钥匙串中，原生样品不读取、不上传、不写入钥匙串；未接入对话引擎，因此不提供可编辑的模型切换。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -80,11 +71,18 @@ struct ModelSettingsPane: View {
 
 struct PromptSettingsPane: View {
     @EnvironmentObject var store: Store
+    @State private var inspectPresetId: String = ""
+
     var body: some View {
-        let current = store.presets.first(where: { $0.id == store.selectedPresetId }) ?? store.presets.first
+        let current = store.presets.first(where: { $0.id == inspectPresetId })
+            ?? store.presets.first(where: { $0.id == store.activePresetId })
+            ?? store.presets.first
         Form {
-            Section("预设选择") {
-                Picker("预设", selection: $store.selectedPresetId) {
+            Section("查看预设（只读）") {
+                Picker("预设", selection: Binding(
+                    get: { current?.id ?? "" },
+                    set: { inspectPresetId = $0 }
+                )) {
                     ForEach(store.presets) { p in
                         Text(p.name).tag(p.id)
                     }
@@ -95,6 +93,11 @@ struct PromptSettingsPane: View {
                         Spacer()
                         Text(String(format: "%.2f", current.temperature))
                             .foregroundStyle(.secondary)
+                    }
+                    if current.id == store.activePresetId {
+                        LabeledContent("状态") {
+                            Text("全局默认预设").foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -115,6 +118,11 @@ struct PromptSettingsPane: View {
                         Text(current.authorNote).textSelection(.enabled)
                     }
                 }
+            }
+            Section("说明") {
+                Text("会话实际使用的预设来自会话存档，可在右栏「本局设置」查看；此处仅用于只读浏览预设内容。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -230,57 +238,31 @@ struct DataSettingsPane: View {
     @EnvironmentObject var store: Store
     var body: some View {
         Form {
-            Section("本地数据与备份") {
+            Section("本地数据（只读浏览）") {
                 LabeledContent("数据目录") {
-                    Text("com.atelier.mac（分片模式）")
+                    Text("~/Library/Application Support/com.atelier.mac")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+                LabeledContent("存储方式") {
+                    Text("分片 JSON + media 原图").foregroundStyle(.secondary)
                 }
                 HStack(spacing: 10) {
                     Button("在访达中打开…") { store.openDataFolderInFinder() }
                     Button("重新读取磁盘分片") { store.reloadFromDisk() }
                 }
                 .buttonStyle(.bordered)
-                Text("样品对本目录严格只读，不会执行 save_shard / delete_shard。")
+                Text("原生界面仅读取本目录，不会执行 save_shard / delete_shard，也不会修改或删除你的存档。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-
-            Section("快捷指令（输入框 + 菜单可直接填入）") {
-                ForEach(store.quickCommands) { cmd in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(cmd.name).font(.callout.weight(.medium))
-                        if !cmd.prompt.isEmpty {
-                            Text(cmd.prompt).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                    }
-                }
+            Section("当前加载概况") {
+                LabeledContent("人物卡") { Text("\(store.characters.count) 张").foregroundStyle(.secondary) }
+                LabeledContent("会话") { Text("\(store.sessions.count) 个").foregroundStyle(.secondary) }
+                LabeledContent("预设") { Text("\(store.presets.count) 个").foregroundStyle(.secondary) }
+                LabeledContent("已配置模型") { Text("\(store.models.count) 个").foregroundStyle(.secondary) }
             }
         }
         .formStyle(.grouped)
-    }
-}
-
-struct MappingSettingsPane: View {
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("原右栏 14 个页签 → 方案 B 功能整合去向")
-                    .font(.headline)
-                Text("右栏只保留「酒馆状态 / 本局设置」两个上下文页与按需出现的卡片详情；全局配置统一迁入此设置窗口。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            Table(FeatureConsolidation.relocations) {
-                TableColumn("原右栏页签") { Text($0.legacyLabel).font(.callout.weight(.medium)) }
-                    .width(min: 80, ideal: 95, max: 110)
-                TableColumn("整合后位置") { Text($0.newHome).font(.callout).foregroundStyle(Color.accentColor) }
-                    .width(min: 150, ideal: 190, max: 240)
-                TableColumn("说明") { Text($0.detail).font(.caption).foregroundStyle(.secondary) }
-            }
-            .padding(.horizontal, 8)
-        }
-        .padding(8)
     }
 }

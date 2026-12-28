@@ -27,11 +27,16 @@ struct AtelierNativeApp: App {
         .defaultSize(width: 1280, height: 800)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("选择人物卡 · 新开游玩") {
+                Button("打开人物卡库") {
                     store.sidebarMode = .cards
-                    if let first = store.characters.first { store.openCardDetail(first) }
                 }
                 .keyboardShortcut("n", modifiers: .command)
+
+                Button("导出当前人物卡 JSON…") {
+                    if let card = store.currentCharacter { store.exportCardJSON(card) }
+                }
+                .keyboardShortcut("e", modifiers: [.command, .option])
+                .disabled(store.currentCharacter == nil)
 
                 Button("预览外部人物卡 JSON…") {
                     previewExternalCard()

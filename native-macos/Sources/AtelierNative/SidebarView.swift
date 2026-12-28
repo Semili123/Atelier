@@ -15,9 +15,6 @@ struct SidebarView: View {
                     Text("Atelier")
                         .font(.system(size: 14, weight: .semibold))
                     Spacer()
-                    Text("原生样品")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 4)
 
@@ -30,11 +27,8 @@ struct SidebarView: View {
 
                 Button {
                     store.sidebarMode = .cards
-                    if let first = store.characters.first {
-                        store.openCardDetail(first)
-                    }
                 } label: {
-                    Label("选择人物卡 · 新开游玩", systemImage: "plus.circle")
+                    Label("浏览人物卡", systemImage: "person.crop.square")
                         .font(.callout)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -114,7 +108,7 @@ struct SidebarView: View {
                             }
                         )) {
                             ForEach(items) { s in
-                                SessionRow(session: s, localCount: store.localMessages[s.key]?.count ?? 0)
+                                SessionRow(session: s)
                                     .tag("sess:\(s.key)")
                                     .contextMenu {
                                         Button("打开会话") { store.selectSession(s) }
@@ -140,15 +134,7 @@ struct SidebarView: View {
                     }
                 }
             } header: {
-                HStack {
-                    Text("游玩历史")
-                    Spacer()
-                    Button("管理") {
-                        store.sidebarMode = .cards
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                }
+                Text("游玩历史")
             }
         }
         .listStyle(.sidebar)
@@ -183,10 +169,6 @@ struct SidebarView: View {
                         .tag("card:\(card.id)")
                         .contextMenu {
                             Button("查看卡片详情") { store.openCardDetail(card) }
-                            Button("打开当前会话") {
-                                store.cardDetailId = nil
-                                store.mainTab = .chat
-                            }
                             Divider()
                             Button("导出角色卡 JSON…") { store.exportCardJSON(card) }
                         }
@@ -218,7 +200,6 @@ struct SidebarView: View {
 
 struct SessionRow: View {
     let session: SessionItem
-    let localCount: Int
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -232,7 +213,7 @@ struct SessionRow: View {
                 }
                 Spacer()
             }
-            Text("开局 · \(session.messages.count + localCount) 条消息" + (localCount > 0 ? "（含预览）" : ""))
+            Text("开局 · \(session.messages.count) 条消息")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)

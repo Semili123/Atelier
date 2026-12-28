@@ -117,18 +117,22 @@ struct CardDetailPanel: View {
                             if !card.tags.isEmpty {
                                 FlowTags(tags: Array(card.tags.prefix(3)))
                             }
+                            let ownSession = store.sessionForCharacter(card)
+
                             Button {
-                                store.cardDetailId = nil
-                                if let own = store.sessions.first(where: { $0.characterId == card.id && !$0.isArchived }) {
+                                if let own = ownSession {
+                                    store.cardDetailId = nil
                                     store.selectSession(own)
+                                    store.mainTab = .chat
                                 }
-                                store.mainTab = .chat
                             } label: {
-                                Label("开始游玩", systemImage: "play.fill")
+                                Label(ownSession == nil ? "暂无磁盘会话" : "打开会话", systemImage: "play.fill")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
+                            .disabled(ownSession == nil)
+                            .help(ownSession == nil ? "只读模式不新建会话" : "打开该角色在磁盘上的会话")
                         }
                     }
                     .padding(10)
@@ -201,31 +205,15 @@ struct CardDetailPanel: View {
                     GroupBox {
                         DisclosureGroup(isExpanded: $expandedGreetings) {
                             VStack(alignment: .leading, spacing: 10) {
-                                if !store.canAddLocalPreview {
-                                    Label("当前为「只读存档」权限：不可载入开场白预览", systemImage: "lock")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
                                 ForEach(Array(card.allGreetings.prefix(10).enumerated()), id: \.offset) { idx, g in
                                     VStack(alignment: .leading, spacing: 4) {
-                                        HStack {
-                                            Text(idx == 0 ? "默认开场白" : "备选开场白 #\(idx)")
-                                                .font(.caption.weight(.semibold))
-                                            Spacer()
-                                            Button("预览") {
-                                                if store.previewGreeting(g) {
-                                                    store.cardDetailId = nil
-                                                    store.mainTab = .chat
-                                                }
-                                            }
-                                            .buttonStyle(.link)
-                                            .font(.caption)
-                                            .help(store.canAddLocalPreview ? "在正文载入该开场白（仅内存）" : "当前为只读存档权限，请在输入框左下角切换为本地预览")
-                                        }
-                                        Text(String(g.prefix(90)) + (g.count > 90 ? "…" : ""))
+                                        Text(idx == 0 ? "默认开场白" : "备选开场白 #\(idx)")
+                                            .font(.caption.weight(.semibold))
+                                        Text(String(g.prefix(140)) + (g.count > 140 ? "…" : ""))
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
-                                            .lineLimit(3)
+                                            .lineLimit(4)
+                                            .textSelection(.enabled)
                                     }
                                     .padding(8)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -264,7 +252,6 @@ struct FlowTags: View {
 
 struct StatusContextForm: View {
     @EnvironmentObject var store: Store
-    @State private var lastRoll: String = "—"
     @State private var loreExpanded: Bool = false
 
     var body: some View {
@@ -308,21 +295,11 @@ struct StatusContextForm: View {
                 }
             }
 
-            Section("剧情状态 · \(effectiveMvu.isEmpty ? "未初始化" : "示例预览")") {
+            Section("剧情状态 · \(effectiveMvu.isEmpty ? "未初始化" : "已结算")") {
                 if effectiveMvu.isEmpty {
-                    Text("当前会话磁盘数据尚无已结算变量。可载入一组示例变量，仅用于预览状态卡的分组样式（不写回存档）。")
+                    Text("当前会话磁盘数据尚无已结算变量。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Button("载入示例变量（仅内存）") {
-                        if let key = store.selectedSessionKey {
-                            store.localMvuOverrides[key] = [
-                                "世界": ["时间": "第 1 天 · 傍晚", "当前地点": "故事起点", "天气": "微雨"],
-                                "主角": ["状态": "准备行动", "体力": 86]
-                            ]
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 } else {
                     ForEach(flatten(effectiveMvu), id: \.path) { item in
                         LabeledContent(item.label) {
@@ -331,24 +308,14 @@ struct StatusContextForm: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    HStack {
-                        Button("清除示例变量") {
-                            if let key = store.selectedSessionKey {
-                                store.localMvuOverrides[key] = [:]
-                            }
-                        }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
-                        Spacer()
-                        Label("内存预览", systemImage: "lock")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                    }
+                    Label("来自磁盘分片", systemImage: "externaldrive")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
                 }
             }
 
-            Section("剧情罗盘与骰子") {
-                DisclosureGroup("世界书与词条 (\(store.currentCharacter?.loreEntries.count ?? 0))", isExpanded: $loreExpanded) {
+            Section("世界书与词条") {
+                DisclosureGroup("内嵌世界书（\(store.currentCharacter?.loreEntries.count ?? 0) 条）", isExpanded: $loreExpanded) {
                     ForEach(Array((store.currentCharacter?.loreEntries ?? []).prefix(8))) { entry in
                         LabeledContent {
                             Text(entry.enabled ? "启用" : "停用")
@@ -365,13 +332,14 @@ struct StatusContextForm: View {
                             }
                         }
                     }
-                }
-                HStack {
-                    Button("掷 d20") { lastRoll = "d20 → \(Int.random(in: 1...20))" }
-                    Button("掷 d100") { lastRoll = "d100 → \(Int.random(in: 1...100))" }
-                    Spacer()
-                    Text(lastRoll)
-                        .font(.callout.monospacedDigit().weight(.semibold))
+                    if let card = store.currentCharacter, card.loreEntries.count > 8 {
+                        Button("在设置中查看全部 \(card.loreEntries.count) 条…") {
+                            store.settingsTab = "memory"
+                            openNativeSettingsWindow()
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
                 }
             }
         }
@@ -380,10 +348,7 @@ struct StatusContextForm: View {
     }
 
     private var effectiveMvu: [String: Any] {
-        if let key = store.selectedSessionKey, let local = store.localMvuOverrides[key], !local.isEmpty {
-            return local
-        }
-        return store.currentSession?.mvuStatData ?? [:]
+        store.currentSession?.mvuStatData ?? [:]
     }
 
     private struct KVItem { let path: String; let label: String; let value: String }
@@ -409,67 +374,8 @@ struct SessionSettingsForm: View {
 
     var body: some View {
         Form {
-            Section("预设与模型") {
-                Picker("当前预设", selection: $store.selectedPresetId) {
-                    ForEach(store.presets) { p in
-                        Text(p.name).tag(p.id)
-                    }
-                }
-                if let preset = store.presets.first(where: { $0.id == store.selectedPresetId }) {
-                    LabeledContent("默认温度") {
-                        Text(String(format: "%.2f", preset.temperature))
-                            .foregroundStyle(.secondary)
-                    }
-                    LabeledContent("系统提示词") {
-                        Text("\(preset.systemPrompt.count) 字")
-                            .foregroundStyle(.secondary)
-                    }
-                    if !preset.authorNote.isEmpty {
-                        LabeledContent("作者注") {
-                            Text(String(preset.authorNote.prefix(40)) + (preset.authorNote.count > 40 ? "…" : ""))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
-                    }
-                }
-                Picker("前台模型", selection: $store.selectedModel) {
-                    ForEach(store.models, id: \.self) { Text($0).tag($0) }
-                }
-                if !store.providerName.isEmpty {
-                    LabeledContent("提供方") {
-                        Text(store.providerName)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-
-            Section("本地预览权限") {
-                Picker("权限", selection: Binding(
-                    get: { store.previewPermission },
-                    set: { store.setPreviewPermission($0) }
-                )) {
-                    ForEach(PreviewPermission.allCases) { perm in
-                        Text(perm.rawValue).tag(perm)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                Text(store.previewPermission.detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                HStack {
-                    Text("当前会话本地预览：\(store.localPreviewCountForCurrent) 条")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("清空") { store.clearLocalPreviewForCurrentSession() }
-                        .controlSize(.small)
-                        .disabled(store.localPreviewCountForCurrent == 0)
-                }
-            }
-
-            Section("当前会话") {
-                if let s = store.currentSession {
+            if let s = store.currentSession {
+                Section("当前会话") {
                     LabeledContent("角色") {
                         Text(store.currentCharacter?.name ?? "—").foregroundStyle(.secondary)
                     }
@@ -479,10 +385,43 @@ struct SessionSettingsForm: View {
                     LabeledContent("磁盘消息") {
                         Text("\(s.messages.count) 条").foregroundStyle(.secondary)
                     }
+                    LabeledContent("状态") {
+                        Text(s.isArchived ? "已归档" : "进行中").foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("预设与模型（来自存档）") {
+                    LabeledContent("预设") {
+                        Text(store.currentPreset?.name ?? (s.presetId.isEmpty ? "未记录" : s.presetId))
+                            .foregroundStyle(.secondary)
+                    }
+                    if let preset = store.currentPreset {
+                        LabeledContent("默认温度") {
+                            Text(String(format: "%.2f", preset.temperature)).foregroundStyle(.secondary)
+                        }
+                        LabeledContent("系统提示词") {
+                            Text("\(preset.systemPrompt.count) 字").foregroundStyle(.secondary)
+                        }
+                        if !preset.authorNote.isEmpty {
+                            LabeledContent("作者注") {
+                                Text(String(preset.authorNote.prefix(40)) + (preset.authorNote.count > 40 ? "…" : ""))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                    }
                     LabeledContent("存档记录模型") {
                         Text(s.modelId.isEmpty ? "未记录" : s.modelId).foregroundStyle(.secondary)
                     }
-                } else {
+                    LabeledContent("全局激活模型") {
+                        Text(store.activeModel.isEmpty ? "—" : store.activeModel).foregroundStyle(.secondary)
+                    }
+                    LabeledContent("提供方") {
+                        Text(store.providerName).foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                Section {
                     Text("尚未选择会话")
                         .font(.caption)
                         .foregroundStyle(.secondary)

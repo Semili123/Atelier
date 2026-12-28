@@ -39,7 +39,6 @@ struct ChatMessage: Identifiable, Hashable {
     let role: String
     let content: String
     let createdAt: String
-    let isLocalPreview: Bool
     let imageURLs: [URL]
 }
 
@@ -53,6 +52,7 @@ struct SessionItem: Identifiable, Hashable {
     let isArchived: Bool
     let mvuStatData: [String: Any]
     let modelId: String
+    let presetId: String
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
@@ -77,7 +77,7 @@ struct SessionItem: Identifiable, Hashable {
             let flat = msg.content.replacingOccurrences(of: "\n", with: " ")
             return String(flat.prefix(46))
         }
-        return "尚未开始，点击以开场白预览"
+        return "尚未开始"
     }
 }
 
@@ -87,12 +87,6 @@ struct PresetInfo: Identifiable, Hashable {
     let temperature: Double
     let systemPrompt: String
     let authorNote: String
-}
-
-struct QuickCommand: Identifiable, Hashable {
-    let id: String
-    let name: String
-    let prompt: String
 }
 
 enum FormattingHelpers {

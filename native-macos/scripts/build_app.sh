@@ -13,7 +13,7 @@ swift build -c release
 
 # 先跑数据解析与只读安全自检，不启动 GUI
 if [[ "${SKIP_SELF_TEST:-0}" != "1" ]]; then
-  echo "==> self-test (read-only data & mapping checks)"
+  echo "==> self-test (read-only data checks)"
   "$BIN_DIR/AtelierNative" --self-test
 fi
 

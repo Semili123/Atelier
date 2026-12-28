@@ -80,7 +80,6 @@ struct NativeReadingView: NSViewRepresentable {
     final class Coordinator {
         weak var textView: NSTextView?
         private var lastSignature: String = ""
-        private var lastMessageCount: Int = 0
 
         func renderIfNeeded(textView tv: NSTextView, _ view: NativeReadingView) {
             let lastId = view.messages.last?.id ?? ""
@@ -88,9 +87,7 @@ struct NativeReadingView: NSViewRepresentable {
             guard sig != lastSignature else { return }
             let isSameSession = lastSignature.hasPrefix("\(view.sessionKey)|") && !lastSignature.isEmpty
             let previousOffset = tv.enclosingScrollView?.contentView.bounds.origin.y ?? 0
-            let grew = view.messages.count > lastMessageCount
             lastSignature = sig
-            lastMessageCount = view.messages.count
 
             let attr = NSMutableAttributedString()
             let bodyFont: NSFont = view.useSerifFont
@@ -105,7 +102,7 @@ struct NativeReadingView: NSViewRepresentable {
                 let emptyStyle = NSMutableParagraphStyle()
                 emptyStyle.alignment = .center
                 attr.append(NSAttributedString(string: "\n\n\n", attributes: [.font: bodyFont]))
-                attr.append(NSAttributedString(string: "开始你们的故事\n\n在下方输入你的第一句话，或点击「载入开场白预览」。\n", attributes: [
+                attr.append(NSAttributedString(string: "开始你们的故事\n\n当前为只读浏览，暂无可显示的对话内容。\n", attributes: [
                     .font: NSFont.systemFont(ofSize: view.fontSize + 1),
                     .foregroundColor: secondary,
                     .paragraphStyle: emptyStyle
@@ -115,8 +112,7 @@ struct NativeReadingView: NSViewRepresentable {
                     let isUser = msg.role == "user"
                     let speaker = isUser ? view.personaName : (view.character?.name ?? "角色")
                     let metaParts: [String] = [
-                        formattedDate(msg.createdAt, style: .full),
-                        msg.isLocalPreview ? "本地预览" : "对话"
+                        formattedDate(msg.createdAt, style: .full)
                     ]
                     attr.append(NSAttributedString(string: speaker + "\n", attributes: [
                         .font: speakerFont,
@@ -172,11 +168,9 @@ struct NativeReadingView: NSViewRepresentable {
                 guard let scroll = tv.enclosingScrollView else { return }
                 self.fitFrame(textView: tv)
                 scroll.layoutSubtreeIfNeeded()
-                if !isSameSession || grew {
-                    // 初次加载会话停在正文开头；追加新消息时才滚到末尾
-                    let maxY = max(0, tv.frame.height - scroll.contentView.bounds.height)
-                    let targetY: CGFloat = (!isSameSession) ? 0 : (grew ? maxY : 0)
-                    scroll.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+                if !isSameSession {
+                    // 切换会话时停在正文开头；同一会话内（字号/字体变化）保持阅读位置
+                    scroll.contentView.scroll(to: NSPoint(x: 0, y: 0))
                     scroll.reflectScrolledClipView(scroll.contentView)
                 } else {
                     self.fitFrame(textView: tv)

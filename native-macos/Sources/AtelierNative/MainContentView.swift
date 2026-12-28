@@ -13,7 +13,7 @@ struct RootSplitView: View {
         } detail: {
             MainContentView(openImagePreview: { galleryPreview = $0 })
                 .navigationTitle(store.currentCharacter?.name ?? "Atelier")
-                .navigationSubtitle(store.currentSession.map { "\($0.messages.count + (store.localMessages[$0.key]?.count ?? 0)) 条消息 · \($0.isArchived ? "历史归档" : "进行中")" } ?? "原生样品")
+                .navigationSubtitle(store.currentSession.map { "\($0.messages.count) 条消息 · \($0.isArchived ? "历史归档" : "进行中")" } ?? "只读浏览")
                 .toolbar {
                     ToolbarItemGroup(placement: .primaryAction) {
                         Button {
@@ -40,24 +40,11 @@ struct RootSplitView: View {
                         .help(store.focusMode ? "退出专注模式" : "专注阅读模式")
 
                         Menu {
-                            Button("在访达中打开数据目录") { store.openDataFolderInFinder() }
                             Button("重新读取磁盘分片") { store.reloadFromDisk() }
-                            Divider()
                             if let card = store.currentCharacter {
-                                Button("打开「\(card.name)」卡片详情") { store.openCardDetail(card) }
                                 Button("导出当前人物卡 JSON…") { store.exportCardJSON(card) }
                             }
-                            Divider()
-                            Button("命运骰子检定… (⌘D)") { store.showDiceSheet = true }
-                            Button("快速跳转与命令 (⌘K)") { store.showCommandPalette = true }
-                            Divider()
-                            Picker("外观模式", selection: $store.appearanceChoice) {
-                                Text("跟随系统").tag("跟随系统")
-                                Text("浅色").tag("浅色")
-                                Text("深色").tag("深色")
-                            }
-                            .onChange(of: store.appearanceChoice) { _, _ in store.applyAppearance() }
-                            Toggle("使用宋体衬线排版阅读", isOn: $store.useSerifFont)
+                            Button("在访达中打开数据目录") { store.openDataFolderInFinder() }
                         } label: {
                             Image(systemName: "ellipsis")
                         }
@@ -167,8 +154,7 @@ struct MainContentView: View {
                 galleryPane
             }
 
-            Divider()
-            ComposerFooter()
+            FooterView()
         }
     }
 
@@ -183,25 +169,14 @@ struct MainContentView: View {
                     .foregroundStyle(.secondary)
                 Text("这一段还没有对话")
                     .font(.headline)
-                Text("可以直接在下方输入第一句行动，或先载入角色卡的开场白看看原生排版效果。")
+                Text("当前为只读浏览，尚未接入对话生成引擎。可以先看看这个角色的人物卡与开场白。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                HStack(spacing: 10) {
-                    Button("载入开场白预览") { store.previewGreeting() }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!store.canAddLocalPreview)
-                        .help(store.canAddLocalPreview ? "在内存中载入当前角色开场白" : "当前为只读存档权限：请先在输入框左下角切换为本地预览")
-                    Button("查看人物卡详情") {
-                        if let c = store.currentCharacter { store.openCardDetail(c) }
-                    }
-                    .buttonStyle(.bordered)
+                Button("查看人物卡详情") {
+                    if let c = store.currentCharacter { store.openCardDetail(c) }
                 }
-                if !store.canAddLocalPreview {
-                    Label("当前为「只读存档」权限：仅浏览磁盘存档，不载入本地预览", systemImage: "lock")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                .buttonStyle(.bordered)
                 Spacer()
                 Spacer()
             }
@@ -293,16 +268,11 @@ struct GalleryTile: View {
     }
 }
 
-struct ComposerFooter: View {
+struct FooterView: View {
     @EnvironmentObject var store: Store
-    @FocusState private var editorFocused: Bool
-
-    private var canSend: Bool {
-        store.canAddLocalPreview && !store.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 0) {
             if let banner = store.statusBanner {
                 HStack(spacing: 6) {
                     Image(systemName: "info.circle")
@@ -322,161 +292,28 @@ struct ComposerFooter: View {
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 14)
                 .padding(.vertical, 5)
-                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                .background(Color.secondary.opacity(0.08))
             }
-
-            HStack(spacing: 8) {
-                Menu {
-                    Button("填入「继续剧情」") {
-                        store.draftText = "继续剧情"
-                        editorFocused = true
-                    }
-                    Button("清空输入草稿") { store.draftText = "" }
-                        .disabled(store.draftText.isEmpty)
-                    Divider()
-                    Button("命运骰子检定…") { store.showDiceSheet = true }
-                    Button("快速跳转与命令 (⌘K)…") { store.showCommandPalette = true }
-                    Divider()
-                    Button("打开模型与 API 设置…") {
-                        store.settingsTab = "model"
-                        openNativeSettingsWindow()
-                    }
-                    Button("在访达打开数据目录") { store.openDataFolderInFinder() }
-                } label: {
-                    Label("更多", systemImage: "chevron.down")
-                        .labelStyle(.titleAndIcon)
-                }
-                .menuIndicator(.hidden)
-                .menuStyle(.borderlessButton)
-                .buttonStyle(.bordered)
-                .fixedSize()
-                Spacer()
-                Text("磁盘只读分片 · 本地预览 \(store.localPreviewCountForCurrent) 条")
+            Divider()
+            HStack(spacing: 6) {
+                Image(systemName: "lock")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
-            }
-            .font(.callout)
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            VStack(spacing: 0) {
-                ZStack(alignment: .topLeading) {
-                    TextEditor(text: $store.draftText)
-                        .focused($editorFocused)
-                        .font(.system(size: 14))
-                        .scrollContentBackground(.hidden)
-                        .padding(.horizontal, 6)
-                        .padding(.top, 4)
-                    if store.draftText.isEmpty {
-                        Text("下一步行动…")
-                            .font(.system(size: 14))
-                            .foregroundStyle(Color.secondary.opacity(0.75))
-                            .padding(.leading, 14)
-                            .padding(.top, 13)
-                            .allowsHitTesting(false)
-                    }
+                Text("只读浏览 · 尚未接入对话生成引擎，不写入存档")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if let card = store.currentCharacter {
+                    Text("当前人物卡：\(card.name)")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
                 }
-                .frame(minHeight: 46, maxHeight: 110)
-
-                HStack(spacing: 8) {
-                    Menu {
-                        ForEach(store.quickCommands) { cmd in
-                            Button(cmd.name) {
-                                store.draftText = cmd.prompt.isEmpty ? cmd.name : cmd.prompt
-                                editorFocused = true
-                            }
-                        }
-                        Divider()
-                        Button("在访达打开数据目录") { store.openDataFolderInFinder() }
-                    } label: {
-                        Image(systemName: "plus.circle")
-                            .font(.title3)
-                            .foregroundStyle(.secondary)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .frame(width: 28)
-                    .help("快捷指令与数据目录")
-
-                    Menu {
-                        ForEach(PreviewPermission.allCases) { perm in
-                            Toggle(perm.rawValue, isOn: Binding(
-                                get: { store.previewPermission == perm },
-                                set: { isOn in
-                                    if isOn { store.setPreviewPermission(perm) }
-                                }
-                            ))
-                        }
-                        Divider()
-                        Button("清空当前会话本地预览（\(store.localPreviewCountForCurrent) 条）") {
-                            store.clearLocalPreviewForCurrentSession()
-                        }
-                        .disabled(store.localPreviewCountForCurrent == 0)
-                        Divider()
-                        Text(store.previewPermission.detail)
-                    } label: {
-                        Label("本地预览权限：\(store.previewPermission.rawValue)", systemImage: store.previewPermission.iconName)
-                            .font(.caption)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .help("本地预览权限：\(store.previewPermission.detail)")
-
-                    Spacer()
-
-                    Menu {
-                        ForEach(store.models, id: \.self) { m in
-                            Button {
-                                store.selectedModel = m
-                            } label: {
-                                if m == store.selectedModel {
-                                    Label(m, systemImage: "checkmark")
-                                } else {
-                                    Text(m)
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(store.selectedModel)
-                                .font(.caption)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9))
-                        }
-                        .foregroundStyle(.secondary)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .help("选择当前前台模型（真实来自 meta.json 模型列表）")
-
-                    Button {
-                        store.appendLocalMessage(store.draftText)
-                    } label: {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 28, height: 28)
-                            .background(canSend ? Color.accentColor : Color.secondary.opacity(0.35), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!canSend)
-                    .help(canSend ? "发送为本地预览消息 (⌘↵)" : (store.canAddLocalPreview ? "输入内容后可发送到本地预览流 (⌘↵)" : "当前为「只读存档」权限：请先切换为「本地预览」"))
-                }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 8)
             }
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
-            )
+            .padding(.horizontal, 22)
+            .padding(.vertical, 8)
+            .background(Color(nsColor: .windowBackgroundColor))
         }
-        .padding(.horizontal, 22)
-        .padding(.top, 8)
-        .padding(.bottom, 12)
-        .background(Color(nsColor: .windowBackgroundColor))
     }
 }
