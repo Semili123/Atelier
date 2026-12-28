@@ -17,6 +17,9 @@ struct NativeSettingsRootView: View {
             AppearanceSettingsPane()
                 .tabItem { Label("外观", systemImage: "paintbrush") }
                 .tag("appearance")
+            ExtrasSettingsPane()
+                .tabItem { Label("扩展与语音", systemImage: "puzzlepiece.extension") }
+                .tag("extras")
             DataSettingsPane()
                 .tabItem { Label("数据", systemImage: "externaldrive") }
                 .tag("data")
@@ -979,6 +982,28 @@ struct AppearanceSettingsPane: View {
 
 // MARK: - 数据
 
+@MainActor
+private func exportBackupFromPanel(_ store: Store) {
+    let panel = NSSavePanel()
+    panel.nameFieldStringValue = "atelier-backup-\(Int(Date().timeIntervalSince1970)).json"
+    panel.allowedContentTypes = [.json]
+    panel.canCreateDirectories = true
+    if panel.runModal() == .OK, let url = panel.url {
+        if store.exportBackup(to: url) { store.statusBanner = "已导出备份包：\(url.lastPathComponent)" }
+    }
+}
+
+@MainActor
+private func importBackupFromPanel(_ store: Store) {
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.json]
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    if panel.runModal() == .OK, let url = panel.url {
+        _ = store.importBackup(from: url)
+    }
+}
+
 struct DataSettingsPane: View {
     @EnvironmentObject var store: Store
     var body: some View {
@@ -1003,6 +1028,18 @@ struct DataSettingsPane: View {
                 }
                 .buttonStyle(.bordered)
                 Text("发送消息后，原生版会把当前会话写回 sessions/<角色>.json 的 current 分片（原子写入，保留未知字段）；归档会话与人物卡分片保持只读。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Section("备份与恢复（分片 + media 原图）") {
+                HStack(spacing: 10) {
+                    Button("立即本地备份") { _ = store.createLocalBackup(prefix: "manual") }
+                    Button("导出备份包…") { exportBackupFromPanel(store) }
+                    Button("导入备份包…") { importBackupFromPanel(store) }
+                    Button("恢复最近自动备份") { _ = store.restoreLatestAutoBackup() }
+                }
+                .buttonStyle(.bordered)
+                Text("每次启动自动保留最近 5 份自动备份（数据目录 backups/）；分片被外部修改时写入会被拒绝并提示，避免覆盖磁盘上的新内容。导入备份包前会自动做安全备份，旧 Tauri 的 state 备份格式需先在旧版导入后重新导出。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

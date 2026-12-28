@@ -8,27 +8,25 @@ enum PromptBuilder {
         let matchedLoreTitles: [String]
         let droppedHistoryCount: Int
         let systemPromptChars: Int
+        let diagnostics: PromptDiagnostics?
+
+        init(messages: [ChatTurnMessage], matchedLoreTitles: [String], droppedHistoryCount: Int, systemPromptChars: Int, diagnostics: PromptDiagnostics? = nil) {
+            self.messages = messages
+            self.matchedLoreTitles = matchedLoreTitles
+            self.droppedHistoryCount = droppedHistoryCount
+            self.systemPromptChars = systemPromptChars
+            self.diagnostics = diagnostics
+        }
     }
 
     static let defaultSystemPrompt = "你是一位沉浸式角色扮演的叙事者。严格保持角色口吻与既定设定，不替用户决定行动，不跳出角色解释规则。"
 
     static func resolveMacros(_ text: String, charName: String, userName: String) -> String {
-        var out = text
-        let pairs = [
-            ("{{char}}", charName),
-            ("{{user}}", userName),
-            ("<CHAR>", charName),
-            ("<BOT>", charName),
-            ("<USER>", userName)
-        ]
-        for (raw, value) in pairs {
-            out = out.replacingOccurrences(of: raw, with: value, options: [.caseInsensitive])
-        }
-        return out
+        var ctx = MacroContext(charName: charName, userName: userName)
+        return MacroEngine.resolve(text, context: &ctx)
     }
 
     /// 扫描最近若干条消息，命中关键词或常驻的词条才进入提示词；世界书来源为预设 + 角色卡内嵌。
-    /// `charBudget` 为世界书注入的字符预算（参考 SillyTavern 的 World Info budget 思路），超出预算的词条跳过，避免挤爆上下文。
     static func triggeredLore(
         card: CharacterCard?,
         preset: PresetInfo?,
@@ -36,44 +34,7 @@ enum PromptBuilder {
         scanLimit: Int = 6,
         charBudget: Int = .max
     ) -> [LoreEntry] {
-        var pool: [LoreEntry] = []
-        if let preset { pool.append(contentsOf: preset.worldEntries) }
-        if let card { pool.append(contentsOf: card.loreEntries) }
-        guard !pool.isEmpty else { return [] }
-
-        let scanText = history.suffix(max(1, scanLimit))
-            .map { $0.content }
-            .joined(separator: "\n")
-            .lowercased()
-
-        var seenKeys = Set<String>()
-        var hits: [LoreEntry] = []
-        for entry in pool where entry.enabled {
-            let content = entry.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !content.isEmpty else { continue }
-            let dedupeKey = "\(entry.title)|\(content.prefix(80))"
-            guard !seenKeys.contains(dedupeKey) else { continue }
-            let keyHit = !scanText.isEmpty && entry.keys.contains { key in
-                let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
-                return !k.isEmpty && scanText.contains(k.lowercased())
-            }
-            guard entry.constant || keyHit else { continue }
-            seenKeys.insert(dedupeKey)
-            hits.append(entry)
-        }
-
-        // 常驻词条优先，其次保持来源中的顺序；按预算装填，装不下的跳过（限制 24 条上限）。
-        let prioritized = hits.filter { $0.constant } + hits.filter { !$0.constant }
-        var matched: [LoreEntry] = []
-        var used = 0
-        for entry in prioritized {
-            let cost = entry.content.count + entry.title.count + 8
-            if matched.count >= 24 { break }
-            if used + cost > charBudget { continue }
-            matched.append(entry)
-            used += cost
-        }
-        return matched
+        PromptEngine.matchLore(card: card, preset: preset, history: history, scanLimit: scanLimit, charBudget: charBudget)
     }
 
     static func build(
@@ -84,81 +45,14 @@ enum PromptBuilder {
         contextLength: Int,
         extraInstruction: String = ""
     ) -> Result {
-        let charName = card?.name ?? "角色"
-        let totalBudget = max(2400, contextLength * 2)
-        // 世界书最多占上下文预算的 35%（上限 6000 字），给系统提示词与近聊历史留出空间
-        let loreBudget = min(6000, max(600, Int(Double(totalBudget) * 0.35)))
-        let matched = triggeredLore(card: card, preset: preset, history: history, charBudget: loreBudget)
-        let matchedTitles = matched.map { $0.title }
-
-        var systemParts: [String] = []
-        let basePrompt = (preset?.systemPrompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        systemParts.append(resolveMacros(basePrompt.isEmpty ? defaultSystemPrompt : basePrompt, charName: charName, userName: userName))
-
-        if let card {
-            var cardLines: [String] = []
-            if !card.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                cardLines.append("角色描述：\(card.description)")
-            }
-            if !card.personality.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                cardLines.append("性格：\(card.personality)")
-            }
-            if !card.scenario.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                cardLines.append("背景场景：\(card.scenario)")
-            }
-            if !cardLines.isEmpty {
-                systemParts.append("[角色设定]\n" + resolveMacros(cardLines.joined(separator: "\n"), charName: charName, userName: userName))
-            }
-        }
-
-        if !userName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            systemParts.append("[玩家]\n姓名：\(userName)\n请称呼玩家为“\(userName)”。")
-        }
-
-        if !matched.isEmpty {
-            let loreBody = matched.map { "【\($0.title)】\($0.content)" }.joined(separator: "\n")
-            systemParts.append("[世界书设定]\n" + resolveMacros(loreBody, charName: charName, userName: userName))
-        }
-
-        if let note = preset?.authorNote.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
-            systemParts.append("[作者注]\n" + resolveMacros(note, charName: charName, userName: userName))
-        }
-
-        let extra = extraInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !extra.isEmpty {
-            systemParts.append("[本轮指令]\n" + resolveMacros(extra, charName: charName, userName: userName))
-        }
-
-        let system = systemParts.joined(separator: "\n\n")
-
-        // 近似上下文预算：中文约 1–2 字/token，按每 token 2 字符估算；优先保留最近消息。
-        let historyBudget = max(600, totalBudget - system.count)
-        var keptReversed: [(role: String, content: String)] = []
-        var used = 0
-        for msg in history.reversed() {
-            if msg.excludeFromContext { continue }
-            let role = msg.role.lowercased()
-            guard role == "user" || role == "assistant" else { continue }
-            let content = MessageTextSanitizer.displayText(msg.content)
-            guard !content.isEmpty else { continue }
-            let cost = content.count + 16
-            if !keptReversed.isEmpty && used + cost > historyBudget { break }
-            keptReversed.append((role: role, content: content))
-            used += cost
-        }
-        let kept = keptReversed.reversed()
-        let dropped = history.filter { !$0.excludeFromContext && ($0.role == "user" || $0.role == "assistant") }.count - kept.count
-
-        var turns: [ChatTurnMessage] = [ChatTurnMessage(role: "system", content: system)]
-        for msg in kept {
-            turns.append(ChatTurnMessage(role: msg.role, content: msg.content))
-        }
-        return Result(
-            messages: turns,
-            matchedLoreTitles: matchedTitles,
-            droppedHistoryCount: max(0, dropped),
-            systemPromptChars: system.count
-        )
+        PromptEngine.assemble(PromptEngine.Input(
+            card: card, preset: preset, userName: userName, userDescription: "",
+            history: history, contextLength: contextLength, extraInstruction: extraInstruction,
+            worldBooks: [], sessionWorldBookIds: [], memorySummary: "", memoryBook: [],
+            ragDocuments: [], sessionMacroVariables: [:], globalMacroVariables: [:],
+            extensions: [], textRules: [], model: "", contextBudgetRatio: 0.5,
+            ragTopK: 6, vectorEnabled: false, sessionMessages: history
+        ))
     }
 }
 

@@ -1,0 +1,205 @@
+import AppKit
+import Foundation
+
+extension Store {
+    // MARK: - 世界书 / 预设序列化
+
+    func loreToDict(_ e: LoreEntry) -> [String: Any] {
+        var d: [String: Any] = [
+            "id": e.id, "comment": e.title, "keys": e.keys, "content": e.content,
+            "enabled": e.enabled, "constant": e.constant,
+            "position": e.position, "depth": e.depth, "role": e.role, "order": e.order,
+            "probability": e.probability, "group": e.group, "groupWeight": e.groupWeight,
+            "sticky": e.sticky, "cooldown": e.cooldown, "delay": e.delay,
+            "caseSensitive": e.caseSensitive, "wholeWord": e.wholeWord,
+            "excludeRecursion": e.excludeRecursion, "preventRecursion": e.preventRecursion,
+            "vectorized": e.vectorized
+        ]
+        if !e.secondaryKeys.isEmpty { d["secondaryKeys"] = e.secondaryKeys; d["selectiveLogic"] = e.selectiveLogic }
+        if !e.triggers.isEmpty { d["triggers"] = e.triggers }
+        return d
+    }
+
+    func persistLibrary() -> Bool {
+        ShardIO.lock.lock()
+        defer { ShardIO.lock.unlock() }
+        let url = shardsDirectory.appendingPathComponent("library.json")
+        var lib = rawLibraryDict
+        if let data = try? Data(contentsOf: url), let fresh = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            lib = fresh
+        }
+        lib["presets"] = presets.map { p -> [String: Any] in
+            var d: [String: Any] = [
+                "id": p.id, "name": p.name, "temperature": p.temperature, "topP": p.topP,
+                "systemPrompt": p.systemPrompt, "authorNote": ["content": p.authorNote],
+                "worldInfo": p.worldEntries.map { loreToDict($0) },
+                "usePresetSampling": p.usePresetSampling, "contextBudgetRatio": p.contextBudgetRatio
+            ]
+            d["prompts"] = p.prompts.map { item -> [String: Any] in
+                var pd: [String: Any] = [
+                    "id": item.id, "name": item.name, "role": item.role, "content": item.content,
+                    "enabled": item.enabled, "injection_position": item.injectionPosition,
+                    "injection_depth": item.injectionDepth
+                ]
+                if item.marker { pd["marker"] = true }
+                return pd
+            }
+            return d
+        }
+        lib["worldBooks"] = worldBooks.map { wb -> [String: Any] in
+            ["id": wb.id, "name": wb.name, "entries": wb.entries.map { loreToDict($0) }]
+        }
+        lib["ragDocuments"] = ragDocuments.map { d -> [String: Any] in
+            ["id": d.id, "title": d.title, "content": d.content, "source": d.source, "tags": d.tags, "enabled": d.enabled]
+        }
+        lib["extensions"] = extensions.map { e -> [String: Any] in
+            var d: [String: Any] = ["version": 1, "id": e.id, "name": e.name, "description": e.description, "prompt": e.prompt, "permissions": e.permissions, "worldInfo": e.worldEntries.map { loreToDict($0) }, "enabled": e.enabled]
+            if !e.script.isEmpty { d["script"] = e.script }
+            return d
+        }
+        lib["textRules"] = textRules.map { r -> [String: Any] in
+            var d: [String: Any] = ["id": r.id, "name": r.name, "pattern": r.pattern, "flags": r.flags, "replacement": r.replacement, "enabled": r.enabled, "scope": r.scope, "runOnPrompt": r.runOnPrompt, "runOnDisplay": r.runOnDisplay]
+            if let v = r.minDepth { d["minDepth"] = v }
+            if let v = r.maxDepth { d["maxDepth"] = v }
+            return d
+        }
+        lib["userPersonas"] = userPersonas.map { p -> [String: Any] in
+            ["id": p.id, "name": p.name, "description": p.description, "placement": p.placement, "depth": p.depth]
+        }
+        lib["defaultPersonaId"] = defaultPersonaId
+        do {
+            try FileManager.default.createDirectory(at: shardsDirectory, withIntermediateDirectories: true)
+            let data = try JSONSerialization.data(withJSONObject: lib, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            try data.write(to: url, options: .atomic)
+            rawLibraryDict = lib
+            return true
+        } catch {
+            statusBanner = "写入 library.json 失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func persistMetaSettings() -> Bool {
+        ShardIO.lock.lock()
+        defer { ShardIO.lock.unlock() }
+        let url = shardsDirectory.appendingPathComponent("meta.json")
+        var meta = rawMetaDict
+        if let data = try? Data(contentsOf: url), let fresh = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            meta = fresh
+        }
+        var settings = JSONField.dict(meta["settings"])
+        settings["contextBudgetRatio"] = contextBudgetRatio
+        settings["memoryEnhancement"] = memoryEnhancement
+        settings["ragEnabled"] = ragEnabled
+        settings["ragTopK"] = ragTopK
+        settings["vectorSearchEnabled"] = vectorSearchEnabled
+        settings["vectorMode"] = vectorMode
+        meta["settings"] = settings
+        meta["globalMacroVariables"] = globalMacroVariables
+        meta["groups"] = groups.map { g -> [String: Any] in
+            ["id": g.id, "name": g.name, "memberIds": g.memberIds, "speakingMode": g.speakingMode, "currentSpeakerId": g.currentSpeakerId, "combinedWorldBook": g.combinedWorldBook, "enableAllMembers": g.enableAllMembers]
+        }
+        do {
+            try FileManager.default.createDirectory(at: shardsDirectory, withIntermediateDirectories: true)
+            let data = try JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            try data.write(to: url, options: .atomic)
+            rawMetaDict = meta
+            return true
+        } catch {
+            statusBanner = "写入 meta.json 失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    // MARK: - 角色分片
+
+    func characterShardURL(for id: String) -> URL {
+        let dir = shardsDirectory.appendingPathComponent("characters")
+        if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for url in files where url.pathExtension == "json" && url.deletingPathExtension().lastPathComponent != "index" {
+                if let data = try? Data(contentsOf: url),
+                   let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   JSONField.string(dict["id"]) == id { return url }
+            }
+        }
+        let hex = id.utf8.map { String(format: "%02x", $0) }.joined()
+        return dir.appendingPathComponent("\(hex).json")
+    }
+
+    func cardToShardDict(_ card: CharacterCard, existing: [String: Any]? = nil) -> [String: Any] {
+        var d = existing ?? [:]
+        d["id"] = card.id
+        d["name"] = card.name
+        d["description"] = card.description
+        d["personality"] = card.personality
+        d["scenario"] = card.scenario
+        d["firstMessage"] = card.firstMessage
+        d["alternateGreetings"] = card.alternateGreetings
+        d["exampleDialogues"] = card.exampleDialogues
+        d["tags"] = card.tags
+        d["depthPrompt"] = card.depthPrompt
+        d["depthPromptDepth"] = card.depthPromptDepth
+        d["depthPromptRole"] = card.depthPromptRole
+        var promptConfig = JSONField.dict(d["promptConfig"])
+        promptConfig["systemPrompt"] = card.systemPrompt
+        promptConfig["postHistoryInstructions"] = card.postHistoryInstructions
+        d["promptConfig"] = promptConfig
+        var src = JSONField.dict(d["sourceData"])
+        src["system_prompt"] = card.systemPrompt
+        src["post_history_instructions"] = card.postHistoryInstructions
+        src["mes_example"] = card.exampleDialogues
+        src["creator_notes"] = card.creatorNotes
+        if !card.characterVersion.isEmpty { src["character_version"] = card.characterVersion }
+        var ext = JSONField.dict(src["extensions"])
+        if !card.depthPrompt.isEmpty {
+            ext["depth_prompt"] = ["prompt": card.depthPrompt, "depth": card.depthPromptDepth, "role": card.depthPromptRole]
+        } else {
+            ext.removeValue(forKey: "depth_prompt")
+        }
+        src["extensions"] = ext
+        d["sourceData"] = src
+        if let v = card.avatarURL?.absoluteString, !v.isEmpty { d["avatarUrl"] = v }
+        if let v = card.portraitURL?.absoluteString, !v.isEmpty { d["portraitUrl"] = v }
+        if d["createdAt"] == nil { d["createdAt"] = isoNowString() }
+        return d
+    }
+
+    @discardableResult
+    func saveCharacterCard(_ card: CharacterCard) -> Bool {
+        ShardIO.lock.lock()
+        defer { ShardIO.lock.unlock() }
+        let url = characterShardURL(for: card.id)
+        var existing: [String: Any] = [:]
+        if let data = try? Data(contentsOf: url), let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            existing = dict
+        }
+        let dict = cardToShardDict(card, existing: existing)
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            try data.write(to: url, options: .atomic)
+            if let idx = characters.firstIndex(where: { $0.id == card.id }) { characters[idx] = card }
+            else { characters.append(card) }
+            characters.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            return true
+        } catch {
+            statusBanner = "保存人物卡失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func cardWithEdits(_ original: CharacterCard, name: String, description: String, personality: String, scenario: String, firstMessage: String, alternateGreetings: [String], exampleDialogues: String, systemPrompt: String, postHistoryInstructions: String, depthPrompt: String, depthPromptDepth: Int, depthPromptRole: Int, tags: [String]) -> CharacterCard {
+        CharacterCard(
+            id: original.id,
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? original.name : name,
+            description: description, personality: personality, scenario: scenario,
+            firstMessage: firstMessage, alternateGreetings: alternateGreetings,
+            tags: tags, avatarURL: original.avatarURL, portraitURL: original.portraitURL,
+            loreEntries: original.loreEntries, creatorNotes: original.creatorNotes,
+            systemPrompt: systemPrompt, postHistoryInstructions: postHistoryInstructions,
+            exampleDialogues: exampleDialogues, depthPrompt: depthPrompt,
+            depthPromptDepth: depthPromptDepth, depthPromptRole: depthPromptRole,
+            characterVersion: original.characterVersion, sourceCharacterBookName: original.sourceCharacterBookName
+        )
+    }
+}

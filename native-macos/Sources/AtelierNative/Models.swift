@@ -6,23 +6,147 @@ struct LoreEntry: Identifiable, Hashable {
     let title: String
     let keys: [String]
     let content: String
-    let enabled: Bool
+    var enabled: Bool
     let constant: Bool
+    // 批次2：世界书完整匹配字段（兼容 SillyTavern / 旧 Tauri 分片）
+    let secondaryKeys: [String]
+    let selectiveLogic: Int
+    let position: Int
+    let depth: Int
+    let role: Int
+    let order: Int
+    let probability: Int
+    let group: String
+    let groupWeight: Int
+    let sticky: Int
+    let cooldown: Int
+    let delay: Int
+    let caseSensitive: Bool
+    let wholeWord: Bool
+    let excludeRecursion: Bool
+    let preventRecursion: Bool
+    let triggers: [String]
+    let vectorized: Bool
+
+    init(
+        id: String,
+        title: String,
+        keys: [String],
+        content: String,
+        enabled: Bool = true,
+        constant: Bool = false,
+        secondaryKeys: [String] = [],
+        selectiveLogic: Int = 0,
+        position: Int = 0,
+        depth: Int = 4,
+        role: Int = 0,
+        order: Int = 100,
+        probability: Int = 100,
+        group: String = "",
+        groupWeight: Int = 100,
+        sticky: Int = 0,
+        cooldown: Int = 0,
+        delay: Int = 0,
+        caseSensitive: Bool = false,
+        wholeWord: Bool = false,
+        excludeRecursion: Bool = false,
+        preventRecursion: Bool = false,
+        triggers: [String] = [],
+        vectorized: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.keys = keys
+        self.content = content
+        self.enabled = enabled
+        self.constant = constant
+        self.secondaryKeys = secondaryKeys
+        self.selectiveLogic = selectiveLogic
+        self.position = position
+        self.depth = depth
+        self.role = role
+        self.order = order
+        self.probability = probability
+        self.group = group
+        self.groupWeight = groupWeight
+        self.sticky = sticky
+        self.cooldown = cooldown
+        self.delay = delay
+        self.caseSensitive = caseSensitive
+        self.wholeWord = wholeWord
+        self.excludeRecursion = excludeRecursion
+        self.preventRecursion = preventRecursion
+        self.triggers = triggers
+        self.vectorized = vectorized
+    }
 }
 
 struct CharacterCard: Identifiable, Hashable {
     let id: String
-    let name: String
-    let description: String
-    let personality: String
-    let scenario: String
-    let firstMessage: String
-    let alternateGreetings: [String]
-    let tags: [String]
+    var name: String
+    var description: String
+    var personality: String
+    var scenario: String
+    var firstMessage: String
+    var alternateGreetings: [String]
+    var tags: [String]
     let avatarURL: URL?
     let portraitURL: URL?
-    let loreEntries: [LoreEntry]
-    let creatorNotes: String
+    var loreEntries: [LoreEntry]
+    var creatorNotes: String
+    // 批次2/5：角色卡高级提示字段
+    var systemPrompt: String
+    var postHistoryInstructions: String
+    var exampleDialogues: String
+    var depthPrompt: String
+    var depthPromptDepth: Int
+    var depthPromptRole: Int
+    var characterVersion: String
+    var sourceCharacterBookName: String
+
+    init(
+        id: String,
+        name: String,
+        description: String,
+        personality: String,
+        scenario: String,
+        firstMessage: String,
+        alternateGreetings: [String],
+        tags: [String],
+        avatarURL: URL?,
+        portraitURL: URL?,
+        loreEntries: [LoreEntry],
+        creatorNotes: String,
+        systemPrompt: String = "",
+        postHistoryInstructions: String = "",
+        exampleDialogues: String = "",
+        depthPrompt: String = "",
+        depthPromptDepth: Int = 4,
+        depthPromptRole: Int = 0,
+        characterVersion: String = "",
+        sourceCharacterBookName: String = ""
+    ) {
+        self.id = id
+        self.name = name
+        self.description = description
+        self.personality = personality
+        self.scenario = scenario
+        self.firstMessage = firstMessage
+        self.alternateGreetings = alternateGreetings
+        self.tags = tags
+        self.avatarURL = avatarURL
+        self.portraitURL = portraitURL
+        self.loreEntries = loreEntries
+        self.creatorNotes = creatorNotes
+        self.systemPrompt = systemPrompt
+        self.postHistoryInstructions = postHistoryInstructions
+        self.exampleDialogues = exampleDialogues
+        self.depthPrompt = depthPrompt
+        self.depthPromptDepth = depthPromptDepth
+        self.depthPromptRole = depthPromptRole
+        self.characterVersion = characterVersion
+        self.sourceCharacterBookName = sourceCharacterBookName
+    }
 
     var allGreetings: [String] {
         ([firstMessage] + alternateGreetings).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -55,6 +179,8 @@ struct ChatMessage: Identifiable, Hashable {
     /// 多版本回复（与 Tauri 侧 alternatives / alternativeIndex 字段一致，对齐 SillyTavern swipes）
     var alternatives: [String]
     var alternativeIndex: Int
+    /// 群聊发言者（单聊为空）
+    var speakerName: String
 
     init(
         id: String,
@@ -66,7 +192,8 @@ struct ChatMessage: Identifiable, Hashable {
         imageMeta: MessageImageMeta? = nil,
         excludeFromContext: Bool = false,
         alternatives: [String] = [],
-        alternativeIndex: Int = 0
+        alternativeIndex: Int = 0,
+        speakerName: String = ""
     ) {
         self.id = id
         self.role = role
@@ -78,6 +205,7 @@ struct ChatMessage: Identifiable, Hashable {
         self.excludeFromContext = excludeFromContext
         self.alternatives = alternatives
         self.alternativeIndex = alternativeIndex
+        self.speakerName = speakerName
     }
 
     var versionCount: Int { max(alternatives.count, 1) }
@@ -88,17 +216,42 @@ struct ChatMessage: Identifiable, Hashable {
     }
 }
 
+struct TimelineCheckpoint: Identifiable, Hashable {
+    let id: String
+    let at: String
+    let label: String
+    let branchId: String
+    let revision: Int
+    let messages: [ChatMessage]
+    let memorySummary: String
+    let memoryBook: [MemoryFact]
+    let greetingIndex: Int?
+}
+
+struct SessionTimeline: Hashable {
+    var branchId: String
+    var revision: Int
+    var lastStoryChangeRevision: Int
+    var checkpoints: [TimelineCheckpoint]
+    var undo: TimelineCheckpoint?
+}
+
 struct SessionItem: Identifiable, Hashable {
     let id: String
-    let characterId: String
+    var characterId: String
     var title: String
     let createdAt: String
     var updatedAt: String
     var messages: [ChatMessage]
-    let isArchived: Bool
+    var isArchived: Bool
     let mvuStatData: [String: Any]
     var modelId: String
-    let presetId: String
+    var presetId: String
+    var timeline: SessionTimeline?
+    var memorySummary: String
+    var memoryBook: [MemoryFact]
+    var macroVariables: [String: String]
+    var contextBinding: SessionContextBinding?
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
@@ -106,7 +259,9 @@ struct SessionItem: Identifiable, Hashable {
     }
 
     static func == (lhs: SessionItem, rhs: SessionItem) -> Bool {
-        lhs.id == rhs.id && lhs.isArchived == rhs.isArchived
+        lhs.id == rhs.id && lhs.isArchived == rhs.isArchived && lhs.title == rhs.title
+            && lhs.updatedAt == rhs.updatedAt && lhs.messages.count == rhs.messages.count
+            && lhs.memorySummary == rhs.memorySummary && lhs.memoryBook.count == rhs.memoryBook.count
     }
 
     var displayTitle: String {
@@ -134,14 +289,187 @@ extension SessionItem {
     var key: String { "\(characterId):\(id)\(isArchived ? ":archived" : "")" }
 }
 
-struct PresetInfo: Identifiable, Hashable {
+struct PresetPromptItem: Identifiable, Hashable {
     let id: String
     let name: String
-    let temperature: Double
-    let topP: Double
-    let systemPrompt: String
-    let authorNote: String
-    let worldEntries: [LoreEntry]
+    /// system / user / assistant / marker
+    let role: String
+    let content: String
+    let enabled: Bool
+    let injectionPosition: Int
+    let injectionDepth: Int
+    let marker: Bool
+
+    init(
+        id: String = UUID().uuidString,
+        name: String,
+        role: String = "system",
+        content: String = "",
+        enabled: Bool = true,
+        injectionPosition: Int = 0,
+        injectionDepth: Int = 0,
+        marker: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.role = role
+        self.content = content
+        self.enabled = enabled
+        self.injectionPosition = injectionPosition
+        self.injectionDepth = injectionDepth
+        self.marker = marker
+    }
+}
+
+struct PresetInfo: Identifiable, Hashable {
+    let id: String
+    var name: String
+    var temperature: Double
+    var topP: Double
+    var systemPrompt: String
+    var authorNote: String
+    var worldEntries: [LoreEntry]
+    var prompts: [PresetPromptItem]
+    var usePresetSampling: Bool
+    var contextBudgetRatio: Double
+
+    init(
+        id: String,
+        name: String,
+        temperature: Double,
+        topP: Double,
+        systemPrompt: String,
+        authorNote: String,
+        worldEntries: [LoreEntry],
+        prompts: [PresetPromptItem] = [],
+        usePresetSampling: Bool = false,
+        contextBudgetRatio: Double = 0.35
+    ) {
+        self.id = id
+        self.name = name
+        self.temperature = temperature
+        self.topP = topP
+        self.systemPrompt = systemPrompt
+        self.authorNote = authorNote
+        self.worldEntries = worldEntries
+        self.prompts = prompts
+        self.usePresetSampling = usePresetSampling
+        self.contextBudgetRatio = contextBudgetRatio
+    }
+}
+
+struct MemoryFact: Identifiable, Hashable {
+    let id: String
+    var content: String
+    var category: String
+    var pinned: Bool
+    var enabled: Bool
+    var sourceMessageId: String?
+    let createdAt: String
+    var updatedAt: String
+
+    init(
+        id: String = UUID().uuidString,
+        content: String,
+        category: String = "fact",
+        pinned: Bool = false,
+        enabled: Bool = true,
+        sourceMessageId: String? = nil,
+        createdAt: String = isoNowString(),
+        updatedAt: String = isoNowString()
+    ) {
+        self.id = id
+        self.content = content
+        self.category = category
+        self.pinned = pinned
+        self.enabled = enabled
+        self.sourceMessageId = sourceMessageId
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
+struct RagDocument: Identifiable, Hashable {
+    let id: String
+    var title: String
+    var content: String
+    var source: String
+    var tags: [String]
+    var enabled: Bool
+}
+
+struct WorldBookInfo: Identifiable, Hashable {
+    let id: String
+    var name: String
+    var entries: [LoreEntry]
+}
+
+struct UserPersona: Identifiable, Hashable {
+    let id: String
+    var name: String
+    var description: String
+    var placement: String
+    var depth: Int
+}
+
+struct TextRule: Identifiable, Hashable {
+    let id: String
+    var name: String
+    var pattern: String
+    var flags: String
+    var replacement: String
+    var enabled: Bool
+    var scope: String
+    var runOnPrompt: Bool
+    var runOnDisplay: Bool
+    var minDepth: Int?
+    var maxDepth: Int?
+}
+
+struct ExtensionInfo: Identifiable, Hashable {
+    let id: String
+    var name: String
+    var description: String
+    var prompt: String
+    var script: String
+    var permissions: [String]
+    var worldEntries: [LoreEntry]
+    var enabled: Bool
+}
+
+struct SessionContextBinding: Hashable {
+    var personaId: String
+    var worldBookIds: [String]
+    var promptOverrides: [String: String]
+}
+
+struct PromptSectionDiag: Identifiable, Codable, Hashable {
+    let id: String
+    let name: String
+    let chars: Int
+    let tokens: Int
+    let included: Bool
+    let detail: String
+}
+
+struct LoreSkipDiag: Identifiable, Codable, Hashable {
+    let id: String
+    let title: String
+    let reason: String
+}
+
+struct PromptDiagnostics: Codable, Hashable {
+    let generatedAt: String
+    let model: String
+    let estimatedTokens: Int
+    let maxContextTokens: Int
+    let sections: [PromptSectionDiag]
+    let matchedLore: [String]
+    let skippedLore: [LoreSkipDiag]
+    let recalledMemoryFacts: [String]
+    let recalledHistorySnippets: [String]
+    let recalledDocuments: [String]
+    let droppedHistory: Int
 }
 
 struct ProviderConfig: Identifiable, Hashable {
@@ -205,6 +533,19 @@ struct PromptSummary: Equatable {
     let generatedAt: String
     let streamed: Bool
     let thinking: String
+    let diagnostics: PromptDiagnostics?
+
+    init(messageCount: Int, systemPromptChars: Int, matchedLoreTitles: [String], droppedHistoryCount: Int, model: String, generatedAt: String, streamed: Bool, thinking: String, diagnostics: PromptDiagnostics? = nil) {
+        self.messageCount = messageCount
+        self.systemPromptChars = systemPromptChars
+        self.matchedLoreTitles = matchedLoreTitles
+        self.droppedHistoryCount = droppedHistoryCount
+        self.model = model
+        self.generatedAt = generatedAt
+        self.streamed = streamed
+        self.thinking = thinking
+        self.diagnostics = diagnostics
+    }
 }
 
 enum MainContentTab: String, CaseIterable {
@@ -215,6 +556,7 @@ enum MainContentTab: String, CaseIterable {
 enum InspectorTab: String, CaseIterable {
     case status = "酒馆状态"
     case session = "本局设置"
+    case diagnostics = "提示词诊断"
 }
 
 /// 对话框内的思考等级：关闭 / 低 / 中 / 高。
@@ -304,6 +646,18 @@ enum FormattingHelpers {
 
 func formattedDate(_ raw: String, style: FormattingHelpers.DateStyleKind) -> String {
     FormattingHelpers.formattedDate(raw, style: style)
+}
+
+func isoNowString() -> String { FormattingHelpers.nowISO() }
+
+struct GroupInfo: Identifiable, Hashable {
+    let id: String
+    var name: String
+    var memberIds: [String]
+    var speakingMode: String // roundRobin / manual / mention
+    var currentSpeakerId: String
+    var combinedWorldBook: Bool
+    var enableAllMembers: Bool
 }
 
 // 从 JSON 字典安全提取字段的工具，兼容不同来源的角色卡字段形态

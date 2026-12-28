@@ -21,6 +21,9 @@ enum ReaderTextViewRegistry {
 
 struct NativeReadingView: NSViewRepresentable {
     let character: CharacterCard?
+    let groupName: String?
+    let pendingSpeakerName: String?
+    let displayRules: [TextRule]
     let personaName: String
     let messages: [ChatMessage]
     let sessionKey: String
@@ -124,17 +127,18 @@ struct NativeReadingView: NSViewRepresentable {
             let partSession = view.sessionKey
             let partCount = String(view.messages.count)
             let partLastId = last?.id ?? ""
-            let partLastHash = String(last?.content.hashValue ?? 0)
+            let partLastHash = String(view.messages.map { "\($0.id):\($0.content.hashValue):\($0.versionIndex):\($0.speakerName)" }.joined(separator: "|").hashValue)
             let partLastVersion = String(last?.versionIndex ?? 0)
             let partFont = String(Int(view.fontSize * 10))
             let partSerif = view.useSerifFont ? "serif1" : "serif0"
-            let partChar = view.character?.name ?? ""
+            let partChar = (view.character?.name ?? "") + "|" + (view.groupName ?? "") + "|" + (view.pendingSpeakerName ?? "")
+            let partRules = String(view.displayRules.hashValue)
             let partAccent = view.accentColor.description
             let partGen = view.isGenerating ? "g1" : "g0"
             let partStream = String(view.streamingText.hashValue)
             let partTransport = view.isStreaming ? "transport1" : "transport0"
             let partBg = tv.backgroundColor == NSColor.textBackgroundColor ? "bg1" : "bg0"
-            let sig = [partSession, partCount, partLastId, partLastHash, partLastVersion, partFont, partSerif, partChar, partAccent, partGen, partStream, partTransport, partBg].joined(separator: "|")
+            let sig = [partSession, partCount, partLastId, partLastHash, partLastVersion, partFont, partSerif, partChar, partAccent, partGen, partStream, partTransport, partBg, partRules].joined(separator: "|")
             guard sig != lastSignature else { return }
             let isSameSession = previousSessionKey == view.sessionKey && !previousSessionKey.isEmpty
             let wasGenerating = lastSignature.contains("|g1|")
@@ -174,7 +178,13 @@ struct NativeReadingView: NSViewRepresentable {
                 for (idx, msg) in view.messages.enumerated() {
                     let isUser = msg.role == "user"
                     let isIllustration = msg.excludeFromContext
-                    let speaker = isIllustration ? "AI 绘画" : (isUser ? view.personaName : (view.character?.name ?? "角色"))
+                    let assistantName: String
+                    if view.groupName != nil {
+                        assistantName = msg.speakerName.isEmpty ? (view.groupName ?? "角色") : msg.speakerName
+                    } else {
+                        assistantName = view.character?.name ?? "角色"
+                    }
+                    let speaker = isIllustration ? "AI 绘画" : (isUser ? view.personaName : assistantName)
                     var metaParts: [String] = [formattedDate(msg.createdAt, style: .full)]
                     if !isUser && !isIllustration && msg.versionCount > 1 {
                         metaParts.append("版本 \(msg.versionIndex + 1)/\(msg.versionCount)")
@@ -199,7 +209,8 @@ struct NativeReadingView: NSViewRepresentable {
                     style.lineSpacing = 5.5
                     style.paragraphSpacing = 12
                     style.lineBreakMode = .byWordWrapping
-                    let text = MessageTextSanitizer.displayText(msg.content)
+                    let sanitized = MessageTextSanitizer.displayText(msg.content)
+                    let text = RegexTextEngine.applyDisplay(sanitized, rules: view.displayRules, role: msg.role, depth: view.messages.count - 1 - idx)
                     attr.append(NSAttributedString(string: text + "\n", attributes: [
                         .font: bodyFont,
                         .foregroundColor: NSColor.labelColor,
@@ -231,7 +242,12 @@ struct NativeReadingView: NSViewRepresentable {
                 }
 
                 if view.isGenerating {
-                    let speaker = view.character?.name ?? "角色"
+                    let speaker: String
+                    if view.groupName != nil {
+                        speaker = view.pendingSpeakerName ?? view.groupName ?? "角色"
+                    } else {
+                        speaker = view.character?.name ?? "角色"
+                    }
                     attr.append(NSAttributedString(string: speaker + "\n", attributes: [
                         .font: speakerFont,
                         .foregroundColor: view.accentColor
@@ -245,7 +261,7 @@ struct NativeReadingView: NSViewRepresentable {
                     style.paragraphSpacing = 12
                     style.lineBreakMode = .byWordWrapping
                     let live: String
-                    let cleanedStream = MessageTextSanitizer.displayText(view.streamingText)
+                    let cleanedStream = RegexTextEngine.applyDisplay(MessageTextSanitizer.displayText(view.streamingText), rules: view.displayRules, role: "assistant", depth: 0)
                     if cleanedStream.isEmpty {
                         live = view.isStreaming && !view.streamingText.isEmpty ? "…" : (view.streamingText.isEmpty ? "…" : "")
                     } else {

@@ -1,0 +1,187 @@
+import Foundation
+
+extension Store {
+    var currentGroup: GroupInfo? {
+        guard let cid = currentSession?.characterId, cid.hasPrefix("group:") else { return nil }
+        let gid = String(cid.dropFirst("group:".count))
+        return groups.first(where: { $0.id == gid })
+    }
+
+    func groupMembers(_ group: GroupInfo) -> [CharacterCard] {
+        group.memberIds.compactMap { id in characters.first(where: { $0.id == id }) }
+    }
+
+    @discardableResult
+    func createGroup(name: String, memberIds: [String]) -> GroupInfo? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, memberIds.count >= 2 else {
+            statusBanner = "创建群聊至少需要 2 名成员。"
+            return nil
+        }
+        let group = GroupInfo(id: "group-\(UUID().uuidString.lowercased().prefix(8))", name: trimmed, memberIds: memberIds, speakingMode: "roundRobin", currentSpeakerId: memberIds[0], combinedWorldBook: true, enableAllMembers: true)
+        groups.append(group)
+        _ = persistMetaSettings()
+        openGroupSession(group)
+        statusBanner = "已创建群聊「\(trimmed)」，共 \(memberIds.count) 名成员。"
+        return group
+    }
+
+    func openGroupSession(_ group: GroupInfo) {
+        let cid = "group:\(group.id)"
+        if let existing = sessions.first(where: { $0.characterId == cid && !$0.isArchived }) {
+            selectSession(existing)
+            return
+        }
+        _ = createNewSession(for: cid, title: group.name)
+    }
+
+    func updateGroup(_ group: GroupInfo, persist: Bool = true) {
+        if let i = groups.firstIndex(where: { $0.id == group.id }) {
+            var g = group
+            if !g.memberIds.contains(g.currentSpeakerId) { g.currentSpeakerId = g.memberIds.first ?? "" }
+            groups[i] = g
+            if persist { _ = persistMetaSettings() }
+        }
+    }
+
+    func deleteGroup(_ group: GroupInfo) {
+        let cid = "group:\(group.id)"
+        let related = sessions.filter { $0.characterId == cid }
+        for s in related { _ = deleteSession(s) }
+        groups.removeAll { $0.id == group.id }
+        _ = persistMetaSettings()
+        statusBanner = "已删除群聊「\(group.name)」。"
+    }
+
+    func selectGroupSpeaker(_ groupId: String, speakerId: String) {
+        guard let group = groups.first(where: { $0.id == groupId }) else { return }
+        var g = group
+        g.currentSpeakerId = speakerId
+        updateGroup(g)
+    }
+
+    private func chooseGroupSpeaker(_ group: GroupInfo, text: String, explicit: String?) -> CharacterCard? {
+        let members = groupMembers(group)
+        guard !members.isEmpty else { return nil }
+        if let explicit, let m = members.first(where: { $0.id == explicit }) { return m }
+        // @点名 或直接写出成员名
+        for m in members where text.contains("@\(m.name)") || text.contains("【\(m.name)】") { return m }
+        if group.speakingMode == "manual" {
+            return members.first(where: { $0.id == group.currentSpeakerId }) ?? members[0]
+        }
+        if group.speakingMode == "roundRobin" {
+            if let cur = members.firstIndex(where: { $0.id == group.currentSpeakerId }) {
+                return members[(cur + 1) % members.count]
+            }
+        }
+        return members.first
+    }
+
+    func refreshGroupDiagnostics() {
+        guard let session = currentSession, let group = currentGroup, let speaker = chooseGroupSpeaker(group, text: "", explicit: nil) else {
+            statusBanner = "当前群聊没有可用成员。"
+            return
+        }
+        let built = buildGroupPrompt(group: group, session: session, speaker: speaker, history: session.messages)
+        promptDiagnostics = built.diagnostics
+        statusBanner = "已生成群聊提示词诊断（发言者：\(speaker.name)）。"
+    }
+
+    func regenerateLastGroup(extraInstruction: String = "") {
+        guard !isGenerating, let session = currentSession, !session.isArchived, let group = currentGroup else { return }
+        guard let assistantIndex = session.messages.lastIndex(where: { $0.role == "assistant" && !$0.excludeFromContext }) else {
+            statusBanner = "最后一条不是角色回复，无法重新生成。"
+            return
+        }
+        let members = groupMembers(group)
+        guard !members.isEmpty else { statusBanner = "群聊没有可用成员。"; return }
+        guard let (provider, model, key) = validateProviderAndKey() else { return }
+        let lastName = session.messages[assistantIndex].speakerName
+        let speaker = members.first(where: { $0.name == lastName }) ?? members.first(where: { $0.id == group.currentSpeakerId }) ?? members[0]
+        captureAutoCheckpoint("群聊重新生成前")
+        let history = session.messages.enumerated().filter { $0.offset != assistantIndex }.map { $0.element }
+        let built = buildGroupPrompt(group: group, session: session, speaker: speaker, history: history)
+        promptDiagnostics = built.diagnostics
+        pendingSpeakerName = speaker.name
+        beginGeneration(sessionKey: session.key, target: .regenerate(messageIndex: assistantIndex), prompt: built, provider: provider, model: model, apiKey: key)
+    }
+
+    private func buildGroupPrompt(group: GroupInfo, session: SessionItem, speaker: CharacterCard, history: [ChatMessage]) -> PromptBuilder.Result {
+        let members = groupMembers(group)
+        var lines: [String] = []
+        for m in members {
+            var block = "【\(m.name)】"
+            if !m.description.isEmpty { block += "\n" + m.description }
+            if !m.personality.isEmpty { block += "\n性格：" + m.personality }
+            if !m.scenario.isEmpty { block += "\n背景：" + m.scenario }
+            lines.append(block)
+        }
+        let mergedLore = group.combinedWorldBook ? members.flatMap { $0.loreEntries } : (group.enableAllMembers ? [] : [])
+        let syntheticCard = CharacterCard(
+            id: speaker.id, name: speaker.name,
+            description: "群聊「\(group.name)」成员如下：\n" + lines.joined(separator: "\n\n"),
+            personality: "", scenario: "多人角色群聊场景，当前发言者：\(speaker.name)", firstMessage: "", alternateGreetings: [],
+            tags: [], avatarURL: nil, portraitURL: nil, loreEntries: mergedLore, creatorNotes: "",
+            systemPrompt: "", postHistoryInstructions: "", exampleDialogues: "",
+            depthPrompt: speaker.depthPrompt, depthPromptDepth: speaker.depthPromptDepth, depthPromptRole: speaker.depthPromptRole
+        )
+        let basePreset = currentPreset ?? PresetInfo(id: "group-default", name: "群聊默认", temperature: 0.8, topP: 0.95, systemPrompt: PromptBuilder.defaultSystemPrompt, authorNote: "", worldEntries: [])
+        var groupPreset = basePreset
+        let baseText = basePreset.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? PromptBuilder.defaultSystemPrompt : basePreset.systemPrompt
+        let speakerNames = members.map { $0.name }.joined(separator: "、")
+        let groupInstruction = "这是多人角色群聊，成员：\(speakerNames)。每条历史消息若带【名字】前缀表示该成员发言。本轮只以【\(speaker.name)】的身份和口吻回复，不要替其他成员或玩家发言，不要写成员名字列表式的旁白。"
+        groupPreset.systemPrompt = baseText + "\n\n" + groupInstruction
+        groupPreset.prompts = groupPreset.prompts.map { item in
+            // 群聊中不让预设里的单个 {{char}} 宏覆盖为群名；PromptEngine 用当前发言者作为 char 名。
+            item
+        }
+        let persona = userPersonas.first(where: { $0.id == (session.contextBinding?.personaId ?? defaultPersonaId) }) ?? userPersonas.first
+        return PromptEngine.assemble(PromptEngine.Input(
+            card: syntheticCard, preset: groupPreset,
+            userName: persona?.name ?? personaName, userDescription: persona?.description ?? "",
+            history: history, contextLength: contextLength, extraInstruction: "",
+            worldBooks: worldBooks, sessionWorldBookIds: session.contextBinding?.worldBookIds ?? [],
+            memorySummary: session.memorySummary, memoryBook: session.memoryBook,
+            ragDocuments: ragEnabled ? ragDocuments : [],
+            sessionMacroVariables: session.macroVariables, globalMacroVariables: globalMacroVariables,
+            extensions: extensions, textRules: textRules, model: currentModelForSession,
+            contextBudgetRatio: max(0.5, contextBudgetRatio), ragTopK: ragTopK,
+            vectorEnabled: vectorSearchEnabled, sessionMessages: history
+        ))
+    }
+
+    func sendGroupMessage(_ rawText: String, explicitSpeakerId: String? = nil, extraInstruction: String = "") {
+        guard !isGenerating else { return }
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, let session = currentSession, !session.isArchived, let group = currentGroup else { return }
+        guard let (provider, model, key) = validateProviderAndKey() else { return }
+        guard let speaker = chooseGroupSpeaker(group, text: text, explicit: explicitSpeakerId) else {
+            statusBanner = "群聊没有可用成员。"
+            return
+        }
+        // 推进轮询指针
+        let members = groupMembers(group)
+        if let idx = members.firstIndex(where: { $0.id == speaker.id }), group.speakingMode == "roundRobin" {
+            var g = group
+            g.currentSpeakerId = members[(idx + 1) % members.count].id
+            updateGroup(g)
+        } else if group.currentSpeakerId != speaker.id {
+            var g = group; g.currentSpeakerId = speaker.id; updateGroup(g)
+        }
+        captureAutoCheckpoint("群聊发言前 · \(session.displayTitle)")
+        let now = isoNowString()
+        let userMsg = ChatMessage(id: "msg-\(UUID().uuidString.lowercased())", role: "user", content: text, createdAt: now)
+        mutateSession(key: session.key) { s in
+            s.messages.append(userMsg)
+            s.updatedAt = now
+            if s.title.isEmpty || s.title == "新对话" { s.title = String(text.prefix(24)) }
+        }
+        guard let updated = sessions.first(where: { $0.key == session.key }) else { return }
+        _ = persistSession(key: session.key)
+        draftText = ""
+        let built = buildGroupPrompt(group: group, session: updated, speaker: speaker, history: updated.messages)
+        promptDiagnostics = built.diagnostics
+        pendingSpeakerName = speaker.name
+        beginGeneration(sessionKey: session.key, target: .append, prompt: built, provider: provider, model: model, apiKey: key)
+    }
+}

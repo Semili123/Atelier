@@ -11,7 +11,7 @@ struct RootSplitView: View {
         guard let session = store.currentSession else { return "选择会话" }
         if store.isGenerating {
             let phase = store.promptSummary?.streamed == false ? "正在等待完整回复…" : "正在回复…"
-            return "\(session.messages.count) 条消息 · \(store.currentCharacter?.name ?? "角色") \(phase)"
+            return "\(session.messages.count) 条消息 · \(store.pendingSpeakerName ?? store.currentGroup?.name ?? store.currentCharacter?.name ?? "角色") \(phase)"
         }
         return "\(session.messages.count) 条消息 · \(session.isArchived ? "历史归档" : "进行中")"
     }
@@ -22,7 +22,7 @@ struct RootSplitView: View {
                 .navigationSplitViewColumnWidth(min: 230, ideal: 256, max: 300)
         } detail: {
             MainContentView(openImagePreview: { galleryPreview = $0 })
-                .navigationTitle(store.currentCharacter?.name ?? "Atelier")
+                .navigationTitle(store.currentGroup?.name ?? store.currentCharacter?.name ?? "Atelier")
                 .navigationSubtitle(windowSubtitle)
                 .toolbar {
                     ToolbarItemGroup(placement: .primaryAction) {
@@ -52,9 +52,15 @@ struct RootSplitView: View {
                             Button("在访达中打开数据目录") { store.openDataFolderInFinder() }
                             Button("重新读取磁盘分片") { store.reloadFromDisk() }
                             Divider()
+                            Button("会话管理 / 时间线检查点…") { store.showSessionManager = true }
+                            Button("导入人物卡（PNG / JSON）…") { importCardFromPanel() }
                             if let card = store.currentCharacter {
                                 Button("打开「\(card.name)」卡片详情") { store.openCardDetail(card) }
+                                Button("编辑「\(card.name)」人物卡…") { store.cardEditorId = card.id; store.showCardEditor = true }
                                 Button("导出当前人物卡 JSON…") { store.exportCardJSON(card) }
+                                Button("导出当前人物卡 PNG（内嵌角色卡）…") { exportCardPNG(card) }
+                            } else {
+                                Button("新建空白人物卡…") { store.cardEditorId = nil; store.showCardEditor = true }
                             }
                             Divider()
                             Button("命运骰子检定… (⌘D)") { store.showDiceSheet = true }
@@ -98,6 +104,14 @@ struct RootSplitView: View {
         }
         .sheet(isPresented: $store.showDiceSheet) {
             DiceSheetView()
+                .environmentObject(store)
+        }
+        .sheet(isPresented: $store.showSessionManager) {
+            SessionManagerSheet()
+                .environmentObject(store)
+        }
+        .sheet(isPresented: $store.showCardEditor) {
+            CardEditorSheet()
                 .environmentObject(store)
         }
         .sheet(item: $galleryPreview) { item in
@@ -150,6 +164,26 @@ struct RootSplitView: View {
             }
             .padding(16)
             .frame(minWidth: 600)
+        }
+    }
+
+    private func importCardFromPanel() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .json]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        if panel.runModal() == .OK, let url = panel.url {
+            _ = store.importCharacterCard(from: url)
+        }
+    }
+
+    private func exportCardPNG(_ card: CharacterCard) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(card.name).png"
+        panel.allowedContentTypes = [.png]
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            _ = store.exportCardPNGToFile(card, to: url)
         }
     }
 
@@ -259,7 +293,12 @@ struct MainContentView: View {
                     .foregroundStyle(.secondary)
                 Text("开始你们的故事")
                     .font(.headline)
-                if let card = store.currentCharacter {
+                if let group = store.currentGroup {
+                    Text("在下方输入第一句话，开始和群聊「\(group.name)」的对话。可用 @成员名 点名。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                } else if let card = store.currentCharacter {
                     Text("在下方输入第一句话，开始和 \(card.name) 的对话。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
@@ -292,6 +331,9 @@ struct MainContentView: View {
         } else {
             NativeReadingView(
                 character: store.currentCharacter,
+                groupName: store.currentGroup?.name,
+                pendingSpeakerName: store.pendingSpeakerName,
+                displayRules: store.textRules,
                 personaName: store.personaName,
                 messages: msgs,
                 sessionKey: store.selectedSessionKey ?? "",

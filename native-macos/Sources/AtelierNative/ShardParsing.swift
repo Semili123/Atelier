@@ -1,0 +1,208 @@
+import Foundation
+
+/// 原生分片与 SillyTavern / 旧 Tauri 数据之间的解析、序列化工具。
+enum ShardParsing {
+    static func parseLoreEntries(from raw: Any?, prefix: String) -> [LoreEntry] {
+        var items: [(String, [String: Any])] = []
+        if let arr = raw as? [[String: Any]] {
+            items = arr.enumerated().map { (String($0.offset), $0.element) }
+        } else if let arr = raw as? [Any] {
+            items = arr.enumerated().compactMap { idx, v in (v as? [String: Any]).map { (String(idx), $0) } }
+        } else if let dict = raw as? [String: Any] {
+            items = dict.keys.sorted().compactMap { k in (dict[k] as? [String: Any]).map { (k, $0) } }
+        }
+        return items.compactMap { key, e in
+            let content = JSONField.string(e["content"])
+            guard !content.isEmpty || JSONField.bool(e["enabled"], default: true) else { return nil }
+            let rawId = JSONField.string(e["id"], default: key)
+            let titleRaw = JSONField.string(e["comment"]).isEmpty ? JSONField.string(e["name"]).isEmpty ? JSONField.string(e["title"]) : JSONField.string(e["name"]) : JSONField.string(e["comment"])
+            let title = titleRaw.isEmpty ? "条目 \(key)" : titleRaw
+            var keys = JSONField.list(e["keys"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
+            if keys.isEmpty {
+                let single = JSONField.string(e["key"])
+                if !single.isEmpty { keys = single.split(whereSeparator: { $0 == "," || $0 == "\n" }).map { String($0.trimmingCharacters(in: .whitespaces)) }.filter { !$0.isEmpty } }
+            }
+            let secondary = JSONField.list(e["secondaryKeys"]).isEmpty ? JSONField.list(e["keysecondary"]).isEmpty ? JSONField.list(e["secondary_keys"]) : JSONField.list(e["keysecondary"]) : JSONField.list(e["secondaryKeys"])
+            let triggers = JSONField.list(e["triggers"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
+            let probabilityRaw = e["probability"] ?? e["useProbability"]
+            let probability = max(0, min(100, JSONField.int(probabilityRaw, default: 100)))
+            return LoreEntry(
+                id: "\(prefix)-lore-\(rawId)",
+                title: title,
+                keys: keys,
+                content: content,
+                enabled: JSONField.bool(e["enabled"], default: true),
+                constant: JSONField.bool(e["constant"], default: false),
+                secondaryKeys: secondary.map { JSONField.string($0) }.filter { !$0.isEmpty },
+                selectiveLogic: JSONField.int(e["selectiveLogic"], default: 0),
+                position: JSONField.int(e["position"], default: 0),
+                depth: JSONField.int(e["depth"], default: 4),
+                role: JSONField.int(e["role"], default: 0),
+                order: JSONField.int(e["order"], default: JSONField.int(e["insertion_order"], default: 100)),
+                probability: probability == 0 ? 100 : probability,
+                group: JSONField.string(e["group"]),
+                groupWeight: max(1, JSONField.int(e["groupWeight"], default: 100)),
+                sticky: max(0, JSONField.int(e["sticky"], default: 0)),
+                cooldown: max(0, JSONField.int(e["cooldown"], default: 0)),
+                delay: max(0, JSONField.int(e["delay"], default: 0)),
+                caseSensitive: JSONField.bool(e["caseSensitive"], default: false),
+                wholeWord: JSONField.bool(e["wholeWord"], default: JSONField.bool(e["matchWholeWords"], default: JSONField.bool(e["match_whole_words"], default: false))),
+                excludeRecursion: JSONField.bool(e["excludeRecursion"], default: false),
+                preventRecursion: JSONField.bool(e["preventRecursion"], default: false),
+                triggers: triggers,
+                vectorized: JSONField.bool(e["vectorized"], default: false)
+            )
+        }
+    }
+
+    static func parsePresetPrompts(_ raw: Any?, presetId: String) -> [PresetPromptItem] {
+        JSONField.list(raw).enumerated().compactMap { idx, item in
+            guard let p = item as? [String: Any] else { return nil }
+            let marker = JSONField.bool(p["marker"]) || JSONField.string(p["role"]).lowercased() == "marker"
+            let content = JSONField.string(p["content"])
+            let role = JSONField.string(p["role"], default: marker ? "marker" : "system").lowercased()
+            return PresetPromptItem(
+                id: JSONField.string(p["id"], default: "\(presetId)-prompt-\(idx)"),
+                name: JSONField.string(p["name"], default: "条目 \(idx + 1)"),
+                role: role,
+                content: content,
+                enabled: JSONField.bool(p["enabled"], default: true),
+                injectionPosition: JSONField.int(p["injection_position"], default: 0),
+                injectionDepth: JSONField.int(p["injection_depth"], default: 0),
+                marker: marker
+            )
+        }
+    }
+
+    static func parseMessages(_ raw: Any?, defaultCreated: String, resolveMedia: (String) -> URL?) -> [ChatMessage] {
+        var out: [ChatMessage] = []
+        for item in JSONField.list(raw) {
+            guard let md = item as? [String: Any] else { continue }
+            var imgs: [URL] = []
+            var refs: [String] = []
+            for r in JSONField.list(md["images"]) {
+                let str = JSONField.string(r)
+                guard !str.isEmpty else { continue }
+                if str.hasPrefix("media://") || str.hasPrefix("file://") {
+                    if !refs.contains(str) { refs.append(str) }
+                    if let u = resolveMedia(str), !imgs.contains(u) { imgs.append(u) }
+                }
+            }
+            let metaDict = JSONField.dict(md["imageMeta"])
+            let meta: MessageImageMeta? = metaDict.isEmpty ? nil : MessageImageMeta(
+                prompt: JSONField.string(metaDict["prompt"]),
+                model: JSONField.string(metaDict["model"]),
+                size: JSONField.string(metaDict["size"]),
+                negativePrompt: JSONField.string(metaDict["negativePrompt"]),
+                caption: JSONField.string(metaDict["caption"], default: "剧情配图")
+            )
+            out.append(ChatMessage(
+                id: JSONField.string(md["id"], default: UUID().uuidString),
+                role: JSONField.string(md["role"], default: "assistant"),
+                content: JSONField.string(md["content"]),
+                createdAt: JSONField.string(md["createdAt"], default: defaultCreated),
+                imageURLs: imgs,
+                imageRefs: refs,
+                imageMeta: meta,
+                excludeFromContext: JSONField.bool(md["excludeFromContext"]),
+                alternatives: JSONField.list(md["alternatives"]).map { JSONField.string($0) },
+                alternativeIndex: JSONField.int(md["alternativeIndex"], default: 0),
+                speakerName: JSONField.string(md["speakerName"])
+            ))
+        }
+        return out
+    }
+
+    static func messageDict(_ msg: ChatMessage, old: [String: Any]?) -> [String: Any] {
+        var d = old ?? ["id": msg.id, "role": msg.role, "createdAt": msg.createdAt]
+        d["id"] = msg.id
+        d["role"] = msg.role
+        d["content"] = msg.content
+        if d["createdAt"] == nil { d["createdAt"] = msg.createdAt }
+        if !msg.imageRefs.isEmpty { d["images"] = msg.imageRefs } else { d.removeValue(forKey: "images") }
+        if let meta = msg.imageMeta {
+            d["imageMeta"] = ["prompt": meta.prompt, "model": meta.model, "size": meta.size, "negativePrompt": meta.negativePrompt, "caption": meta.caption]
+        } else { d.removeValue(forKey: "imageMeta") }
+        if msg.excludeFromContext { d["excludeFromContext"] = true } else { d.removeValue(forKey: "excludeFromContext") }
+        if msg.role == "assistant" {
+            if msg.alternatives.isEmpty {
+                d.removeValue(forKey: "alternatives")
+                d.removeValue(forKey: "alternativeIndex")
+            } else {
+                d["alternatives"] = msg.alternatives
+                d["alternativeIndex"] = msg.versionIndex
+            }
+        }
+        if !msg.speakerName.isEmpty { d["speakerName"] = msg.speakerName } else { d.removeValue(forKey: "speakerName") }
+        return d
+    }
+
+    static func parseMemoryBook(_ raw: Any?) -> [MemoryFact] {
+        JSONField.list(raw).compactMap { item in
+            guard let d = item as? [String: Any] else { return nil }
+            let content = JSONField.string(d["content"])
+            guard !content.isEmpty else { return nil }
+            let now = isoNowString()
+            return MemoryFact(
+                id: JSONField.string(d["id"], default: UUID().uuidString),
+                content: content,
+                category: JSONField.string(d["category"], default: "fact"),
+                pinned: JSONField.bool(d["pinned"]),
+                enabled: JSONField.bool(d["enabled"], default: true),
+                sourceMessageId: JSONField.string(d["sourceMessageId"]).isEmpty ? nil : JSONField.string(d["sourceMessageId"]),
+                createdAt: JSONField.string(d["createdAt"], default: now),
+                updatedAt: JSONField.string(d["updatedAt"], default: now)
+            )
+        }
+    }
+
+    static func memoryBookDicts(_ facts: [MemoryFact]) -> [[String: Any]] {
+        facts.map { f in
+            var d: [String: Any] = ["id": f.id, "content": f.content, "category": f.category, "pinned": f.pinned, "enabled": f.enabled, "createdAt": f.createdAt, "updatedAt": f.updatedAt]
+            if let sid = f.sourceMessageId { d["sourceMessageId"] = sid }
+            return d
+        }
+    }
+
+    static func parseTimeline(_ raw: Any?, defaultCreated: String, resolveMedia: (String) -> URL?) -> SessionTimeline? {
+        guard let t = raw as? [String: Any] else { return nil }
+        func checkpoint(_ obj: Any?) -> TimelineCheckpoint? {
+            guard let d = obj as? [String: Any] else { return nil }
+            return TimelineCheckpoint(
+                id: JSONField.string(d["id"], default: UUID().uuidString),
+                at: JSONField.string(d["at"], default: defaultCreated),
+                label: JSONField.string(d["label"], default: "检查点"),
+                branchId: JSONField.string(d["branchId"], default: ""),
+                revision: JSONField.int(d["revision"], default: 0),
+                messages: parseMessages(d["messages"], defaultCreated: defaultCreated, resolveMedia: resolveMedia),
+                memorySummary: JSONField.string(d["memorySummary"]),
+                memoryBook: parseMemoryBook(d["memoryBook"]),
+                greetingIndex: d["greetingIndex"] == nil ? nil : JSONField.int(d["greetingIndex"])
+            )
+        }
+        let cps = JSONField.list(t["checkpoints"]).compactMap { checkpoint($0) }
+        return SessionTimeline(
+            branchId: JSONField.string(t["branchId"]),
+            revision: JSONField.int(t["revision"], default: 0),
+            lastStoryChangeRevision: JSONField.int(t["lastStoryChangeRevision"], default: 0),
+            checkpoints: cps,
+            undo: checkpoint(t["undo"])
+        )
+    }
+
+    static func timelineDict(_ t: SessionTimeline) -> [String: Any] {
+        func cp(_ c: TimelineCheckpoint) -> [String: Any] {
+            var d: [String: Any] = [
+                "id": c.id, "at": c.at, "label": c.label, "branchId": c.branchId, "revision": c.revision,
+                "messages": c.messages.map { messageDict($0, old: nil) },
+                "memorySummary": c.memorySummary,
+                "memoryBook": memoryBookDicts(c.memoryBook)
+            ]
+            if let g = c.greetingIndex { d["greetingIndex"] = g }
+            return d
+        }
+        var d: [String: Any] = ["branchId": t.branchId, "revision": t.revision, "lastStoryChangeRevision": t.lastStoryChangeRevision, "checkpoints": t.checkpoints.map(cp)]
+        if let undo = t.undo { d["undo"] = cp(undo) }
+        return d
+    }
+}

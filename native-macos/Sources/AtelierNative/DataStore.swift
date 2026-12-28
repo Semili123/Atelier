@@ -72,6 +72,14 @@ final class Store: ObservableObject {
     @Published var contextLength: Int = 8192
     @Published var quickPhrases: [QuickPhrase] = []
     @Published var quickCommands: [QuickCommand] = []
+    @Published var worldBooks: [WorldBookInfo] = []
+    @Published var ragDocuments: [RagDocument] = []
+    @Published var userPersonas: [UserPersona] = []
+    @Published var extensions: [ExtensionInfo] = []
+    @Published var textRules: [TextRule] = []
+    @Published var groups: [GroupInfo] = []
+    @Published var defaultPersonaId: String = ""
+    @Published var globalMacroVariables: [String: String] = [:]
     @Published var loadError: String? = nil
 
     // 界面选择状态
@@ -88,6 +96,29 @@ final class Store: ObservableObject {
     @Published var settingsTab: String = "model"
     @Published var focusMode: Bool = false
     @Published var statusBanner: String? = nil
+    @Published var showSessionManager: Bool = false
+    @Published var showCardEditor: Bool = false
+    @Published var cardEditorId: String? = nil
+    @Published var showGroupSettings: Bool = false
+
+    // 批次2/3/5：上下文预算、记忆增强、向量检索、TTS 与扩展设置
+    @Published var contextBudgetRatio: Double = 0.35
+    @Published var memoryEnhancement: Bool = false
+    @Published var ragEnabled: Bool = true
+    @Published var ragTopK: Int = 6
+    @Published var vectorSearchEnabled: Bool = true
+    @Published var vectorMode: String = "local"
+    @Published var ttsAutoRead: Bool = false
+    @Published var ttsModel: String = "tts-1"
+    @Published var ttsVoice: String = "alloy"
+    @Published var ttsSpeed: Double = 1.0
+    @Published var ttsFormat: String = "mp3"
+    @Published var ttsNotice: String? = nil
+    @Published var isSpeaking: Bool = false
+    @Published var promptDiagnostics: PromptDiagnostics? = nil
+    @Published var isMemoryBusy: Bool = false
+    @Published var memoryNotice: String? = nil
+    @Published var extensionRuntimeNotice: String? = nil
 
     // 对话状态
     @Published var draftText: String = ""
@@ -140,13 +171,18 @@ final class Store: ObservableObject {
     @Published var useSerifFont: Bool = true
 
     private var imageCache: [String: NSImage] = [:]
-    private var rawFileDicts: [String: [String: Any]] = [:]
-    private var sessionFilePathByKey: [String: String] = [:]
+    var rawFileDicts: [String: [String: Any]] = [:]
+    var sessionFilePathByKey: [String: String] = [:]
+    var sessionFileMtimes: [String: Date] = [:]
+    var rawMetaDict: [String: Any] = [:]
+    var rawLibraryDict: [String: Any] = [:]
+    var lastAutoBackupAt: Date? = nil
+    var pendingSpeakerName: String? = nil
     private var generationTask: Task<Void, Never>?
     private var streamBuffer: String = ""
     private var lastStreamPublish: Date = .distantPast
 
-    private enum GenerationTarget {
+    enum GenerationTarget {
         case append
         case regenerate(messageIndex: Int)
     }
@@ -179,7 +215,7 @@ final class Store: ObservableObject {
         statusBanner = "已重新读取磁盘分片"
     }
 
-    private func loadFromDisk() {
+    func loadFromDisk() {
         loadError = nil
         do {
             let metaURL = shardsDirectory.appendingPathComponent("meta.json")
@@ -187,7 +223,33 @@ final class Store: ObservableObject {
             guard let meta = try JSONSerialization.jsonObject(with: metaData) as? [String: Any] else {
                 throw NSError(domain: "AtelierNative", code: 1, userInfo: [NSLocalizedDescriptionKey: "meta.json 格式异常"])
             }
+            rawMetaDict = meta
             let settings = JSONField.dict(meta["settings"])
+            globalMacroVariables = (meta["globalMacroVariables"] as? [String: Any])?.reduce(into: [:]) { out, pair in
+                let v = JSONField.string(pair.value)
+                if !v.isEmpty { out[pair.key] = v }
+            } ?? [:]
+            groups = JSONField.list(meta["groups"]).compactMap { raw in
+                guard let g = raw as? [String: Any] else { return nil }
+                let gid = JSONField.string(g["id"])
+                guard !gid.isEmpty else { return nil }
+                let members = JSONField.list(g["memberIds"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
+                return GroupInfo(
+                    id: gid,
+                    name: JSONField.string(g["name"], default: "群聊"),
+                    memberIds: members,
+                    speakingMode: JSONField.string(g["speakingMode"], default: "roundRobin"),
+                    currentSpeakerId: JSONField.string(g["currentSpeakerId"], default: members.first ?? ""),
+                    combinedWorldBook: JSONField.bool(g["combinedWorldBook"], default: true),
+                    enableAllMembers: JSONField.bool(g["enableAllMembers"], default: true)
+                )
+            }
+            contextBudgetRatio = JSONField.double(settings["contextBudgetRatio"], default: 0.35)
+            memoryEnhancement = JSONField.bool(settings["memoryEnhancement"])
+            ragEnabled = JSONField.bool(settings["ragEnabled"], default: true)
+            ragTopK = max(1, min(20, JSONField.int(settings["ragTopK"], default: 6)))
+            vectorSearchEnabled = JSONField.bool(settings["vectorSearchEnabled"], default: true)
+            vectorMode = JSONField.string(settings["vectorMode"], default: "local")
             let rawProviders = JSONField.list(meta["providers"]).compactMap { $0 as? [String: Any] }
             var parsedProviders: [ProviderConfig] = []
             var modelSet: [String] = []
@@ -232,6 +294,7 @@ final class Store: ObservableObject {
             let libURL = shardsDirectory.appendingPathComponent("library.json")
             let libData = try Data(contentsOf: libURL)
             let lib = (try JSONSerialization.jsonObject(with: libData) as? [String: Any]) ?? [:]
+            rawLibraryDict = lib
             presets = JSONField.list(lib["presets"]).compactMap { raw in
                 guard let p = raw as? [String: Any] else { return nil }
                 let pid = JSONField.string(p["id"])
@@ -243,28 +306,7 @@ final class Store: ObservableObject {
                 } else {
                     authorNote = JSONField.string(anRaw)
                 }
-                var worldEntries: [LoreEntry] = []
-                for (idx, wRaw) in JSONField.list(p["worldInfo"]).enumerated() {
-                    guard let w = wRaw as? [String: Any] else { continue }
-                    let content = JSONField.string(w["content"])
-                    guard !content.isEmpty else { continue }
-                    var keys = JSONField.list(w["keys"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
-                    if keys.isEmpty {
-                        let single = JSONField.string(w["key"])
-                        if !single.isEmpty { keys = [single] }
-                    }
-                    let title = JSONField.string(w["comment"]).isEmpty
-                        ? (keys.first.map { "词条：\($0)" } ?? "预设词条 \(idx + 1)")
-                        : JSONField.string(w["comment"])
-                    worldEntries.append(LoreEntry(
-                        id: "\(pid)-wi-\(JSONField.string(w["id"], default: String(idx)))",
-                        title: title,
-                        keys: keys,
-                        content: content,
-                        enabled: JSONField.bool(w["enabled"], default: true),
-                        constant: JSONField.bool(w["constant"])
-                    ))
-                }
+                let worldEntries = ShardParsing.parseLoreEntries(from: p["worldInfo"], prefix: "\(pid)-wi")
                 return PresetInfo(
                     id: pid,
                     name: JSONField.string(p["name"], default: "预设"),
@@ -272,9 +314,83 @@ final class Store: ObservableObject {
                     topP: JSONField.double(p["topP"], default: 0.95),
                     systemPrompt: JSONField.string(p["systemPrompt"]),
                     authorNote: authorNote,
-                    worldEntries: worldEntries
+                    worldEntries: worldEntries,
+                    prompts: ShardParsing.parsePresetPrompts(p["prompts"], presetId: pid),
+                    usePresetSampling: JSONField.bool(p["usePresetSampling"]),
+                    contextBudgetRatio: max(0.1, min(0.7, JSONField.double(p["contextBudgetRatio"], default: 0.35)))
                 )
             }
+            worldBooks = JSONField.list(lib["worldBooks"]).compactMap { raw in
+                guard let wb = raw as? [String: Any] else { return nil }
+                let wid = JSONField.string(wb["id"])
+                guard !wid.isEmpty else { return nil }
+                return WorldBookInfo(id: wid, name: JSONField.string(wb["name"], default: "世界书"), entries: ShardParsing.parseLoreEntries(from: wb["entries"], prefix: wid))
+            }
+            ragDocuments = JSONField.list(lib["ragDocuments"]).compactMap { raw in
+                guard let d = raw as? [String: Any] else { return nil }
+                let rid = JSONField.string(d["id"])
+                let content = JSONField.string(d["content"])
+                guard !rid.isEmpty, !content.isEmpty else { return nil }
+                return RagDocument(
+                    id: rid,
+                    title: JSONField.string(d["title"], default: "文档"),
+                    content: content,
+                    source: JSONField.string(d["source"]),
+                    tags: JSONField.list(d["tags"]).map { JSONField.string($0) },
+                    enabled: JSONField.bool(d["enabled"], default: true)
+                )
+            }
+            extensions = JSONField.list(lib["extensions"]).compactMap { raw in
+                guard let e = raw as? [String: Any] else { return nil }
+                let eid = JSONField.string(e["id"])
+                guard !eid.isEmpty else { return nil }
+                return ExtensionInfo(
+                    id: eid,
+                    name: JSONField.string(e["name"], default: "扩展"),
+                    description: JSONField.string(e["description"]),
+                    prompt: JSONField.string(e["prompt"]),
+                    script: JSONField.string(e["script"]),
+                    permissions: JSONField.list(e["permissions"]).map { JSONField.string($0) },
+                    worldEntries: ShardParsing.parseLoreEntries(from: e["worldInfo"], prefix: "ext-\(eid)"),
+                    enabled: JSONField.bool(e["enabled"], default: true)
+                )
+            }
+            textRules = JSONField.list(lib["textRules"]).compactMap { raw in
+                guard let r = raw as? [String: Any] else { return nil }
+                let rid = JSONField.string(r["id"])
+                let pattern = JSONField.string(r["pattern"])
+                guard !rid.isEmpty, !pattern.isEmpty else { return nil }
+                let hasPromptFlag = r["runOnPrompt"] != nil
+                let hasDisplayFlag = r["runOnDisplay"] != nil
+                let promptOnly = JSONField.bool(r["promptOnly"])
+                let markdownOnly = JSONField.bool(r["markdownOnly"])
+                return TextRule(
+                    id: rid,
+                    name: JSONField.string(r["name"], default: "规则"),
+                    pattern: pattern,
+                    flags: JSONField.string(r["flags"]),
+                    replacement: JSONField.string(r["replacement"]),
+                    enabled: JSONField.bool(r["enabled"], default: true),
+                    scope: JSONField.string(r["scope"], default: "both"),
+                    runOnPrompt: hasPromptFlag ? JSONField.bool(r["runOnPrompt"]) : (promptOnly || !markdownOnly),
+                    runOnDisplay: hasDisplayFlag ? JSONField.bool(r["runOnDisplay"]) : !promptOnly,
+                    minDepth: r["minDepth"] == nil ? nil : JSONField.int(r["minDepth"]),
+                    maxDepth: r["maxDepth"] == nil ? nil : JSONField.int(r["maxDepth"])
+                )
+            }
+            let rawPersonas = JSONField.list(lib["userPersonas"]).compactMap { $0 as? [String: Any] }
+            userPersonas = rawPersonas.compactMap { p in
+                let pid = JSONField.string(p["id"])
+                guard !pid.isEmpty else { return nil }
+                return UserPersona(
+                    id: pid,
+                    name: JSONField.string(p["name"], default: "玩家"),
+                    description: JSONField.string(p["description"]),
+                    placement: JSONField.string(p["placement"], default: "story"),
+                    depth: JSONField.int(p["depth"], default: 4)
+                )
+            }
+            defaultPersonaId = JSONField.string(lib["defaultPersonaId"])
             quickPhrases = JSONField.list(lib["quickPhrases"]).compactMap { raw in
                 guard let q = raw as? [String: Any] else { return nil }
                 let id = JSONField.string(q["id"])
@@ -296,10 +412,8 @@ final class Store: ObservableObject {
                     temporary: JSONField.bool(c["temporary"])
                 )
             }
-            let defaultPersonaId = JSONField.string(lib["defaultPersonaId"])
-            let personas = JSONField.list(lib["userPersonas"]).compactMap { $0 as? [String: Any] }
-            personaName = (personas.first(where: { JSONField.string($0["id"]) == defaultPersonaId }) ?? personas.first)
-                .map { JSONField.string($0["name"], default: "玩家") } ?? "玩家"
+            let selectedPersona = userPersonas.first(where: { $0.id == defaultPersonaId }) ?? userPersonas.first
+            personaName = selectedPersona?.name ?? "玩家"
 
             let charsDir = shardsDirectory.appendingPathComponent("characters")
             let charFiles = try FileManager.default.contentsOfDirectory(at: charsDir, includingPropertiesForKeys: nil)
@@ -314,28 +428,21 @@ final class Store: ObservableObject {
                 if id.isEmpty { continue }
                 let src = JSONField.dict(dict["sourceData"])
                 let cb = JSONField.dict(src["character_book"])
-                var lore: [LoreEntry] = []
-                if let entries = cb["entries"] as? [[String: Any]] {
-                    for (idx, e) in entries.enumerated() {
-                        let title = JSONField.string(e["comment"]).isEmpty ? "条目 \(idx + 1)" : JSONField.string(e["comment"])
-                        let keys = JSONField.list(e["keys"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
-                        lore.append(LoreEntry(
-                            id: "\(id)-lore-\(idx)",
-                            title: title,
-                            keys: keys,
-                            content: JSONField.string(e["content"]),
-                            enabled: JSONField.bool(e["enabled"], default: true),
-                            constant: JSONField.bool(e["constant"])
-                        ))
-                    }
-                } else if let entriesDict = cb["entries"] as? [String: Any] {
-                    for (key, val) in entriesDict.sorted(by: { $0.key < $1.key }) {
-                        let e = JSONField.dict(val)
-                        let title = JSONField.string(e["comment"]).isEmpty ? key : JSONField.string(e["comment"])
-                        let keys = JSONField.list(e["keys"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
-                        lore.append(LoreEntry(id: "\(id)-lore-\(key)", title: title, keys: keys, content: JSONField.string(e["content"]), enabled: JSONField.bool(e["enabled"], default: true), constant: JSONField.bool(e["constant"])))
-                    }
+                let lore = ShardParsing.parseLoreEntries(from: cb["entries"], prefix: id)
+                let ext = JSONField.dict(src["extensions"])
+                let depthDict = JSONField.dict(ext["depth_prompt"])
+                let promptConfig = JSONField.dict(dict["promptConfig"])
+                func firstNonEmpty(_ vals: String...) -> String { vals.first(where: { !$0.isEmpty }) ?? "" }
+                let exampleRaw = dict["exampleDialogues"] ?? src["mes_example"] ?? src["example_dialogues"]
+                let exampleText: String
+                if let arr = JSONField.list(exampleRaw) as? [String] {
+                    exampleText = arr.joined(separator: "\n")
+                } else {
+                    exampleText = JSONField.string(exampleRaw)
                 }
+                let sysPrompt = firstNonEmpty(JSONField.string(src["system_prompt"]), JSONField.string(promptConfig["systemPrompt"]), JSONField.string(dict["systemPrompt"]))
+                let postHistory = firstNonEmpty(JSONField.string(src["post_history_instructions"]), JSONField.string(promptConfig["postHistoryInstructions"]), JSONField.string(dict["postHistoryInstructions"]))
+                let depthPrompt = firstNonEmpty(JSONField.string(depthDict["prompt"]), JSONField.string(dict["depthPrompt"]))
                 loadedChars.append(CharacterCard(
                     id: id,
                     name: JSONField.string(dict["name"], default: "未命名角色"),
@@ -348,7 +455,15 @@ final class Store: ObservableObject {
                     avatarURL: resolveMediaURL(JSONField.string(dict["avatarUrl"])),
                     portraitURL: resolveMediaURL(JSONField.string(dict["portraitUrl"])),
                     loreEntries: lore,
-                    creatorNotes: JSONField.string(src["creator_notes"])
+                    creatorNotes: JSONField.string(src["creator_notes"]),
+                    systemPrompt: sysPrompt,
+                    postHistoryInstructions: postHistory,
+                    exampleDialogues: exampleText,
+                    depthPrompt: depthPrompt,
+                    depthPromptDepth: JSONField.int(depthDict["depth"], default: JSONField.int(dict["depthPromptDepth"], default: 4)),
+                    depthPromptRole: JSONField.int(depthDict["role"], default: JSONField.int(dict["depthPromptRole"], default: 0)),
+                    characterVersion: JSONField.string(src["character_version"]),
+                    sourceCharacterBookName: JSONField.string(cb["name"])
                 ))
             }
             characters = loadedChars.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -360,9 +475,13 @@ final class Store: ObservableObject {
             var loadedSessions: [SessionItem] = []
             var newRawFiles: [String: [String: Any]] = [:]
             var newSessionPaths: [String: String] = [:]
+            var newMtimes: [String: Date] = [:]
             for url in sessFiles {
                 guard let data = try? Data(contentsOf: url),
                       let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path), let mt = attrs[.modificationDate] as? Date {
+                    newMtimes[url.path] = mt
+                }
                 newRawFiles[url.path] = dict
                 let charId = JSONField.string(dict["characterId"])
                 if let cur = dict["current"] as? [String: Any] {
@@ -380,6 +499,7 @@ final class Store: ObservableObject {
             }
             rawFileDicts = newRawFiles
             sessionFilePathByKey = newSessionPaths
+            sessionFileMtimes = newMtimes
             sessions = loadedSessions.sorted { $0.createdAt > $1.createdAt }
 
             let preferredChar = JSONField.string(meta["activeCharacterId"])
@@ -398,53 +518,28 @@ final class Store: ObservableObject {
                 sidebarSelection = selectedSessionKey.map { "sess:\($0)" }
             }
             ensureGalleryModelSelection()
+            recordAutoBackupIfNeeded()
         } catch {
             loadError = error.localizedDescription
         }
     }
 
-    private func parseSession(_ s: [String: Any], charId: String, archived: Bool) -> SessionItem {
+    func parseSession(_ s: [String: Any], charId: String, archived: Bool) -> SessionItem {
         let id = JSONField.string(s["id"], default: UUID().uuidString)
         let created = JSONField.string(s["createdAt"])
         let updated = JSONField.string(s["updatedAt"], default: created)
-        var msgs: [ChatMessage] = []
-        for m in JSONField.list(s["messages"]) {
-            guard let md = m as? [String: Any] else { continue }
-            var imgs: [URL] = []
-            var refs: [String] = []
-            for raw in JSONField.list(md["images"]) {
-                let str = JSONField.string(raw)
-                guard !str.isEmpty else { continue }
-                if str.hasPrefix("media://") || str.hasPrefix("file://") {
-                    if !refs.contains(str) { refs.append(str) }
-                    if let u = resolveMediaURL(str), !imgs.contains(u) { imgs.append(u) }
-                }
-            }
-            let metaDict = JSONField.dict(md["imageMeta"])
-            let meta: MessageImageMeta? = metaDict.isEmpty ? nil : MessageImageMeta(
-                prompt: JSONField.string(metaDict["prompt"]),
-                model: JSONField.string(metaDict["model"]),
-                size: JSONField.string(metaDict["size"]),
-                negativePrompt: JSONField.string(metaDict["negativePrompt"]),
-                caption: JSONField.string(metaDict["caption"], default: "剧情配图")
-            )
-            let alts = JSONField.list(md["alternatives"]).map { JSONField.string($0) }
-            let idx = JSONField.int(md["alternativeIndex"], default: 0)
-            msgs.append(ChatMessage(
-                id: JSONField.string(md["id"], default: UUID().uuidString),
-                role: JSONField.string(md["role"], default: "assistant"),
-                content: JSONField.string(md["content"]),
-                createdAt: JSONField.string(md["createdAt"], default: created),
-                imageURLs: imgs,
-                imageRefs: refs,
-                imageMeta: meta,
-                excludeFromContext: JSONField.bool(md["excludeFromContext"]),
-                alternatives: alts,
-                alternativeIndex: idx
-            ))
-        }
+        let msgs = ShardParsing.parseMessages(s["messages"], defaultCreated: created, resolveMedia: { [weak self] raw in self?.resolveMediaURL(raw) })
         let mvu = JSONField.dict(s["mvu"])
         let statData = JSONField.dict(mvu["statData"])
+        let bindingRaw = JSONField.dict(s["contextBinding"])
+        let binding = bindingRaw.isEmpty ? nil : SessionContextBinding(
+            personaId: JSONField.string(bindingRaw["personaId"]),
+            worldBookIds: JSONField.list(bindingRaw["worldBookIds"]).map { JSONField.string($0) }.filter { !$0.isEmpty },
+            promptOverrides: (bindingRaw["promptOverrides"] as? [String: Any])?.reduce(into: [:]) { out, pair in out[pair.key] = JSONField.string(pair.value) } ?? [:]
+        )
+        let macroVars = (s["macroVariables"] as? [String: Any])?.reduce(into: [String: String]()) { out, pair in
+            out[pair.key] = JSONField.string(pair.value)
+        } ?? [:]
         return SessionItem(
             id: id,
             characterId: charId,
@@ -455,7 +550,12 @@ final class Store: ObservableObject {
             isArchived: archived,
             mvuStatData: statData,
             modelId: JSONField.string(s["modelId"]),
-            presetId: JSONField.string(s["presetId"])
+            presetId: JSONField.string(s["presetId"]),
+            timeline: ShardParsing.parseTimeline(s["timeline"], defaultCreated: created, resolveMedia: { [weak self] raw in self?.resolveMediaURL(raw) }),
+            memorySummary: JSONField.string(s["memorySummary"]),
+            memoryBook: ShardParsing.parseMemoryBook(s["memoryBook"]),
+            macroVariables: macroVars,
+            contextBinding: binding
         )
     }
 
@@ -614,7 +714,7 @@ final class Store: ObservableObject {
 
     // MARK: - 对话引擎与存档写入
 
-    private func isLocalBaseURL(_ raw: String) -> Bool {
+    func isLocalBaseURL(_ raw: String) -> Bool {
         let lower = raw.lowercased()
         return lower.contains("localhost") || lower.contains("127.0.0.1") || lower.contains("[::1]")
     }
@@ -629,7 +729,7 @@ final class Store: ObservableObject {
         return NativeSecretFile.read(nativeSecretURL, account: "provider:\(providerId)") ?? ""
     }
 
-    private func resolveAPIKey(for provider: ProviderConfig) -> String {
+    func resolveAPIKey(for provider: ProviderConfig) -> String {
         apiKeyForProviderID(provider.id)
     }
 
@@ -793,7 +893,7 @@ final class Store: ObservableObject {
         return true
     }
 
-    private func validateProviderAndKey() -> (ProviderConfig, String, String)? {
+    func validateProviderAndKey() -> (ProviderConfig, String, String)? {
         let model = currentModelForSession.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else {
             statusBanner = "当前没有可用模型。"
@@ -855,12 +955,17 @@ final class Store: ObservableObject {
             statusBanner = "归档会话只读，请选择进行中的会话再继续对话。"
             return
         }
+        if session.characterId.hasPrefix("group:") {
+            sendGroupMessage(rawText, extraInstruction: extraInstruction)
+            return
+        }
         guard let character = currentCharacter else {
             statusBanner = "当前没有可用人物卡。"
             return
         }
         guard let (provider, model, key) = validateProviderAndKey() else { return }
 
+        captureAutoCheckpoint("发送前 · \(session.messages.count) 条消息")
         let now = FormattingHelpers.nowISO()
         let userMsg = ChatMessage(id: "msg-\(UUID().uuidString.lowercased())", role: "user", content: text, createdAt: now)
         mutateSession(key: session.key) { s in
@@ -873,14 +978,7 @@ final class Store: ObservableObject {
         guard let updated = sessions.first(where: { $0.key == session.key }) else { return }
         _ = persistSession(key: session.key)
         draftText = ""
-        let built = PromptBuilder.build(
-            card: character,
-            preset: currentPreset,
-            userName: personaName,
-            history: updated.messages,
-            contextLength: contextLength,
-            extraInstruction: extraInstruction
-        )
+        let built = buildPromptForCurrent(character: character, session: updated, history: updated.messages, extraInstruction: extraInstruction)
         beginGeneration(
             sessionKey: session.key,
             target: .append,
@@ -897,6 +995,10 @@ final class Store: ObservableObject {
             statusBanner = "归档会话只读，无法重新生成。"
             return
         }
+        if session.characterId.hasPrefix("group:") {
+            regenerateLastGroup(extraInstruction: extraInstruction)
+            return
+        }
         guard let assistantIndex = session.messages.lastIndex(where: { $0.role == "assistant" && !$0.excludeFromContext }) else {
             statusBanner = "最后一条不是角色回复，无法重新生成。"
             return
@@ -904,15 +1006,9 @@ final class Store: ObservableObject {
         guard let character = currentCharacter else { return }
         guard let (provider, model, key) = validateProviderAndKey() else { return }
 
+        captureAutoCheckpoint("重新生成前")
         let history = session.messages.enumerated().filter { $0.offset != assistantIndex }.map { $0.element }
-        let built = PromptBuilder.build(
-            card: character,
-            preset: currentPreset,
-            userName: personaName,
-            history: history,
-            contextLength: contextLength,
-            extraInstruction: extraInstruction
-        )
+        let built = buildPromptForCurrent(character: character, session: session, history: history, extraInstruction: extraInstruction)
         beginGeneration(
             sessionKey: session.key,
             target: .regenerate(messageIndex: assistantIndex),
@@ -923,7 +1019,7 @@ final class Store: ObservableObject {
         )
     }
 
-    private func beginGeneration(
+    func beginGeneration(
         sessionKey: String,
         target: GenerationTarget,
         prompt: PromptBuilder.Result,
@@ -1051,13 +1147,16 @@ final class Store: ObservableObject {
     }
 
     private func finishGeneration(sessionKey: String, target: GenerationTarget, text: String, stopped: Bool) {
+        let speaker = pendingSpeakerName ?? ""
         defer {
+            pendingSpeakerName = nil
             isGenerating = false
             generationTask = nil
             streamingText = ""
             streamBuffer = ""
         }
-        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawCleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = applyExtensionAfterResponse(rawCleaned, speakerName: speaker).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
             statusBanner = stopped ? "已停止生成。" : "模型没有返回任何正文内容。"
             return
@@ -1074,7 +1173,8 @@ final class Store: ObservableObject {
                     id: newId,
                     role: "assistant",
                     content: cleaned,
-                    createdAt: now
+                    createdAt: now,
+                    speakerName: speaker
                 ))
                 generatedMessageId = newId
                 didApply = true
@@ -1088,6 +1188,7 @@ final class Store: ObservableObject {
                 targetMsg.alternatives = alts
                 targetMsg.alternativeIndex = alts.count - 1
                 targetMsg.content = cleaned
+                if !speaker.isEmpty { targetMsg.speakerName = speaker }
                 s.messages[messageIndex] = targetMsg
                 generatedMessageId = targetMsg.id
                 didApply = true
@@ -1098,10 +1199,13 @@ final class Store: ObservableObject {
         _ = persistSession(key: sessionKey)
         if stopped {
             statusBanner = "已停止生成，已保留已生成内容。"
-        } else if galleryAutoIllustrate, let anchorId = generatedMessageId {
-            Task { [weak self] in
-                await self?.generateGalleryImage(auto: true, anchorMessageId: anchorId)
+        } else {
+            if galleryAutoIllustrate, let anchorId = generatedMessageId {
+                Task { [weak self] in
+                    await self?.generateGalleryImage(auto: true, anchorMessageId: anchorId)
+                }
             }
+            autoSpeakLastAssistantIfNeeded()
         }
     }
 
@@ -1151,18 +1255,29 @@ final class Store: ObservableObject {
         return true
     }
 
-    private func mutateSession(key: String, _ body: (inout SessionItem) -> Void) {
+    func mutateSession(key: String, _ body: (inout SessionItem) -> Void) {
         guard let idx = sessions.firstIndex(where: { $0.key == key }) else { return }
         body(&sessions[idx])
     }
 
     @discardableResult
-    private func persistSession(key: String) -> Bool {
-        guard let session = sessions.first(where: { $0.key == key }), !session.isArchived else { return false }
+    func persistSession(key: String) -> Bool {
+        ShardIO.lock.lock()
+        defer { ShardIO.lock.unlock() }
+        guard let idx = sessions.firstIndex(where: { $0.key == key }), let session = Optional(sessions[idx]), !session.isArchived else { return false }
         guard let path = sessionFilePathByKey[key], var fileDict = rawFileDicts[path],
               var current = fileDict["current"] as? [String: Any],
               JSONField.string(current["id"]) == session.id else {
             statusBanner = "存档写入失败：找不到对应的磁盘分片。"
+            return false
+        }
+        // 外部修改保护：写前核对文件 mtime，若被其他进程/备份编辑改动则拒绝覆盖。
+        let fm = FileManager.default
+        if let tracked = sessionFileMtimes[path],
+           let attrs = try? fm.attributesOfItem(atPath: path),
+           let diskMtime = attrs[.modificationDate] as? Date,
+           abs(diskMtime.timeIntervalSince(tracked)) > 0.5 {
+            statusBanner = "检测到分片被外部修改，已停止写入以防覆盖。请重新读取磁盘分片后再操作。"
             return false
         }
         var oldById: [String: [String: Any]] = [:]
@@ -1172,43 +1287,31 @@ final class Store: ObservableObject {
                 if !mid.isEmpty { oldById[mid] = md }
             }
         }
-        var newMessages: [[String: Any]] = []
-        for msg in session.messages {
-            var d = oldById[msg.id] ?? ["id": msg.id, "role": msg.role, "createdAt": msg.createdAt]
-            d["role"] = msg.role
-            d["content"] = msg.content
-            if d["createdAt"] == nil { d["createdAt"] = msg.createdAt }
-            if !msg.imageRefs.isEmpty { d["images"] = msg.imageRefs }
-            if let meta = msg.imageMeta {
-                d["imageMeta"] = [
-                    "prompt": meta.prompt,
-                    "model": meta.model,
-                    "size": meta.size,
-                    "negativePrompt": meta.negativePrompt,
-                    "caption": meta.caption
-                ]
-            }
-            if msg.excludeFromContext { d["excludeFromContext"] = true }
-            if msg.role == "assistant" {
-                if msg.alternatives.isEmpty {
-                    d.removeValue(forKey: "alternatives")
-                    d.removeValue(forKey: "alternativeIndex")
-                } else {
-                    d["alternatives"] = msg.alternatives
-                    d["alternativeIndex"] = msg.versionIndex
-                }
-            }
-            newMessages.append(d)
-        }
-        current["messages"] = newMessages
-        current["updatedAt"] = FormattingHelpers.nowISO()
-        if !session.title.isEmpty { current["title"] = session.title }
+        let now = isoNowString()
+        current["messages"] = session.messages.map { ShardParsing.messageDict($0, old: oldById[$0.id]) }
+        current["updatedAt"] = now
+        if !session.title.isEmpty { current["title"] = session.title } else { current.removeValue(forKey: "title") }
         if !session.modelId.isEmpty { current["modelId"] = session.modelId }
+        if !session.presetId.isEmpty { current["presetId"] = session.presetId }
+        if !session.memorySummary.isEmpty { current["memorySummary"] = session.memorySummary } else { current.removeValue(forKey: "memorySummary") }
+        current["memoryBook"] = ShardParsing.memoryBookDicts(session.memoryBook)
+        if let timeline = session.timeline { current["timeline"] = ShardParsing.timelineDict(timeline) } else { current.removeValue(forKey: "timeline") }
+        if !session.macroVariables.isEmpty { current["macroVariables"] = session.macroVariables } else { current.removeValue(forKey: "macroVariables") }
+        if let binding = session.contextBinding {
+            var bd: [String: Any] = ["personaId": binding.personaId, "worldBookIds": binding.worldBookIds, "promptOverrides": binding.promptOverrides]
+            if binding.personaId.isEmpty && binding.worldBookIds.isEmpty && binding.promptOverrides.isEmpty { bd = [:] }
+            if bd.isEmpty { current.removeValue(forKey: "contextBinding") } else { current["contextBinding"] = bd }
+        } else { current.removeValue(forKey: "contextBinding") }
         fileDict["current"] = current
         do {
             let data = try JSONSerialization.data(withJSONObject: fileDict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-            try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+            let fileURL = URL(fileURLWithPath: path)
+            try data.write(to: fileURL, options: .atomic)
             rawFileDicts[path] = fileDict
+            if let attrs = try? fm.attributesOfItem(atPath: path), let mt = attrs[.modificationDate] as? Date {
+                sessionFileMtimes[path] = mt
+            }
+            sessions[idx].updatedAt = now
             return true
         } catch {
             statusBanner = "存档写入失败（\(error.localizedDescription)），本次消息仍保留在内存中。"
@@ -1654,6 +1757,203 @@ enum SelfTest {
         } else {
             check(true, "单模型环境：无其他模型可切换，跳过静默换模型检查")
         }
+
+
+        // ===== v0.8.8：批次 1 / 2 / 3 / 5 自检 =====
+        let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("atelier-selftest-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let tempBackupURL = tmpRoot.appendingPathComponent("backup.json")
+
+        // 批次 2：Token 估算、宏、预设条目与高级世界书
+        check(TokenEstimator.estimate("你好世界") == 4 && TokenEstimator.estimate("hello world") == 3, "Token 估算：CJK 按字数、ASCII 按 4 字符")
+        var macroCtx = MacroContext(charName: "阿雨", userName: "龙飞", variables: ["mood": "冷静", "turn": "0"])
+        let varResolved = MacroEngine.resolve(MacroEngine.applyVariableDirectives("{{setvar::place::书房}}状态：{{getvar::mood}}/{{incvar::turn}}/{{getvar::place}}", context: &macroCtx), context: &macroCtx)
+        let condResolved = MacroEngine.resolve("{{#if mood}}有情绪{{else}}无{{/if}}{{if::turn==1::!第一回合::其他}}", context: &macroCtx)
+        check(varResolved == "状态：冷静/1/书房" && macroCtx.variables["place"] == "书房", "宏变量指令 setvar/getvar/incvar 生效且不残留指令文本")
+        check(condResolved == "有情绪!第一回合", "条件宏 {{#if}} 与 {{if::}} 求值正确")
+
+        let presetItemGood = PresetPromptItem(name: "文风条目", role: "system", content: "预设条目：克制细腻。", enabled: true)
+        let presetItemOff = PresetPromptItem(name: "关闭条目", role: "system", content: "不应出现的关闭条目", enabled: false)
+        let itemMarker = PresetPromptItem(name: "chatHistory", role: "system", content: "标记不应出现", enabled: true, marker: true)
+        let advPreset = PresetInfo(id: "adv-preset", name: "高级预设", temperature: 0.7, topP: 0.9, systemPrompt: "预设基础：{{char}}。", authorNote: "保持悬念。", worldEntries: [], prompts: [presetItemGood, presetItemOff, itemMarker], usePresetSampling: true, contextBudgetRatio: 0.4)
+        let deepEntry = LoreEntry(id: "deep-1", title: "深层设定", keys: ["海"], content: "深层世界书内容{{char}}", enabled: true, constant: false, position: 4, depth: 1, order: 10)
+        let advCard = CharacterCard(
+            id: "adv-card", name: "阿雨", description: "描述{{user}}", personality: "温柔", scenario: "海边", firstMessage: "", alternateGreetings: [], tags: ["测试"], avatarURL: nil, portraitURL: nil,
+            loreEntries: [
+                LoreEntry(id: "sec-any", title: "次关键词任意", keys: ["咖啡"], content: "必须同时命中咖啡与加糖", secondaryKeys: ["加糖"], selectiveLogic: 0, probability: 100),
+                LoreEntry(id: "regex-entry", title: "正则键", keys: ["/暴风雨|雷雨/i"], content: "正则命中内容", probability: 100),
+                LoreEntry(id: "whole-entry", title: "整词键", keys: ["cat"], content: "整词命中内容", probability: 100, wholeWord: true),
+                deepEntry
+            ],
+            creatorNotes: "", systemPrompt: "角色卡覆盖系统提示词：{{char}}", postHistoryInstructions: "历史后置指令P1", exampleDialogues: "示例对话E1", depthPrompt: "深度提示D1", depthPromptDepth: 2, depthPromptRole: 0, characterVersion: "1.2"
+        )
+        let advHistory = [
+            ChatMessage(id: "ah1", role: "user", content: "来杯咖啡，加糖。", createdAt: FormattingHelpers.nowISO()),
+            ChatMessage(id: "ah2", role: "assistant", content: "好的。", createdAt: FormattingHelpers.nowISO()),
+            ChatMessage(id: "ah3", role: "user", content: "外面有雷雨，一只 cat 在窗边，concatenate。", createdAt: FormattingHelpers.nowISO()),
+            ChatMessage(id: "ah4", role: "assistant", content: "海风很大。", createdAt: FormattingHelpers.nowISO())
+        ]
+        let advBuilt = PromptEngine.assemble(PromptEngine.Input(
+            card: advCard, preset: advPreset, userName: "龙飞", userDescription: "旅人", history: advHistory, contextLength: 8192, extraInstruction: "推进",
+            worldBooks: [], sessionWorldBookIds: [], memorySummary: "", memoryBook: [], ragDocuments: [], sessionMacroVariables: ["mood": "愉快"], globalMacroVariables: [:], extensions: [], textRules: [], model: "fixture-model", contextBudgetRatio: 0.4, ragTopK: 4, vectorEnabled: false, sessionMessages: advHistory
+        ))
+        let advSys = advBuilt.messages.first?.content ?? ""
+        let advAll = advBuilt.messages.map { $0.content }.joined(separator: "\n")
+        check(advSys.contains("角色卡覆盖系统提示词：阿雨") && !advSys.contains("预设基础"), "角色卡 systemPrompt 覆盖预设系统提示词并展开宏")
+        check(advSys.contains("预设条目：克制细腻") && !advAll.contains("不应出现的关闭条目") && !advAll.contains("标记不应出现"), "预设非 marker 启用条目进入系统提示词，关闭/marker 条目跳过")
+        check(advBuilt.matchedLoreTitles.contains("次关键词任意") && advBuilt.matchedLoreTitles.contains("正则键") && advBuilt.matchedLoreTitles.contains("整词键") && advBuilt.matchedLoreTitles.contains("深层设定"), "高级世界书：次关键词/正则键/整词匹配均命中（\(advBuilt.matchedLoreTitles.joined(separator: "、"))）")
+        check(advSys.contains("历史后置指令P1") == false && advAll.contains("历史后置指令P1") && advAll.contains("深度提示D1") && advAll.contains("深层世界书内容阿雨"), "postHistoryInstructions / 角色卡 depthPrompt / 世界书 position=4 深度注入进入聊天轮次")
+        check(advBuilt.diagnostics != nil && (advBuilt.diagnostics?.sections.contains(where: { $0.name.contains("角色卡深度提示") }) ?? false), "提示词诊断记录分段与深度注入")
+        let wholeMiss = PromptEngine.assemble(PromptEngine.Input(
+            card: advCard, preset: nil, userName: "龙飞", userDescription: "", history: [ChatMessage(id: "w1", role: "user", content: "concatenate 不是整词", createdAt: FormattingHelpers.nowISO())], contextLength: 4096, extraInstruction: "",
+            worldBooks: [], sessionWorldBookIds: [], memorySummary: "", memoryBook: [], ragDocuments: [], sessionMacroVariables: [:], globalMacroVariables: [:], extensions: [], textRules: [], model: "m", contextBudgetRatio: 0.4, ragTopK: 4, vectorEnabled: false, sessionMessages: []
+        ))
+        check(!wholeMiss.matchedLoreTitles.contains("整词键"), "wholeWord 整词匹配不会命中子串")
+
+        let longHistory: [ChatMessage] = (0..<24).map { i in
+            ChatMessage(id: "long-\(i)", role: i % 2 == 0 ? "user" : "assistant", content: "这是第\(i)条很长的历史消息" + String(repeating: "剧情", count: 70), createdAt: FormattingHelpers.nowISO())
+        }
+        let budgetBuilt = PromptEngine.assemble(PromptEngine.Input(
+            card: fixtureCard, preset: fixturePreset, userName: "龙飞", userDescription: "", history: longHistory, contextLength: 2048, extraInstruction: "",
+            worldBooks: [], sessionWorldBookIds: [], memorySummary: "旧记忆总结", memoryBook: [MemoryFact(content: "玩家答应周末去看海")], ragDocuments: [RagDocument(id: "rag-1", title: "世界观文档", content: "海港城终年多雨，灯塔由古老家族守护。", source: "自检", tags: ["海港"], enabled: true)], sessionMacroVariables: [:], globalMacroVariables: [:], extensions: [], textRules: [], model: "m", contextBudgetRatio: 0.2, ragTopK: 4, vectorEnabled: true, sessionMessages: longHistory
+        ))
+        check(budgetBuilt.droppedHistoryCount > 0 && budgetBuilt.messages.count < longHistory.count && budgetBuilt.diagnostics?.droppedHistory == budgetBuilt.droppedHistoryCount, "Token 预算裁剪较早历史并记录 droppedHistory（丢弃 \(budgetBuilt.droppedHistoryCount) 条）")
+        check((budgetBuilt.messages.first?.content ?? "").contains("旧记忆总结") && (budgetBuilt.messages.first?.content ?? "").contains("周末去看海"), "记忆总结与记忆簿事实进入系统提示词")
+
+        // 批次 3：向量索引、RAG/记忆召回与事实解析
+        let embA = VectorWorldEngine.embedLocal("海港城的灯塔终年亮着"), embB = VectorWorldEngine.embedLocal("海港城的灯塔终年亮着"), embC = VectorWorldEngine.embedLocal("数学考试题目")
+        check(embA.count == 384 && embA == embB && VectorWorldEngine.cosine(embA, embB) > 0.99 && VectorWorldEngine.similarity(query: "海港城灯塔", text: "海港城的灯塔终年亮着") > VectorWorldEngine.similarity(query: "海港城灯塔", text: "数学考试题目"), "本地 384 维特征哈希向量确定性、相似度排序合理")
+        let vecDir = tmpRoot.appendingPathComponent("data")
+        _ = try? VectorIndexStore.save(namespace: "selftest", items: [("a", "海港城灯塔与古老家族"), ("b", "完全无关的篮球比赛得分记录")], dataDirectory: vecDir)
+        let vecSearch = VectorIndexStore.search(query: "灯塔的主人是谁", namespace: "selftest", dataDirectory: vecDir, topK: 2)
+        check(vecSearch.first?.key == "a", "向量索引落盘/加载/检索返回最相关条目")
+        let factList = [MemoryFact(content: "玩家与阿雨约定周末去海港城看灯塔", pinned: false), MemoryFact(content: "玩家讨厌苦瓜", pinned: true), MemoryFact(content: "已停用事实", enabled: false)]
+        let recalledFacts = MemoryEngine.recallFacts(factList, query: "周末有什么约定", limit: 2)
+        check(recalledFacts.contains(where: { $0.content.contains("周末") }) && recalledFacts.contains(where: { $0.pinned }) && !recalledFacts.contains(where: { $0.content.contains("已停用") }), "记忆簿召回包含相关事实与置顶事实且排除停用项")
+        let ragDocsFixture = [RagDocument(id: "r1", title: "海港城设定", content: "海港城终年多雨，灯塔由看守人维护。", source: "自检", tags: ["海港"], enabled: true), RagDocument(id: "r2", title: "烹饪", content: "番茄炒蛋需要先炒蛋。", source: "自检", tags: [], enabled: true)]
+        let recalledDocs = MemoryEngine.recallDocuments(ragDocsFixture, query: "海港城灯塔看守人", topK: 1, vectorEnabled: true)
+        check(recalledDocs.count == 1 && recalledDocs.first?.id == "r1", "RAG 文档按相似度召回 topK")
+        let parsedFacts = MemoryEngine.parseFacts("```json\n[{\"content\":\"阿雨是灯塔看守人的女儿\",\"category\":\"relationship\"},{\"content\":\"玩家承诺周末去海港城\",\"category\":\"promise\"}]\n```", existing: [])
+        check(parsedFacts.count == 2 && parsedFacts.first?.content.contains("灯塔看守人") == true, "记忆事实 JSON 解析（容忍 markdown 代码块）")
+        let dedupedFacts = MemoryEngine.deduplicateFacts([MemoryFact(content: " 同一件事 "), MemoryFact(content: "同一件事")])
+        check(dedupedFacts.count == 1, "记忆事实去重")
+
+        // 批次 5：正则、ST 正则导入导出、扩展脚本运行时与 TTS
+        let regexRules = [
+            TextRule(id: "r1", name: "遮罩", pattern: "(秘密)(计划)", flags: "gi", replacement: "[$1已隐藏]", enabled: true, scope: "assistant", runOnPrompt: true, runOnDisplay: true, minDepth: nil, maxDepth: nil),
+            TextRule(id: "r2", name: "只显示", pattern: "foo", flags: "g", replacement: "bar", enabled: true, scope: "user", runOnPrompt: false, runOnDisplay: true, minDepth: nil, maxDepth: nil)
+        ]
+        let regexApplied = RegexTextEngine.applyDisplay("SECRET秘密计划 foo", rules: regexRules, role: "assistant", depth: 0)
+        let regexUser = RegexTextEngine.applyDisplay("foo 秘密计划", rules: regexRules, role: "user", depth: 0)
+        check(regexApplied == "SECRET[秘密已隐藏] foo" && regexUser == "bar 秘密计划", "正则规则捕获组/flags/作用范围/仅显示生效正确")
+        let stRegexJSON = "[{\"scriptName\":\"去标签\",\"findRegex\":\"/<tag>(.*?)<\\\\/tag>/gi\",\"replaceString\":\"$1\",\"placement\":[2],\"disabled\":false,\"markdownOnly\":false}]".data(using: .utf8)!
+        let importedRules = RegexTextEngine.importSTRegexJSON(stRegexJSON)
+        let exportedRegexData = RegexTextEngine.exportSTRegexJSON(importedRules)
+        let exportedStr = exportedRegexData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        check(importedRules.count == 1 && importedRules[0].flags.contains("g") && importedRules[0].scope == "assistant" && importedRules[0].runOnPrompt && importedRules[0].runOnDisplay && exportedStr.contains("findRegex") && exportedStr.contains("去标签"), "SillyTavern 正则脚本 JSON 导入/导出往返")
+        let hookOK = ExtensionRuntime.execute(script: "return context.text + ':' + context.hook + ':' + context.characterName;", hook: "beforePrompt", text: "系统提示", messages: [], worldEntries: [], characterName: "阿雨", userName: "龙飞")
+        let hookObj = ExtensionRuntime.execute(script: "return { text: String(context.messages.length) + '条:' + context.worldEntries.length };", hook: "afterResponse", text: "回复", messages: [["role": "user", "content": "hi"]], worldEntries: [["title": "w"]], characterName: "阿雨", userName: "龙飞")
+        let hookErr = ExtensionRuntime.execute(script: "throw new Error('boom');", hook: "beforePrompt", text: "x", messages: [], worldEntries: [])
+        check(hookOK.text == "系统提示:beforePrompt:阿雨" && hookOK.error == nil && hookObj.text == "1条:1" && hookErr.error?.contains("boom") == true, "扩展脚本运行时（JavaScriptCore）支持字符串/{text} 返回并捕获错误")
+        let ttsURL = try? TTSEngine.endpointURL(baseURL: "https://api.example.com/v1/chat/completions")
+        let ttsSegments = TTSEngine.splitSegments("第一句。第二句！" + String(repeating: "长", count: 420))
+        check(ttsURL?.absoluteString == "https://api.example.com/v1/audio/speech" && ttsSegments.count >= 2 && !TTSEngine.voices.isEmpty && !TTSEngine.formats.isEmpty, "TTS 端点归一化 / 分段 / 音色格式常量")
+
+        // 批次 5：角色卡 PNG/JSON 往返、导入导出、体检与 AI 改卡白名单
+        let pngCard = CharacterCard(
+            id: "png-card", name: "往返卡", description: "描述内容", personality: "沉稳", scenario: "图书馆", firstMessage: "默认开场白", alternateGreetings: ["备选一", "备选二"], tags: ["卡", "测试"], avatarURL: nil, portraitURL: nil,
+            loreEntries: [LoreEntry(id: "png-lore", title: "图书馆", keys: ["书"], content: "馆内禁止喧哗。", constant: false)],
+            creatorNotes: "作者注", systemPrompt: "系统P", postHistoryInstructions: "后置P", exampleDialogues: "示例E", depthPrompt: "深度D", depthPromptDepth: 3, depthPromptRole: 1, characterVersion: "2.1", sourceCharacterBookName: "馆内世界书"
+        )
+        if let pngData = CardTools.exportPNGData(for: pngCard), let backCard = try? CardTools.parsePNGCard(pngData) {
+            check(backCard.name == "往返卡" && backCard.description == "描述内容" && backCard.alternateGreetings == ["备选一", "备选二"] && backCard.systemPrompt == "系统P" && backCard.postHistoryInstructions == "后置P" && backCard.depthPrompt == "深度D" && backCard.depthPromptDepth == 3 && backCard.depthPromptRole == 1 && backCard.loreEntries.count == 1 && backCard.loreEntries.first?.title == "图书馆" && backCard.loreEntries.first?.keys == ["书"] && backCard.sourceCharacterBookName == "馆内世界书", "角色卡 PNG ccv3 导出→解析往返保留高级字段/开场白/世界书")
+        } else {
+            check(false, "角色卡 PNG ccv3 导出→解析往返保留高级字段/开场白/世界书")
+        }
+        if let jsonData = CardTools.exportJSONData(for: pngCard), let jsonObj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any], let parsedCard = CardTools.parseCardDict(jsonObj, fallbackId: "json-card") {
+            check(parsedCard.name == "往返卡" && parsedCard.alternateGreetings.count == 2 && parsedCard.systemPrompt == "系统P" && parsedCard.loreEntries.count == 1 && parsedCard.loreEntries.first?.content == "馆内禁止喧哗。", "角色卡 JSON V2 导出→解析往返正确")
+        } else {
+            check(false, "角色卡 JSON V2 导出→解析往返正确")
+        }
+        let auditDraft = CharacterCard(id: "audit", name: "缺字段卡", description: "", personality: "", scenario: "", firstMessage: "重复开场", alternateGreetings: ["重复开场"], tags: [], avatarURL: nil, portraitURL: nil, loreEntries: [LoreEntry(id: "empty-lore", title: "空条目", keys: [], content: "", enabled: true)], creatorNotes: "")
+        let auditIssues = CardTools.audit(auditDraft)
+        check(auditIssues.contains(where: { $0.severity == "严重" && $0.field == "description" }) && auditIssues.contains(where: { $0.message.contains("完全相同") }) && auditIssues.contains(where: { $0.message.contains("永远不会触发") }), "卡片体检识别缺失描述、重复开场白与空关键词世界书")
+        let rawPatch = "```json\n[{\"op\":\"replace\",\"field\":\"description\",\"value\":\"新的描述\"},{\"op\":\"append\",\"field\":\"systemPrompt\",\"value\":\"追加指令\"},{\"op\":\"replace\",\"field\":\"evilField\",\"value\":\"不应应用\"}]\n```"
+        let patchOps = CardTools.parsePatchOps(rawPatch)
+        let patched = CardTools.applyPatch(patchOps, to: pngCard)
+        check(patchOps.count == 2 && patchOps.allSatisfy { $0.field != "evilField" } && patched.description == "新的描述" && patched.systemPrompt == "系统P\n追加指令" && patched.name == "往返卡", "AI 改卡白名单解析与 replace/append 应用，非法字段被忽略")
+        // 真实导入到隔离目录（JSON 格式）
+        let importURL = tmpRoot.appendingPathComponent("import-card.json")
+        if let data = CardTools.exportJSONData(for: pngCard) {
+            try? data.write(to: importURL)
+            let beforeCount = store.characters.count
+            let imported = store.importCharacterCard(from: importURL)
+            check(imported != nil && store.characters.count == beforeCount + 1, "导入角色卡 JSON 落盘到隔离 characters 分片并打开详情")
+        } else { check(false, "导入角色卡 JSON 落盘到隔离 characters 分片并打开详情") }
+
+        // 批次 1：会话管理 / 分支 / 检查点回滚 / 撤销
+        let cid = store.characters.first?.id ?? "fixture-card"
+        let oldSessionCount = store.sessions.count
+        let newKey = store.createNewSession(for: cid, greetingText: "开场白文本", title: "自检会话")
+        check(newKey != nil && store.sessions.count >= oldSessionCount + 1 && store.currentSession?.messages.count == 1, "新建会话写入 current 并把旧会话归档保留")
+        _ = store.addManualCheckpoint(label: "自检检查点")
+        if let sk = store.selectedSessionKey {
+            store.mutateSession(key: sk) { s in
+                s.messages.append(ChatMessage(id: "selftest-m2", role: "assistant", content: "第二条消息", createdAt: FormattingHelpers.nowISO()))
+            }
+            _ = store.persistSession(key: sk)
+        }
+        let twoMsgCount = store.currentSession?.messages.count ?? 0
+        let cpId = store.currentSession?.timeline?.checkpoints.last?.id
+        let rolled = store.rollbackToCheckpoint(cpId)
+        let afterRollback = store.currentSession?.messages.count ?? -1
+        let undone = store.undoLastRollback()
+        let afterUndo = store.currentSession?.messages.count ?? -1
+        check(twoMsgCount == 2 && rolled && afterRollback == 1 && undone && afterUndo == 2, "时间线检查点回滚恢复消息数并可撤销回退")
+        if let s = store.currentSession {
+            let beforeBranches = store.sessions.count
+            let branchKey = store.createBranch(from: s, upTo: 0, title: "自检分支")
+            let branchMsgs = store.currentSession?.messages.count ?? -1
+            check(branchKey != nil && store.sessions.count == beforeBranches + 1 && branchMsgs == 1 && store.currentSession?.title == "自检分支", "从指定消息创建分支会话（仅保留前缀消息）")
+        } else { check(false, "从指定消息创建分支会话（仅保留前缀消息）") }
+        if let s = store.currentSession {
+            let mid = s.messages[0].id
+            let e1 = store.editMessage(mid, newContent: "改写后的开场白")
+            let countAfterEdit = store.currentSession?.messages.count ?? -1
+            let contentAfterEdit = store.currentSession?.messages.first?.content ?? "nil"
+            let d1 = store.deleteMessage(mid)
+            check(e1 && countAfterEdit == 1 && contentAfterEdit == "改写后的开场白" && d1 && store.currentSession?.messages.isEmpty == true, "消息编辑/删除生效且每次自动创建检查点")
+        } else { check(false, "消息编辑/删除生效且每次自动创建检查点") }
+
+        // 批次 5：群聊创建 / 成员 / 打开群聊会话 / 删除清理
+        if store.characters.count >= 2 {
+            let ids = Array(store.characters.prefix(2).map(\.id))
+            let g = store.createGroup(name: "自检群聊", memberIds: ids)
+            let groupSessionOpened = store.currentGroup?.id == g?.id && store.currentSession?.characterId == "group:\(g?.id ?? "")"
+            if let g { store.selectGroupSpeaker(g.id, speakerId: ids[1]) }
+            let speakerUpdated = store.groups.first(where: { $0.id == g?.id })?.currentSpeakerId == ids[1]
+            if let g { store.deleteGroup(g) }
+            let groupCleaned = !store.groups.contains(where: { $0.name == "自检群聊" }) && !store.sessions.contains(where: { $0.characterId == "group:\(g?.id ?? "")" })
+            check(g != nil && groupSessionOpened && speakerUpdated && groupCleaned, "群聊创建、会话打开、发言者切换与删除清理")
+        } else { check(true, "单角色环境：跳过群聊自检") }
+
+        // 批次 1：备份导出/导入、自动备份与外部修改保护
+        let autoBackups = store.listAutoBackups()
+        check(!autoBackups.isEmpty, "启动时已在隔离目录生成自动备份（\(autoBackups.count) 份）")
+        let exportOK = store.exportBackup(to: tempBackupURL)
+        if exportOK, let data = try? Data(contentsOf: tempBackupURL), let pkg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let shards = pkg["shards"] as? [String: Any]
+            check((pkg["format"] as? String) == "atelier-backup" && JSONField.int(pkg["version"], default: 0) == 1 && pkg["state"] == nil && (shards?["meta.json"] != nil) && (shards?["library.json"] != nil), "备份包导出格式 atelier-backup v1（shards base64、无旧 state）")
+            let importedOK = store.importBackup(from: tempBackupURL)
+            check(importedOK && store.currentSession != nil && store.loadError == nil, "备份包导入校验、自动安全备份并重新加载成功")
+        } else { check(false, "备份包导出格式 atelier-backup v1（shards base64、无旧 state）") }
+        if let sk = store.selectedSessionKey, let path = store.sessionFilePathByKey[sk] {
+            try? FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(8)], ofItemAtPath: path)
+            let conflicted = store.persistSession(key: sk)
+            check(!conflicted && (store.statusBanner ?? "").contains("外部修改"), "分片被外部修改时写前 mtime 检查拒绝覆盖并提示")
+            store.reloadFromDisk()
+        } else { check(false, "分片被外部修改时写前 mtime 检查拒绝覆盖并提示") }
 
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1

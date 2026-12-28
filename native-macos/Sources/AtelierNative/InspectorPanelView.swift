@@ -12,10 +12,10 @@ struct InspectorPanelView: View {
             } else {
                 tabHeader
                 Divider()
-                if store.inspectorTab == .status {
-                    StatusContextForm()
-                } else {
-                    SessionSettingsForm()
+                switch store.inspectorTab {
+                case .status: StatusContextForm()
+                case .session: SessionSettingsForm()
+                case .diagnostics: PromptDiagnosticsView()
                 }
             }
         }
@@ -24,7 +24,7 @@ struct InspectorPanelView: View {
 
     private var tabHeader: some View {
         HStack(spacing: 16) {
-            ForEach([InspectorTab.status, InspectorTab.session], id: \.self) { tab in
+            ForEach([InspectorTab.status, InspectorTab.session, InspectorTab.diagnostics], id: \.self) { tab in
                 Button {
                     store.inspectorTab = tab
                 } label: {
@@ -36,7 +36,7 @@ struct InspectorPanelView: View {
                             .fill(store.inspectorTab == tab ? Color.accentColor : Color.clear)
                             .frame(height: 2)
                     }
-                    .frame(width: 64)
+                    .frame(minWidth: 64)
                 }
                 .buttonStyle(.plain)
             }

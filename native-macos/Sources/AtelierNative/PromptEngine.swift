@@ -1,0 +1,743 @@
+import Foundation
+
+enum TokenEstimator {
+    /// 近似 Token 估算：CJK 按 1 字≈1 token，ASCII 按 4 字符≈1 token，并统计换行/标点开销。
+    static func estimate(_ text: String) -> Int {
+        guard !text.isEmpty else { return 0 }
+        var cjk = 0, ascii = 0, other = 0
+        for scalar in text.unicodeScalars {
+            if scalar.value >= 0x4E00 && scalar.value <= 0x9FFF || scalar.value >= 0x3040 && scalar.value <= 0x30FF || scalar.value >= 0xAC00 && scalar.value <= 0xD7AF {
+                cjk += 1
+            } else if scalar.isASCII {
+                ascii += 1
+            } else {
+                other += 1
+            }
+        }
+        return max(1, cjk + (ascii + 3) / 4 + other / 2)
+    }
+
+    static func estimate(_ messages: [ChatTurnMessage]) -> Int {
+        messages.reduce(0) { $0 + 4 + estimate($1.content) }
+    }
+}
+
+struct MacroContext {
+    var charName: String = "角色"
+    var userName: String = "玩家"
+    var description: String = ""
+    var personality: String = ""
+    var scenario: String = ""
+    var persona: String = ""
+    var systemPrompt: String = ""
+    var postHistory: String = ""
+    var examples: String = ""
+    var charVersion: String = ""
+    var creatorNotes: String = ""
+    var lastMessage: String = ""
+    var lastUserMessage: String = ""
+    var lastCharMessage: String = ""
+    var variables: [String: String] = [:]
+    var now: Date = Date()
+    var randomProvider: ([String]) -> String = { options in options.randomElement() ?? "" }
+}
+
+enum MacroEngine {
+    static func resolve(_ input: String, context: inout MacroContext) -> String {
+        var text = applyVariableDirectives(input, context: &context)
+        for _ in 0..<8 {
+            let next = replaceOnce(text, context: &context)
+            if next == text { break }
+            text = next
+        }
+        return text
+    }
+
+    private static func replaceOnce(_ input: String, context: inout MacroContext) -> String {
+        var out = input
+        // 惰性/注释宏：{{// ...}} 与 {{/* ... */}}
+        out = replaceRegex(out, pattern: #"\{\{//[\s\S]*?\}\}"#, with: "")
+        out = replaceRegex(out, pattern: #"\{\{/\*[\s\S]*?\*/\}\}"#, with: "")
+
+        // 条件块 {{#if cond}}...{{else}}...{{/if}}（非嵌套）
+        if let re = try? NSRegularExpression(pattern: #"\{\{#if\s+([^}]+)\}\}([\s\S]*?)(?:\{\{else\}\}([\s\S]*?))?\{\{/if\}\}"#, options: [.caseInsensitive]) {
+            let ns = out as NSString
+            let matches = re.matches(in: out, range: NSRange(location: 0, length: ns.length)).reversed()
+            for m in matches {
+                let cond = ns.substring(with: m.range(at: 1))
+                let thenPart = m.range(at: 2).location == NSNotFound ? "" : ns.substring(with: m.range(at: 2))
+                let elsePart = m.range(at: 3).location == NSNotFound ? "" : ns.substring(with: m.range(at: 3))
+                let chosen = evaluateCondition(cond, context: context) ? thenPart : elsePart
+                let range = m.range(at: 0)
+                if range.location != NSNotFound { out = (out as NSString).replacingCharacters(in: range, with: chosen) }
+            }
+        }
+
+        // {{if::cond::then::else}}
+        if let re = try? NSRegularExpression(pattern: #"\{\{if::([^}]*)::([\s\S]*?)\}\}"#, options: [.caseInsensitive]) {
+            let ns = out as NSString
+            let matches = re.matches(in: out, range: NSRange(location: 0, length: ns.length)).reversed()
+            for m in matches {
+                let body = ns.substring(with: m.range(at: 1))
+                let parts = splitTopLevel(body, by: "::")
+                guard parts.count >= 2 else { continue }
+                let cond = parts[0], thenPart = parts[1], elsePart = parts.count > 2 ? parts[2] : ""
+                let chosen = evaluateCondition(cond, context: context) ? thenPart : elsePart
+                let range = m.range(at: 0)
+                if range.location != NSNotFound { out = (out as NSString).replacingCharacters(in: range, with: chosen) }
+            }
+        }
+
+        // {{random::a,b,c}} / {{pick::...}} / {{roll:1d20+2}}
+        if let re = try? NSRegularExpression(pattern: #"\{\{(?:random|pick)::([\s\S]*?)\}\}"#, options: [.caseInsensitive]) {
+            let ns = out as NSString
+            for m in re.matches(in: out, range: NSRange(location: 0, length: ns.length)).reversed() {
+                let body = ns.substring(with: m.range(at: 1))
+                let options = splitTopLevel(body, by: ",")
+                let chosen = context.randomProvider(options.isEmpty ? [""] : options)
+                out = (out as NSString).replacingCharacters(in: m.range(at: 0), with: chosen)
+            }
+        }
+        if let re = try? NSRegularExpression(pattern: #"\{\{roll:([^}]+)\}\}"#, options: [.caseInsensitive]) {
+            let ns = out as NSString
+            for m in re.matches(in: out, range: NSRange(location: 0, length: ns.length)).reversed() {
+                let spec = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
+                out = (out as NSString).replacingCharacters(in: m.range(at: 0), with: String(rollDice(spec)))
+            }
+        }
+
+        // 变量指令
+        out = replaceRegex(out, pattern: #"\{\{setvar::([^:}]+)::([\s\S]*?)\}\}"#, with: "", handler: { body, context in
+            let parts = body.components(separatedBy: "::")
+            if parts.count >= 2 { context.variables[parts[0].trimmingCharacters(in: .whitespaces)] = parts.dropFirst().joined(separator: "::") }
+            return ""
+        })
+        out = replaceRegex(out, pattern: #"\{\{addvar::([^}]+)\}\}"#, with: "", handler: { body, context in
+            let parts = body.components(separatedBy: "::")
+            guard parts.count >= 2 else { return "" }
+            let key = parts[0].trimmingCharacters(in: .whitespaces)
+            let delta = parts.dropFirst().joined(separator: "::")
+            let old = context.variables[key] ?? "0"
+            context.variables[key] = "\(old)\(delta)"
+            return ""
+        })
+        out = replaceRegex(out, pattern: #"\{\{incvar::([^}]+)\}\}"#, with: "", handler: { body, context in
+            let key = body.trimmingCharacters(in: .whitespaces)
+            let n = Int(context.variables[key] ?? "0") ?? 0
+            context.variables[key] = String(n + 1)
+            return String(n + 1)
+        })
+        out = replaceRegex(out, pattern: #"\{\{decvar::([^}]+)\}\}"#, with: "", handler: { body, context in
+            let key = body.trimmingCharacters(in: .whitespaces)
+            let n = Int(context.variables[key] ?? "0") ?? 0
+            context.variables[key] = String(n - 1)
+            return String(n - 1)
+        })
+        out = replaceRegex(out, pattern: #"\{\{getvar::([^}]+)\}\}"#, with: "", handler: { body, context in context.variables[body.trimmingCharacters(in: .whitespaces)] ?? "" })
+        out = replaceRegex(out, pattern: #"\{\{var:([^}]+)\}\}"#, with: "", handler: { body, context in context.variables[body.trimmingCharacters(in: .whitespaces)] ?? "" })
+
+        // 时间日期
+        let dfDate = DateFormatter(); dfDate.locale = Locale(identifier: "zh_CN"); dfDate.dateFormat = "yyyy-MM-dd"
+        let dfTime = DateFormatter(); dfTime.locale = Locale(identifier: "zh_CN"); dfTime.dateFormat = "HH:mm"
+        let simple: [(String, String)] = [
+            ("{{char}}", context.charName), ("{{user}}", context.userName),
+            ("<BOT>", context.charName), ("<USER>", context.userName), ("<CHAR>", context.charName),
+            ("{{description}}", context.description), ("{{personality}}", context.personality),
+            ("{{scenario}}", context.scenario), ("{{persona}}", context.persona),
+            ("{{charPrompt}}", context.systemPrompt), ("{{charInstruction}}", context.postHistory),
+            ("{{examples}}", context.examples), ("{{mesExamples}}", context.examples),
+            ("{{charVersion}}", context.charVersion), ("{{creatorNotes}}", context.creatorNotes),
+            ("{{lastMessage}}", context.lastMessage), ("{{lastUserMessage}}", context.lastUserMessage),
+            ("{{lastCharMessage}}", context.lastCharMessage),
+            ("{{time}}", dfTime.string(from: context.now)), ("{{date}}", dfDate.string(from: context.now)),
+            ("{{newline}}", "\n"), ("{{noop}}", ""), ("{{trim}}", "")
+        ]
+        for (key, value) in simple { out = out.replacingOccurrences(of: key, with: value, options: [.caseInsensitive]) }
+        out = out.replacingOccurrences(of: "{{trim}}", with: "")
+            .components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: "\n")
+        return out
+    }
+
+    private static func replaceRegex(_ input: String, pattern: String, with: String, handler: ((String, inout MacroContext) -> String)? = nil) -> String {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return input }
+        let ns = input as NSString
+        let matches = re.matches(in: input, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return input }
+        var out = input
+        for m in matches.reversed() {
+            let body = m.numberOfRanges > 1 ? ns.substring(with: m.range(at: 1)) : ""
+            var tmp = MacroContext()
+            let replacement = handler?(body, &tmp) ?? with
+            // handler 对 context 的修改需回传，这里通过 inout wrapper 的特殊约定在外部处理；见 resolve 中的变量宏分支。
+            out = (out as NSString).replacingCharacters(in: m.range(at: 0), with: replacement)
+        }
+        return out
+    }
+
+    // 用于保留 inout context 的变量宏处理：独立实现避免临时副本问题。
+    static func applyVariableDirectives(_ input: String, context: inout MacroContext) -> String {
+        var out = input
+        if let re = try? NSRegularExpression(pattern: #"\{\{setvar::([^:}]+)::([\s\S]*?)\}\}"#, options: [.caseInsensitive]) {
+            let ns = out as NSString
+            for m in re.matches(in: out, range: NSRange(location: 0, length: ns.length)).reversed() {
+                if m.numberOfRanges >= 3 {
+                    let key = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
+                    let value = ns.substring(with: m.range(at: 2))
+                    context.variables[key] = value
+                }
+                out = (out as NSString).replacingCharacters(in: m.range(at: 0), with: "")
+            }
+        }
+        func numeric(_ pattern: String, _ op: (Int) -> Int) {
+            guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return }
+            let ns = out as NSString
+            for m in re.matches(in: out, range: NSRange(location: 0, length: ns.length)).reversed() {
+                let key = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
+                let n = Int(context.variables[key] ?? "0") ?? 0
+                let v = op(n)
+                context.variables[key] = String(v)
+                out = (out as NSString).replacingCharacters(in: m.range(at: 0), with: String(v))
+            }
+        }
+        numeric(#"\{\{incvar::([^}]+)\}\}"#) { $0 + 1 }
+        numeric(#"\{\{decvar::([^}]+)\}\}"#) { $0 - 1 }
+        if let re = try? NSRegularExpression(pattern: #"\{\{getvar::([^}]+)\}\}"#, options: [.caseInsensitive]) {
+            let ns = out as NSString
+            for m in re.matches(in: out, range: NSRange(location: 0, length: ns.length)).reversed() {
+                let key = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
+                out = (out as NSString).replacingCharacters(in: m.range(at: 0), with: context.variables[key] ?? "")
+            }
+        }
+        if let re = try? NSRegularExpression(pattern: #"\{\{var:([^}]+)\}\}"#, options: [.caseInsensitive]) {
+            let ns = out as NSString
+            for m in re.matches(in: out, range: NSRange(location: 0, length: ns.length)).reversed() {
+                let key = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
+                out = (out as NSString).replacingCharacters(in: m.range(at: 0), with: context.variables[key] ?? "")
+            }
+        }
+        if let re = try? NSRegularExpression(pattern: #"\{\{addvar::([^}]+)\}\}"#, options: [.caseInsensitive]) {
+            let ns = out as NSString
+            for m in re.matches(in: out, range: NSRange(location: 0, length: ns.length)).reversed() {
+                let parts = ns.substring(with: m.range(at: 1)).components(separatedBy: "::")
+                if parts.count >= 2 {
+                    let key = parts[0].trimmingCharacters(in: .whitespaces)
+                    context.variables[key] = (context.variables[key] ?? "0") + parts.dropFirst().joined(separator: "::")
+                }
+                out = (out as NSString).replacingCharacters(in: m.range(at: 0), with: "")
+            }
+        }
+        return out
+    }
+
+    static func splitTopLevel(_ s: String, by sep: String) -> [String] {
+        // 仅按分隔符切分（支持 {{...}} 内部不切）
+        var out: [String] = [], cur = "", depth = 0
+        let chars = Array(s)
+        var i = 0
+        while i < chars.count {
+            if i + 1 < chars.count && chars[i] == "{" && chars[i + 1] == "{" { depth += 1; cur.append(chars[i]); cur.append(chars[i + 1]); i += 2; continue }
+            if i + 1 < chars.count && chars[i] == "}" && chars[i + 1] == "}" { depth = max(0, depth - 1); cur.append(chars[i]); cur.append(chars[i + 1]); i += 2; continue }
+            if depth == 0 && i + sep.count <= chars.count && String(chars[i..<(i + sep.count)]) == sep {
+                out.append(cur); cur = ""; i += sep.count; continue
+            }
+            cur.append(chars[i]); i += 1
+        }
+        out.append(cur)
+        return out
+    }
+
+    static func evaluateCondition(_ raw: String, context: MacroContext) -> Bool {
+        let expr = raw.trimmingCharacters(in: .whitespaces)
+        guard !expr.isEmpty else { return false }
+        // 支持 == != >= <= > <
+        for op in ["==", "!=", ">=", "<=", ">", "<"] {
+            if let r = expr.range(of: op) {
+                let left = String(expr[..<r.lowerBound]).trimmingCharacters(in: .whitespaces)
+                let right = String(expr[r.upperBound...]).trimmingCharacters(in: .whitespaces)
+                let lv = resolveValue(left, context: context), rv = resolveValue(right, context: context)
+                switch op {
+                case "==": return lv == rv
+                case "!=": return lv != rv
+                default:
+                    let ln = Double(lv) ?? 0, rn = Double(rv) ?? 0
+                    if op == ">=" { return ln >= rn }
+                    if op == "<=" { return ln <= rn }
+                    if op == ">" { return ln > rn }
+                    return ln < rn
+                }
+            }
+        }
+        let v = resolveValue(expr, context: context)
+        return !(v.isEmpty || v == "false" || v == "0" || v == "null" || v == "nil")
+    }
+
+    private static func resolveValue(_ s: String, context: MacroContext) -> String {
+        let key = s.trimmingCharacters(in: .whitespaces)
+        if let v = context.variables[key] { return v }
+        var ctx = context
+        return resolve(s, context: &ctx).trimmingCharacters(in: .whitespaces)
+    }
+
+    static func rollDice(_ spec: String) -> Int {
+        let clean = spec.lowercased().replacingOccurrences(of: " ", with: "")
+        // 1d6 / 1d20+2 / 2d6-1 / 20
+        if let dRange = clean.range(of: "d") {
+            let count = max(1, min(100, Int(clean[..<dRange.lowerBound]) ?? 1))
+            let rest = clean[dRange.upperBound...]
+            var sides = 6, modifier = 0
+            var numPart = ""
+            var modPart = ""
+            var inMod = false
+            for ch in rest {
+                if ch == "+" || ch == "-" { inMod = true }
+                if inMod { modPart.append(ch) } else { numPart.append(ch) }
+            }
+            sides = max(1, Int(numPart) ?? 6)
+            modifier = Int(modPart) ?? 0
+            var total = 0
+            for _ in 0..<count { total += Int.random(in: 1...sides) }
+            return max(0, total + modifier)
+        }
+        return Int(clean) ?? 0
+    }
+}
+
+private struct InjectionBlock {
+    let content: String
+    let depth: Int
+    let role: String
+    let name: String
+}
+
+private struct ResolvedWorld {
+    var selected: [LoreEntry] = []
+    var skipped: [LoreSkipDiag] = []
+    var atDepth: [InjectionBlock] = []
+}
+
+private struct WorldEngine {
+    static func resolve(
+        entries: [LoreEntry],
+        scanText: String,
+        vectorQuery: String,
+        vectorEnabled: Bool,
+        tokenBudget: Int
+    ) -> ResolvedWorld {
+        var result = ResolvedWorld()
+        var pool: [LoreEntry] = []
+        var seen = Set<String>()
+        for e in entries where e.enabled {
+            let key = "\(e.title)|\(e.content.prefix(80))"
+            if seen.contains(key) { continue }
+            seen.insert(key)
+            pool.append(e)
+        }
+        guard !pool.isEmpty else { return result }
+
+        var matching: [(LoreEntry, Int)] = []
+        var checked = Set<String>()
+        var blockedByRecursion = Set<String>()
+        var currentScan = scanText
+        for pass in 0..<3 {
+            var newMatches: [(LoreEntry, Int)] = []
+            for (idx, e) in pool.enumerated() where !checked.contains(e.id) {
+                if pass > 0 && e.excludeRecursion { checked.insert(e.id); continue }
+                if pass > 0 && e.preventRecursion && matching.contains(where: { $0.0.id == e.id }) { continue }
+                let content = e.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !content.isEmpty else { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "内容为空")); checked.insert(e.id); continue }
+                if e.position == 7 {
+                    result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "outlet 位置（不注入）"))
+                    checked.insert(e.id); continue
+                }
+                let matchedKey = matchesKeys(e, in: currentScan)
+                let vecHit = (e.vectorized && vectorEnabled) ? VectorWorldEngine.isRelevant(query: vectorQuery, text: e.content, threshold: 0.26) : false
+                let isConstant = e.constant
+                guard isConstant || matchedKey || vecHit else {
+                    if pass == 0 { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "关键词未命中")) }
+                    continue
+                }
+                // 次级关键词
+                if !e.secondaryKeys.isEmpty {
+                    let hits = e.secondaryKeys.map { matchesOne($0, in: currentScan, entry: e) }
+                    let any = hits.contains(true), all = !hits.isEmpty && hits.allSatisfy { $0 }
+                    let passed: Bool
+                    switch e.selectiveLogic {
+                    case 1: passed = !any
+                    case 2: passed = !all
+                    case 3: passed = all
+                    default: passed = any
+                    }
+                    if !passed {
+                        result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "次级关键词条件不满足"))
+                        checked.insert(e.id); continue
+                    }
+                }
+                // 概率（稳定伪随机，避免重复构建抖动）
+                if e.probability < 100 {
+                    let seed = abs((e.id.hashValue &* 31) ^ (scanText.prefix(128).hashValue &* 17))
+                    if seed % 100 >= e.probability {
+                        result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "概率未命中（\(e.probability)%）"))
+                        checked.insert(e.id); continue
+                    }
+                }
+                checked.insert(e.id)
+                newMatches.append((e, idx))
+            }
+            if newMatches.isEmpty { break }
+            matching.append(contentsOf: newMatches)
+            let newly = newMatches.map { "【\($0.0.title)】\($0.0.content)" }.joined(separator: "\n")
+            currentScan += "\n" + newly
+        }
+        // 同组只保留权重最高（平局取靠前）
+        var groupBest: [String: (LoreEntry, Int)] = [:]
+        var ungrouped: [(LoreEntry, Int)] = []
+        for item in matching {
+            if item.0.group.isEmpty { ungrouped.append(item); continue }
+            if let old = groupBest[item.0.group] {
+                if item.0.groupWeight > old.0.groupWeight { groupBest[item.0.group] = item }
+            } else { groupBest[item.0.group] = item }
+        }
+        for (grp, best) in groupBest {
+            for item in matching where item.0.group == grp && item.0.id != best.0.id {
+                result.skipped.append(LoreSkipDiag(id: item.0.id, title: item.0.title, reason: "同组「\(grp)」未选中"))
+            }
+        }
+        var selected = ungrouped + groupBest.values
+        // 常驻优先，其次 order 升序，最后原始顺序
+        selected.sort { a, b in
+            if a.0.constant != b.0.constant { return a.0.constant && !b.0.constant }
+            if a.0.order != b.0.order { return a.0.order < b.0.order }
+            return a.1 < b.1
+        }
+        var used = 0
+        for (entry, _) in selected {
+            if result.selected.count >= 24 {
+                result.skipped.append(LoreSkipDiag(id: entry.id, title: entry.title, reason: "超过最多 24 条上限"))
+                continue
+            }
+            let cost = TokenEstimator.estimate(entry.content)
+            if used + cost > tokenBudget {
+                result.skipped.append(LoreSkipDiag(id: entry.id, title: entry.title, reason: "超出世界书 Token 预算（\(tokenBudget)）"))
+                continue
+            }
+            used += cost
+            result.selected.append(entry)
+            if entry.position == 4 {
+                result.atDepth.append(InjectionBlock(content: entry.content, depth: max(0, entry.depth), role: roleName(entry.role), name: entry.title))
+            }
+        }
+        return result
+    }
+
+    static func roleName(_ role: Int) -> String {
+        switch role { case 1: return "user"; case 2: return "assistant"; default: return "system" }
+    }
+
+    static func matchesKeys(_ entry: LoreEntry, in text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        if entry.keys.contains(where: { matchesOne($0, in: text, entry: entry) }) { return true }
+        return false
+    }
+
+    static func matchesOne(_ rawKey: String, in text: String, entry: LoreEntry) -> Bool {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return false }
+        // /regex/flags 形式正则键
+        if key.hasPrefix("/"), key.count >= 3, let last = key.last, last == "/" || last.isLetter {
+            let parts = key.dropFirst().split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            if parts.count == 2 {
+                let pattern = String(parts[0]), rawFlags = String(parts[1])
+                var opts: NSRegularExpression.Options = []
+                if rawFlags.contains("i") { opts.insert(.caseInsensitive) }
+                if rawFlags.contains("m") { opts.insert(.anchorsMatchLines) }
+                if let re = try? NSRegularExpression(pattern: pattern, options: opts),
+                   re.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil { return true }
+            }
+        }
+        let hay = entry.caseSensitive ? text : text.lowercased()
+        let needle = entry.caseSensitive ? key : key.lowercased()
+        if entry.wholeWord {
+            let escaped = NSRegularExpression.escapedPattern(for: needle)
+            if let re = try? NSRegularExpression(pattern: "\\b\(escaped)\\b", options: entry.caseSensitive ? [] : [.caseInsensitive]),
+               re.firstMatch(in: hay, range: NSRange(location: 0, length: (hay as NSString).length)) != nil { return true }
+            return false
+        }
+        return hay.contains(needle)
+    }
+}
+
+enum PromptEngine {
+    struct Input {
+        let card: CharacterCard?
+        let preset: PresetInfo?
+        let userName: String
+        let userDescription: String
+        let history: [ChatMessage]
+        let contextLength: Int
+        let extraInstruction: String
+        let worldBooks: [WorldBookInfo]
+        let sessionWorldBookIds: [String]
+        let memorySummary: String
+        let memoryBook: [MemoryFact]
+        let ragDocuments: [RagDocument]
+        let sessionMacroVariables: [String: String]
+        let globalMacroVariables: [String: String]
+        let extensions: [ExtensionInfo]
+        let textRules: [TextRule]
+        let model: String
+        let contextBudgetRatio: Double
+        let ragTopK: Int
+        let vectorEnabled: Bool
+        let sessionMessages: [ChatMessage]
+    }
+
+    static func assemble(_ input: Input) -> PromptBuilder.Result {
+        let card = input.card
+        let preset = input.preset
+        let cardName = card?.name ?? "角色"
+        let totalBudget = max(2048, input.contextLength)
+        let budgetRatio = min(0.85, max(0.15, input.contextBudgetRatio))
+        let historyBudget = max(512, Int(Double(totalBudget) * budgetRatio))
+        let loreBudget = max(200, min(4000, Int(Double(totalBudget) * 0.25)))
+
+        let cleanHistory = input.history.filter { !$0.excludeFromContext && ($0.role == "user" || $0.role == "assistant") }
+        let latest = cleanHistory.last
+        let lastUser = cleanHistory.last(where: { $0.role == "user" })?.content ?? ""
+        let lastChar = cleanHistory.last(where: { $0.role == "assistant" })?.content ?? ""
+        var ctx = MacroContext(
+            charName: cardName,
+            userName: input.userName.isEmpty ? "玩家" : input.userName,
+            description: card?.description ?? "",
+            personality: card?.personality ?? "",
+            scenario: card?.scenario ?? "",
+            persona: input.userDescription,
+            systemPrompt: card?.systemPrompt ?? "",
+            postHistory: card?.postHistoryInstructions ?? "",
+            examples: card?.exampleDialogues ?? "",
+            charVersion: card?.characterVersion ?? "",
+            creatorNotes: card?.creatorNotes ?? "",
+            lastMessage: latest?.content ?? "",
+            lastUserMessage: lastUser,
+            lastCharMessage: lastChar,
+            variables: input.globalMacroVariables.merging(input.sessionMacroVariables) { _, new in new }
+        )
+        func expand(_ text: String) -> String {
+            var body = MacroEngine.applyVariableDirectives(text, context: &ctx)
+            body = MacroEngine.resolve(body, context: &ctx)
+            return body
+        }
+
+        var sections: [PromptSectionDiag] = []
+        func addSection(_ id: String, _ name: String, _ text: String, included: Bool = true, detail: String = "") {
+            sections.append(PromptSectionDiag(id: id, name: name, chars: text.count, tokens: TokenEstimator.estimate(text), included: included && !text.isEmpty, detail: detail))
+        }
+
+        // 1) 系统提示词：角色卡 system_prompt 可覆盖预设系统提示词
+        let presetBase = (preset?.systemPrompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cardBase = (card?.systemPrompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseRaw = !cardBase.isEmpty ? cardBase : (!presetBase.isEmpty ? presetBase : PromptBuilder.defaultSystemPrompt)
+        let basePrompt = expand(baseRaw)
+        addSection("base", cardBase.isEmpty ? "系统提示词（预设/默认）" : "系统提示词（角色卡覆盖）", basePrompt)
+
+        // 2) 预设条目（非 marker、启用）
+        var presetParts: [(name: String, text: String)] = []
+        for item in (preset?.prompts ?? []) where !item.marker && item.enabled && !item.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let content = expand(item.content)
+            presetParts.append(("预设条目 · \(item.name)", content))
+        }
+
+        // 3) 世界书匹配（角色卡 + 预设 + 会话绑定世界书 + 扩展）
+        var linked: [LoreEntry] = []
+        if !input.sessionWorldBookIds.isEmpty {
+            linked = input.worldBooks.filter { input.sessionWorldBookIds.contains($0.id) }.flatMap { $0.entries }
+        }
+        let extensionWorld = input.extensions.filter { $0.enabled }.flatMap { $0.worldEntries }
+        let pool = (card?.loreEntries ?? []) + (preset?.worldEntries ?? []) + linked + extensionWorld
+        let scanMessages = Array(cleanHistory.suffix(12))
+        let rawScan = scanMessages.map { MessageTextSanitizer.displayText($0.content) }.joined(separator: "\n")
+        let scanText = applyPromptRules(rawScan, rules: input.textRules, depth: 0)
+        let world = WorldEngine.resolve(entries: pool, scanText: scanText, vectorQuery: scanText, vectorEnabled: input.vectorEnabled, tokenBudget: loreBudget)
+        let matchedTitles = world.selected.map { $0.title }
+
+        // 位置分组：0 角色前 / 1 角色后 / 2 作者注顶 / 3 作者注底 / 4 深度注入 / 5 示例顶 / 6 示例底
+        func loreText(_ entries: [LoreEntry]) -> String { entries.map { "【\($0.title)】\(expand($0.content))" }.joined(separator: "\n") }
+        let loreBefore = loreText(world.selected.filter { ![4, 5, 6].contains($0.position) }.sorted { ($0.constant ? 0 : 1, $0.order) < ($1.constant ? 0 : 1, $1.order) })
+        let loreExampleTop = loreText(world.selected.filter { $0.position == 5 })
+        let loreExampleBottom = loreText(world.selected.filter { $0.position == 6 })
+
+        // 4) 角色设定
+        var cardLines: [String] = []
+        if let card {
+            let desc = card.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !desc.isEmpty { cardLines.append("角色描述：\(desc)") }
+            if !card.personality.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cardLines.append("性格：\(card.personality)") }
+            if !card.scenario.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cardLines.append("背景场景：\(card.scenario)") }
+        }
+        let cardBlock = cardLines.isEmpty ? "" : "[角色设定]\n" + expand(cardLines.joined(separator: "\n"))
+        addSection("card", "角色设定", cardBlock)
+
+        // 5) 示例对话
+        var exampleText = card?.exampleDialogues.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !exampleText.isEmpty { exampleText = expand(exampleText) }
+        let exampleBlock = [loreExampleTop, exampleText.isEmpty ? "" : exampleText, loreExampleBottom].filter { !$0.isEmpty }.joined(separator: "\n")
+        addSection("examples", "示例对话", exampleBlock)
+
+        // 6) 玩家人格
+        let personaBlock: String
+        if !input.userName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            var p = "[玩家]\n姓名：\(input.userName)\n请称呼玩家为“\(input.userName)”。"
+            if !input.userDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                p += "\n玩家设定：\(expand(input.userDescription))"
+            }
+            personaBlock = p
+        } else { personaBlock = "" }
+        addSection("persona", "玩家人格", personaBlock)
+
+        // 7) 记忆总结 / 记忆簿 / RAG 文档 / 历史召回 / 向量世界书
+        let memoryBlock: String
+        do {
+            var lines: [String] = []
+            if !input.memorySummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                lines.append("【剧情记忆总结】\n\(expand(input.memorySummary))")
+            }
+            let facts = MemoryEngine.recallFacts(input.memoryBook, query: scanText, limit: 8)
+            if !facts.isEmpty {
+                lines.append("【事实记忆簿】\n" + facts.map { "- \($0.content)" }.joined(separator: "\n"))
+            }
+            memoryBlock = lines.joined(separator: "\n\n")
+        }
+        addSection("memory", "记忆（总结+事实簿）", memoryBlock)
+
+        let ragDocs = MemoryEngine.recallDocuments(input.ragDocuments, query: scanText, topK: min(4, input.ragTopK), vectorEnabled: input.vectorEnabled)
+        let ragBlock = ragDocs.isEmpty ? "" : "[知识库资料]\n" + ragDocs.map { "【\($0.title)】\(expand($0.content))" }.joined(separator: "\n")
+        addSection("rag", "RAG 文档召回", ragBlock, detail: ragDocs.map { $0.title }.joined(separator: "、"))
+
+        // 历史窗口与长程召回：先按预算挑近聊，再从被舍弃的旧消息里召回相关片段
+        let systemPreTokens = sections.reduce(0) { $0 + $1.tokens } + TokenEstimator.estimate(presetParts.map { $0.text }.joined(separator: "\n")) + TokenEstimator.estimate(loreBefore)
+        let availableHistoryTokens = max(256, historyBudget - systemPreTokens)
+
+        var keptReversed: [ChatMessage] = []
+        var used = 0
+        var droppedMessages: [ChatMessage] = []
+        for msg in cleanHistory.reversed() {
+            let content = applyPromptRules(MessageTextSanitizer.displayText(msg.content), rules: input.textRules, depth: 0)
+            guard !content.isEmpty else { continue }
+            let display = msg.speakerName.isEmpty ? content : "【\(msg.speakerName)】\(content)"
+            let cost = TokenEstimator.estimate(display) + 4
+            if !keptReversed.isEmpty && used + cost > availableHistoryTokens {
+                droppedMessages.append(msg)
+                continue
+            }
+            keptReversed.append(msg)
+            used += cost
+        }
+        let keptMessages = Array(keptReversed.reversed())
+        let recalledSnippets = MemoryEngine.recallHistory(droppedMessages, query: scanText, topK: 3)
+        let recallBlock = recalledSnippets.isEmpty ? "" : "[更早对话的相关片段]\n" + recalledSnippets.map { "- \(expand($0))" }.joined(separator: "\n")
+        addSection("history-recall", "历史原文召回", recallBlock)
+
+        // 8) 作者注（预设 + 角色卡）
+        let authorRaw = (preset?.authorNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let authorText = authorRaw.isEmpty ? "" : "[作者注]\n" + expand(authorRaw)
+        let authorBlock = authorText.isEmpty ? "" : authorText
+        addSection("author", "作者注", authorBlock)
+
+        // 9) 扩展提示词
+        let extText = input.extensions.filter { $0.enabled && !$0.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .map { "【扩展：\($0.name)】\n" + expand($0.prompt) }.joined(separator: "\n\n")
+        addSection("extensions", "扩展提示词", extText)
+
+        // 10) 本轮指令
+        let extra = expand(input.extraInstruction.trimmingCharacters(in: .whitespacesAndNewlines))
+        let extraBlock = extra.isEmpty ? "" : "[本轮指令]\n" + extra
+        addSection("extra", "本轮指令", extraBlock)
+
+        // 组装 system
+        var systemParts: [String] = [basePrompt]
+        systemParts.append(contentsOf: presetParts.map { $0.text })
+        if !loreBefore.isEmpty { systemParts.append("[世界书设定]\n" + loreBefore) }
+        if !cardBlock.isEmpty { systemParts.append(cardBlock) }
+        if !exampleBlock.isEmpty { systemParts.append("[示例对话]\n" + exampleBlock) }
+        if !personaBlock.isEmpty { systemParts.append(personaBlock) }
+        if !memoryBlock.isEmpty { systemParts.append(memoryBlock) }
+        if !ragBlock.isEmpty { systemParts.append(ragBlock) }
+        if !recallBlock.isEmpty { systemParts.append(recallBlock) }
+        if !authorBlock.isEmpty { systemParts.append(authorBlock) }
+        if !extText.isEmpty { systemParts.append(extText) }
+        if !extraBlock.isEmpty { systemParts.append(extraBlock) }
+        // 预设条目诊断逐条写入
+        for (idx, p) in presetParts.enumerated() {
+            sections.append(PromptSectionDiag(id: "preset-\(idx)", name: p.name, chars: p.text.count, tokens: TokenEstimator.estimate(p.text), included: true, detail: ""))
+        }
+        addSection("lore", "世界书设定", loreBefore, detail: matchedTitles.isEmpty ? "无命中" : "命中 \(matchedTitles.count) 条：\(matchedTitles.joined(separator: "、"))")
+
+        let system = systemParts.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: "\n\n")
+
+        // 聊天轮次
+        var chatTurns: [ChatTurnMessage] = []
+        for msg in keptMessages {
+            let content = applyPromptRules(MessageTextSanitizer.displayText(msg.content), rules: input.textRules, depth: 0)
+            guard !content.isEmpty else { continue }
+            let display = msg.speakerName.isEmpty ? content : "【\(msg.speakerName)】\(content)"
+            chatTurns.append(ChatTurnMessage(role: msg.role.lowercased(), content: display))
+        }
+
+        // 深度注入：世界书 position=4、角色卡 depth prompt、postHistoryInstructions
+        var injections: [InjectionBlock] = world.atDepth
+        let cardDepth = card?.depthPrompt.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !cardDepth.isEmpty {
+            injections.append(InjectionBlock(content: expand(cardDepth), depth: max(0, card?.depthPromptDepth ?? 4), role: WorldEngine.roleName(card?.depthPromptRole ?? 0), name: "角色卡深度提示"))
+        }
+        let postHistory = card?.postHistoryInstructions.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !postHistory.isEmpty {
+            injections.append(InjectionBlock(content: expand(postHistory), depth: 0, role: "system", name: "角色卡后置指令"))
+        }
+        for block in injections {
+            let text = applyPromptRules(expand(block.content), rules: input.textRules, depth: block.depth)
+            guard !text.isEmpty else { continue }
+            let pos = max(0, min(chatTurns.count, chatTurns.count - max(0, block.depth)))
+            chatTurns.insert(ChatTurnMessage(role: block.role, content: text), at: pos)
+            sections.append(PromptSectionDiag(id: "inject-\(block.name)-\(sections.count)", name: block.name, chars: text.count, tokens: TokenEstimator.estimate(text), included: true, detail: "深度 \(block.depth) · \(block.role)"))
+        }
+
+        var turns: [ChatTurnMessage] = [ChatTurnMessage(role: "system", content: system)]
+        turns.append(contentsOf: chatTurns)
+
+        let droppedCount = max(0, cleanHistory.count - keptMessages.count)
+        let totalTokens = TokenEstimator.estimate(turns)
+        let diagnostics = PromptDiagnostics(
+            generatedAt: isoNowString(),
+            model: input.model,
+            estimatedTokens: totalTokens,
+            maxContextTokens: totalBudget,
+            sections: sections,
+            matchedLore: matchedTitles,
+            skippedLore: world.skipped,
+            recalledMemoryFacts: MemoryEngine.recallFacts(input.memoryBook, query: scanText, limit: 8).map { $0.content },
+            recalledHistorySnippets: recalledSnippets,
+            recalledDocuments: ragDocs.map { $0.title },
+            droppedHistory: droppedCount
+        )
+        return PromptBuilder.Result(
+            messages: turns,
+            matchedLoreTitles: matchedTitles,
+            droppedHistoryCount: droppedCount,
+            systemPromptChars: system.count,
+            diagnostics: diagnostics
+        )
+    }
+
+    static func applyPromptRules(_ text: String, rules: [TextRule], depth: Int) -> String {
+        RegexTextEngine.apply(text, rules: rules.filter { $0.runOnPrompt }, depth: depth)
+    }
+}
+
+extension PromptEngine {
+    /// 兼容旧版测试/调用的世界书匹配入口：只返回词条，不修改其它提示词结构。
+    static func matchLore(card: CharacterCard?, preset: PresetInfo?, history: [ChatMessage], scanLimit: Int = 6, charBudget: Int = .max) -> [LoreEntry] {
+        let pool = (preset?.worldEntries ?? []) + (card?.loreEntries ?? [])
+        let scan = history.suffix(max(1, scanLimit)).map { MessageTextSanitizer.displayText($0.content) }.joined(separator: "\n")
+        let budget = charBudget == .max ? 2000 : max(50, charBudget / 2)
+        return WorldEngine.resolve(entries: pool, scanText: scan, vectorQuery: scan, vectorEnabled: false, tokenBudget: budget).selected
+    }
+}
