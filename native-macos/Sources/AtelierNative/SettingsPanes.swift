@@ -38,15 +38,54 @@ struct NativeSettingsRootView: View {
 
 struct ModelSettingsPane: View {
     @EnvironmentObject var store: Store
+    @State private var keyDraft: String = ""
+    @State private var keyNotice: String? = nil
+
     var body: some View {
         Form {
-            Section("接口与当前模型（只读来自 meta.json）") {
+            Section("接口与当前模型（来自 meta.json）") {
                 LabeledContent("当前接口来源") {
                     Text(store.providerName).foregroundStyle(.secondary)
+                }
+                LabeledContent("协议") {
+                    Text(store.currentProvider?.protocolName ?? "—").foregroundStyle(.secondary)
+                }
+                LabeledContent("Base URL") {
+                    Text(store.currentProvider?.baseURL ?? "—")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
                 }
                 LabeledContent("当前激活模型") {
                     Text(store.activeModel.isEmpty ? "未配置" : store.activeModel).foregroundStyle(.secondary)
                 }
+                LabeledContent("上下文预算") {
+                    Text("\(store.contextLength) tokens（近似）").foregroundStyle(.secondary)
+                }
+            }
+            Section("对话 API Key（原生样品专属）") {
+                SecureField("粘贴 API Key（不写入仓库或 meta.json）", text: $keyDraft)
+                    .textFieldStyle(.roundedBorder)
+                HStack(spacing: 10) {
+                    Button("保存到样品钥匙串") {
+                        if store.saveAPIKey(keyDraft) {
+                            keyNotice = "已保存到本机钥匙串（service: com.atelier.native-sample）"
+                            keyDraft = ""
+                        } else {
+                            keyNotice = "保存失败：请确认 Key 非空且钥匙串可访问"
+                        }
+                    }
+                    .disabled(keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if let keyNotice {
+                        Text(keyNotice)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text("发送时优先读取环境变量 ATELIER_API_KEY，其次读取样品专属钥匙串。正式版 Atelier 的 com.atelier.mac 钥匙串条目不会被读取、修改或删除。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             Section("已配置模型") {
                 ForEach(store.models, id: \.self) { m in
@@ -59,10 +98,18 @@ struct ModelSettingsPane: View {
                     }
                 }
             }
-            Section("安全边界") {
-                Text("API Key 保存在 macOS 钥匙串中，原生样品不读取、不上传、不写入钥匙串；未接入对话引擎，因此不提供可编辑的模型切换。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            Section("采样（来自当前会话预设）") {
+                LabeledContent("温度") {
+                    Text(String(format: "%.2f", store.currentPreset?.temperature ?? 0.85)).foregroundStyle(.secondary)
+                }
+                LabeledContent("top_p") {
+                    Text(String(format: "%.2f", store.currentPreset?.topP ?? 0.95)).foregroundStyle(.secondary)
+                }
+                if let preset = store.currentPreset {
+                    LabeledContent("预设") {
+                        Text(preset.name).foregroundStyle(.secondary)
+                    }
+                }
             }
         }
         .formStyle(.grouped)
@@ -78,7 +125,7 @@ struct PromptSettingsPane: View {
             ?? store.presets.first(where: { $0.id == store.activePresetId })
             ?? store.presets.first
         Form {
-            Section("查看预设（只读）") {
+            Section("查看预设") {
                 Picker("预设", selection: Binding(
                     get: { current?.id ?? "" },
                     set: { inspectPresetId = $0 }
@@ -99,10 +146,15 @@ struct PromptSettingsPane: View {
                             Text("全局默认预设").foregroundStyle(.secondary)
                         }
                     }
+                    if !current.worldEntries.isEmpty {
+                        LabeledContent("预设世界书") {
+                            Text("\(current.worldEntries.count) 条").foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
             if let current {
-                Section("系统提示词（只读预览）") {
+                Section("系统提示词") {
                     ScrollView {
                         Text(current.systemPrompt.isEmpty ? "该预设未填写自定义系统提示词。" : current.systemPrompt)
                             .font(.callout)
@@ -119,8 +171,8 @@ struct PromptSettingsPane: View {
                     }
                 }
             }
-            Section("说明") {
-                Text("会话实际使用的预设来自会话存档，可在右栏「本局设置」查看；此处仅用于只读浏览预设内容。")
+            Section("提示词组装说明") {
+                Text("原生样品发送消息时会组装：预设系统提示词 + 角色卡描述/性格/场景 + 玩家人格 + 命中的预设/角色世界书词条 + 作者注 + 最近上下文；{{char}} / {{user}} 等基础宏会被展开。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -238,7 +290,7 @@ struct DataSettingsPane: View {
     @EnvironmentObject var store: Store
     var body: some View {
         Form {
-            Section("本地数据（只读浏览）") {
+            Section("本地数据（会话分片）") {
                 LabeledContent("数据目录") {
                     Text("~/Library/Application Support/com.atelier.mac")
                         .font(.caption)
@@ -252,7 +304,7 @@ struct DataSettingsPane: View {
                     Button("重新读取磁盘分片") { store.reloadFromDisk() }
                 }
                 .buttonStyle(.bordered)
-                Text("原生界面仅读取本目录，不会执行 save_shard / delete_shard，也不会修改或删除你的存档。")
+                Text("发送消息后，原生样品会把当前会话写回 sessions/<角色>.json 的 current 分片（原子写入，保留未知字段）；归档会话与人物卡分片保持只读。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -261,6 +313,7 @@ struct DataSettingsPane: View {
                 LabeledContent("会话") { Text("\(store.sessions.count) 个").foregroundStyle(.secondary) }
                 LabeledContent("预设") { Text("\(store.presets.count) 个").foregroundStyle(.secondary) }
                 LabeledContent("已配置模型") { Text("\(store.models.count) 个").foregroundStyle(.secondary) }
+                LabeledContent("快捷短语 / 指令") { Text("\(store.quickPhrases.count) / \(store.runnableQuickCommands.count)").foregroundStyle(.secondary) }
             }
         }
         .formStyle(.grouped)

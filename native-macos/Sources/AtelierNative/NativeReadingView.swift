@@ -14,7 +14,6 @@ enum ReaderTextViewRegistry {
         item.tag = Int(NSTextFinder.Action.showFindInterface.rawValue)
         NSApp.sendAction(NSSelectorFromString("performFindPanelAction:"), to: nil, from: item)
         if let sv = tv.enclosingScrollView {
-            // 触发滚动视图布局，确保内联查找条出现
             sv.layoutSubtreeIfNeeded()
         }
     }
@@ -28,6 +27,8 @@ struct NativeReadingView: NSViewRepresentable {
     let fontSize: Double
     let useSerifFont: Bool
     let accentColor: NSColor
+    let isGenerating: Bool
+    let streamingText: String
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -80,14 +81,41 @@ struct NativeReadingView: NSViewRepresentable {
     final class Coordinator {
         weak var textView: NSTextView?
         private var lastSignature: String = ""
+        private var previousSessionKey: String = ""
+        private var previousCount: Int = 0
+        private var previousLastId: String = ""
+        private var previousVersionIndex: Int = 0
 
         func renderIfNeeded(textView tv: NSTextView, _ view: NativeReadingView) {
-            let lastId = view.messages.last?.id ?? ""
-            let sig = "\(view.sessionKey)|\(view.messages.count)|\(lastId)|\(Int(view.fontSize*10))|\(view.useSerifFont)|\(view.character?.name ?? "")|\(view.accentColor.description)|\(tv.backgroundColor == NSColor.textBackgroundColor ? 1 : 0)"
+            let last = view.messages.last
+            let partSession = view.sessionKey
+            let partCount = String(view.messages.count)
+            let partLastId = last?.id ?? ""
+            let partLastHash = String(last?.content.hashValue ?? 0)
+            let partLastVersion = String(last?.versionIndex ?? 0)
+            let partFont = String(Int(view.fontSize * 10))
+            let partSerif = view.useSerifFont ? "serif1" : "serif0"
+            let partChar = view.character?.name ?? ""
+            let partAccent = view.accentColor.description
+            let partGen = view.isGenerating ? "g1" : "g0"
+            let partStream = String(view.streamingText.hashValue)
+            let partBg = tv.backgroundColor == NSColor.textBackgroundColor ? "bg1" : "bg0"
+            let sig = [partSession, partCount, partLastId, partLastHash, partLastVersion, partFont, partSerif, partChar, partAccent, partGen, partStream, partBg].joined(separator: "|")
             guard sig != lastSignature else { return }
-            let isSameSession = lastSignature.hasPrefix("\(view.sessionKey)|") && !lastSignature.isEmpty
+            let isSameSession = previousSessionKey == view.sessionKey && !previousSessionKey.isEmpty
+            let wasGenerating = lastSignature.contains("|g1|")
             let previousOffset = tv.enclosingScrollView?.contentView.bounds.origin.y ?? 0
+            let shouldStickBottom = !isSameSession
+                || view.isGenerating
+                || wasGenerating
+                || view.messages.count > previousCount
+                || (last?.id ?? "") != previousLastId
+                || (last?.versionIndex ?? 0) != previousVersionIndex
             lastSignature = sig
+            previousSessionKey = view.sessionKey
+            previousCount = view.messages.count
+            previousLastId = last?.id ?? ""
+            previousVersionIndex = last?.versionIndex ?? 0
 
             let attr = NSMutableAttributedString()
             let bodyFont: NSFont = view.useSerifFont
@@ -98,11 +126,11 @@ struct NativeReadingView: NSViewRepresentable {
             let secondary = NSColor.secondaryLabelColor
             let tertiary = NSColor.tertiaryLabelColor
 
-            if view.messages.isEmpty {
+            if view.messages.isEmpty && !view.isGenerating {
                 let emptyStyle = NSMutableParagraphStyle()
                 emptyStyle.alignment = .center
                 attr.append(NSAttributedString(string: "\n\n\n", attributes: [.font: bodyFont]))
-                attr.append(NSAttributedString(string: "开始你们的故事\n\n当前为只读浏览，暂无可显示的对话内容。\n", attributes: [
+                attr.append(NSAttributedString(string: "开始你们的故事\n\n在下方输入第一句话，或先载入人物卡的开场白。\n", attributes: [
                     .font: NSFont.systemFont(ofSize: view.fontSize + 1),
                     .foregroundColor: secondary,
                     .paragraphStyle: emptyStyle
@@ -111,9 +139,10 @@ struct NativeReadingView: NSViewRepresentable {
                 for (idx, msg) in view.messages.enumerated() {
                     let isUser = msg.role == "user"
                     let speaker = isUser ? view.personaName : (view.character?.name ?? "角色")
-                    let metaParts: [String] = [
-                        formattedDate(msg.createdAt, style: .full)
-                    ]
+                    var metaParts: [String] = [formattedDate(msg.createdAt, style: .full)]
+                    if !isUser && msg.versionCount > 1 {
+                        metaParts.append("版本 \(msg.versionIndex + 1)/\(msg.versionCount)")
+                    }
                     attr.append(NSAttributedString(string: speaker + "\n", attributes: [
                         .font: speakerFont,
                         .foregroundColor: isUser ? NSColor.labelColor : view.accentColor
@@ -146,7 +175,7 @@ struct NativeReadingView: NSViewRepresentable {
                         }
                     }
 
-                    if idx < view.messages.count - 1 {
+                    if idx < view.messages.count - 1 || view.isGenerating {
                         let sep = NSMutableParagraphStyle()
                         sep.paragraphSpacingBefore = 10
                         sep.paragraphSpacing = 14
@@ -156,6 +185,28 @@ struct NativeReadingView: NSViewRepresentable {
                             .paragraphStyle: sep
                         ]))
                     }
+                }
+
+                if view.isGenerating {
+                    let speaker = view.character?.name ?? "角色"
+                    attr.append(NSAttributedString(string: speaker + "\n", attributes: [
+                        .font: speakerFont,
+                        .foregroundColor: view.accentColor
+                    ]))
+                    attr.append(NSAttributedString(string: "正在生成…\n", attributes: [
+                        .font: metaFont,
+                        .foregroundColor: tertiary
+                    ]))
+                    let style = NSMutableParagraphStyle()
+                    style.lineSpacing = 5.5
+                    style.paragraphSpacing = 12
+                    style.lineBreakMode = .byWordWrapping
+                    let live = view.streamingText.isEmpty ? "…" : view.streamingText + "▍"
+                    attr.append(NSAttributedString(string: live + "\n", attributes: [
+                        .font: bodyFont,
+                        .foregroundColor: NSColor.labelColor,
+                        .paragraphStyle: style
+                    ]))
                 }
             }
 
@@ -168,15 +219,14 @@ struct NativeReadingView: NSViewRepresentable {
                 guard let scroll = tv.enclosingScrollView else { return }
                 self.fitFrame(textView: tv)
                 scroll.layoutSubtreeIfNeeded()
-                if !isSameSession {
-                    // 切换会话时停在正文开头；同一会话内（字号/字体变化）保持阅读位置
-                    scroll.contentView.scroll(to: NSPoint(x: 0, y: 0))
-                    scroll.reflectScrolledClipView(scroll.contentView)
-                } else {
-                    self.fitFrame(textView: tv)
+                if shouldStickBottom && (!view.messages.isEmpty || view.isGenerating) {
+                    tv.scrollToEndOfDocument(nil)
+                } else if isSameSession {
                     scroll.contentView.scroll(to: NSPoint(x: 0, y: previousOffset))
-                    scroll.reflectScrolledClipView(scroll.contentView)
+                } else {
+                    tv.scrollToBeginningOfDocument(nil)
                 }
+                scroll.reflectScrolledClipView(scroll.contentView)
             }
         }
 

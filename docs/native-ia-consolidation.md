@@ -95,3 +95,48 @@ DSH 的整洁不是因为它功能少，而是因为它严格执行了三条**�
 | 设置窗口「生成」「语音与配图」两页（已在前一次审计删除） | 无下游的假参数页 |
 | 模型/预设可编辑选择器 | 无推理消费；改为只读展示，本局设置读取会话存档里的真实预设 |
 | 左栏「原生样品」标签、「管理」按钮、卡片右键「打开当前会话」、开场白「预览」按钮、「新开游玩」误导入口 | 冗余或误导；「开始游玩」改为如实的「打开会话」，无会话时禁用 |
+
+## 七、恢复对话聊天与对照 SillyTavern / dsh-tavern 的迭代
+
+第六节把原生样品收得过于干净，连输入框与对话入口一并删除；用户明确反馈「删错了，把对话聊天重新加上」。本轮重新梳理了 `source/` 下的 Tauri 正式版（v0.7.0）、原生样品 `native-macos/`，以及本机参考项目 `/Users/lew/SillyTavern`（HEAD `591f1ebe6`，v1.20.0）与 `/Users/lew/.dsh/apps/dsh-tavern`（`dsh-profile-tavern` v3.7.0），把「只读浏览」升级为可真实对话的原生链路。
+
+### 7.1 从参考项目吸收的做法
+
+| 参考点 | 来源 | 本样品落地 |
+|---|---|---|
+| 回复多版本（swipe） | SillyTavern `alternatives` / `alternativeIndex` | `ChatMessage` 增加 `alternatives` / `alternativeIndex`，`重新生成` 追加版本，`‹ n/m ›` 切换并原子写回；与 Tauri 会话字段兼容 |
+| 开场白 | SillyTavern `first_mes` / `alternate_greetings` | 空会话可「载入默认开场白」；人物卡详情的每条开场白在空会话下提供「用此开场白开始」 |
+| 世界书关键词触发 | SillyTavern World Info（keys / constant / budget） | `PromptBuilder.triggeredLore` 扫描最近 6 条消息，命中关键词或常驻词条进入系统提示词；常驻优先，按上下文 35%（上限 6000 字）装填，避免 117 条全量撑爆上下文 |
+| 宏与作者注 | SillyTavern `{{char}}` / `{{user}}`、`authorNote` | 宏在系统提示词/角色设定/世界书/作者注中展开；修复 `authorNote` 对象解析（之前只读 string 导致显示为空） |
+| 上下文透明（「酒馆状态」） | dsh-tavern MVU / 本局状态 | 右栏「酒馆状态」新增「上一轮提示词」卡：模型、送入消息数与系统提示词字数、命中世界书条数与标题、上下文裁剪条数 |
+| 快捷指令 | Atelier `library.json` | 恢复 `+` 菜单的真实数据消费：快捷短语插入草稿；`direct` / `fill` / `rewrite` 指令可用；`script` 模式不展示（未移植 STScript，不放假入口） |
+| 流式与停止 | Tauri `chat_stream` / DSH 流式 | 原生 `URLSession.bytes` 流式消费 OpenAI 兼容 SSE；停止保留已生成部分；失败时保留草稿/已生成内容并在 Banner 给出原因 |
+
+### 7.2 本轮代码改动
+
+- 新增 `native-macos/Sources/AtelierNative/ChatEngine.swift`：纯逻辑 `PromptBuilder`（宏展开、世界书触发与预算、角色/玩家人格/作者注/历史裁剪），`ChatEngine` 流式客户端（OpenAI 兼容已验证；Ollama `/api/chat`、Anthropic `/messages` 基础适配未真机联调），以及可自检的 SSE 解析函数。
+- `Models.swift`：`ChatMessage` 增加多版本字段与版本计算；`SessionItem.key` 稳定键；`QuickPhrase` / `QuickCommand` / `ProviderConfig` / `PromptSummary`；解析 `PresetInfo.worldEntries` 与 `authorNote` 对象。
+- `DataStore.swift`：真实对话状态（`draftText / isGenerating / streamingText / promptSummary`）、`sendMessage / regenerateLast / switchAlternative / copyLastAssistant / stopGenerating / seedGreeting / saveAPIKey`；原子写回当前会话 `current` 分片并保留未知消息字段；归档会话只读；`NativeKeychain` 使用独立 service `com.atelier.native-sample`，不触碰正式版 `com.atelier.mac` 钥匙串；自检从 10 项扩到 17 项。
+- `MainContentView.swift`：恢复 `ComposerFooter`（消息操作栏 + TextEditor + `+` 快捷菜单 + 发送/停止按钮），空状态恢复「载入默认开场白」，底部状态条改为「原生对话 · 会话分片随消息更新」。
+- `NativeReadingView.swift`：渲染流式临时回复与「正在生成…」、消息版本角标；新消息/生成/切换版本/切换会话自动滚动到底部（改用 `scrollToEndOfDocument`）。
+- `SettingsPanes.swift`：模型与 API 页增加 API Key SecureField + 保存到样品钥匙串；提示词页展示预设世界书条数；数据页说明会话写回范围。
+- `InspectorPanelView.swift`：右栏新增上一轮提示词摘要、开场白快捷开始、会话写入状态。
+- `SidebarView.swift`：会话行显示标题 / 末条预览 / 消息数。
+- `AtelierNativeApp.swift`：去掉写死的窗口副标题，使「消息数 · 生成状态」副标题生效；重读菜单去掉「（只读）」。
+- `scripts/build_app.sh`：自检说明更新，Info.plist 增加 `NSAllowsLocalNetworking` 以便本机模拟接口联调。
+
+### 7.3 真机端到端验证（临时数据副本 + 本地模拟 OpenAI 服务）
+
+- 自检：`SELF-TEST PASSED (17/17)`。
+- 启动方式：`ATELIER_DATA_DIR=/tmp/atelier_native_e2e/data ATELIER_API_KEY=test-key`，副本 `meta.json` 的 `baseUrl` 指向 `http://127.0.0.1:8765/v1`，模拟服务逐字 SSE 返回。
+- 发送消息：界面出现「正在回复…」与 `停止生成`，流式结束后用户消息与角色回复写入副本会话；请求体确认 `Authorization: Bearer test-key`、`model` 取会话记录模型、`messages` = `[system, 开场白 assistant, user]`；系统提示词 6,126 字（世界书预算生效前曾达 51,767 字/16+ 词条，已修正），右栏显示「命中世界书 9 条」、作者注已进入系统提示词。
+- 重新生成：会话最后一条 assistant 写入 `alternatives`（2 项）与 `alternativeIndex=1`，界面出现 `‹ 2/2 ›` 与「版本 2/2」；点击左箭头后写回 `alternativeIndex=0`、界面变为「版本 1/2」。
+- 停止生成：发送 `SLOW ...` 消息后点击 `停止生成`（或 `⌘.`），已生成的部分回复落盘、界面显示「已停止生成，已保留已生成内容。」。
+- 空会话：选择「母上攻略」显示「开始你们的故事 / 载入默认开场白 / 查看人物卡详情」，点击「载入默认开场白」写入 1 条 assistant 并提示「已载入开场白，可以开始对话了。」。
+- 设置窗口：`⌘,` 打开「模型与 API」，可见接口来源、协议、Base URL、激活模型、对话 API Key 输入框与「保存到样品钥匙串」；本轮端到端验证走 `ATELIER_API_KEY`，未实际写入钥匙串条目。
+- 数据安全：真实用户目录 `~/Library/Application Support/com.atelier.mac/{shards,media}` 共 11 个文件在全部测试前后 SHA-256 对比完全一致；未读写正式版钥匙串。Tauri 产物与 v0.7.0 未受影响。
+
+### 7.4 仍未桥接（下一步方向）
+
+当前样品已把「聊天」做成真实可用的一环，但相对 Tauri 正式版仍有明确差距，不放假入口：
+MVU 后台结算与事件回执、剧情罗盘/故事导演/AI 检定骰子联动、候选分支重写、记忆簿/RAG、改卡与体检、TTS/AI 配图写回、STScript 指令、正则脚本、多会话新建/分支管理、完整 `save_shard` 并发锁与外部 mtime 冲突检测，以及 Ollama/Anthropic 的真机联调。推荐下一步仍按路线 B1 接入本地 Rust/TS 引擎桥，由 `atelier-core` 统一提示词与 MVU 结算。

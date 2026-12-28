@@ -37,18 +37,46 @@ struct CharacterCard: Identifiable, Hashable {
 struct ChatMessage: Identifiable, Hashable {
     let id: String
     let role: String
-    let content: String
+    var content: String
     let createdAt: String
     let imageURLs: [URL]
+    /// 多版本回复（与 Tauri 侧 alternatives / alternativeIndex 字段一致，对齐 SillyTavern swipes）
+    var alternatives: [String]
+    var alternativeIndex: Int
+
+    init(
+        id: String,
+        role: String,
+        content: String,
+        createdAt: String,
+        imageURLs: [URL] = [],
+        alternatives: [String] = [],
+        alternativeIndex: Int = 0
+    ) {
+        self.id = id
+        self.role = role
+        self.content = content
+        self.createdAt = createdAt
+        self.imageURLs = imageURLs
+        self.alternatives = alternatives
+        self.alternativeIndex = alternativeIndex
+    }
+
+    var versionCount: Int { max(alternatives.count, 1) }
+
+    var versionIndex: Int {
+        guard !alternatives.isEmpty else { return 0 }
+        return min(max(alternativeIndex, 0), alternatives.count - 1)
+    }
 }
 
 struct SessionItem: Identifiable, Hashable {
     let id: String
     let characterId: String
-    let title: String
+    var title: String
     let createdAt: String
-    let updatedAt: String
-    let messages: [ChatMessage]
+    var updatedAt: String
+    var messages: [ChatMessage]
     let isArchived: Bool
     let mvuStatData: [String: Any]
     let modelId: String
@@ -81,12 +109,59 @@ struct SessionItem: Identifiable, Hashable {
     }
 }
 
+extension SessionItem {
+    /// 会话在当前角色分片内的稳定键：characterId + 会话 id + 归档标记
+    var key: String { "\(characterId):\(id)\(isArchived ? ":archived" : "")" }
+}
+
 struct PresetInfo: Identifiable, Hashable {
     let id: String
     let name: String
     let temperature: Double
+    let topP: Double
     let systemPrompt: String
     let authorNote: String
+    let worldEntries: [LoreEntry]
+}
+
+struct ProviderConfig: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let protocolName: String
+    let baseURL: String
+    let models: [String]
+}
+
+struct QuickPhrase: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let text: String
+}
+
+struct QuickCommand: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let mode: String
+    let text: String
+    let prompt: String
+    let rewrite: Bool
+    let keepPrompt: Bool
+    let temporary: Bool
+}
+
+/// 一轮对话送入模型的消息（纯值，便于自检与 SSE 区分层测试）
+struct ChatTurnMessage: Codable, Equatable {
+    let role: String
+    let content: String
+}
+
+struct PromptSummary: Equatable {
+    let messageCount: Int
+    let systemPromptChars: Int
+    let matchedLoreTitles: [String]
+    let droppedHistoryCount: Int
+    let model: String
+    let generatedAt: String
 }
 
 enum FormattingHelpers {
@@ -95,6 +170,10 @@ enum FormattingHelpers {
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return f
     }()
+
+    static func nowISO() -> String {
+        fullFormatter.string(from: Date())
+    }
 
     static func parseDate(_ raw: String) -> Date? {
         if raw.isEmpty { return nil }
@@ -158,6 +237,13 @@ enum JSONField {
         if let d = obj as? Double { return d }
         if let n = obj as? NSNumber { return n.doubleValue }
         if let s = obj as? String, let v = Double(s) { return v }
+        return defaultValue
+    }
+
+    static func int(_ obj: Any?, default defaultValue: Int = 0) -> Int {
+        if let i = obj as? Int { return i }
+        if let n = obj as? NSNumber { return n.intValue }
+        if let s = obj as? String, let v = Int(s) { return v }
         return defaultValue
     }
 }

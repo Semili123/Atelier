@@ -13,7 +13,7 @@ swift build -c release
 
 # 先跑数据解析与只读安全自检，不启动 GUI
 if [[ "${SKIP_SELF_TEST:-0}" != "1" ]]; then
-  echo "==> self-test (read-only data checks)"
+  echo "==> self-test (data checks + prompt/SSE unit checks)"
   "$BIN_DIR/AtelierNative" --self-test
 fi
 
@@ -58,11 +58,16 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <string>NSApplication</string>
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.entertainment</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
 </dict>
 </plist>
 PLIST
 
-# ad-hoc 本地签名，不开 App Sandbox 以便只读用户数据分片
+# ad-hoc 本地签名，不开 App Sandbox 以便读取/原子写回用户会话分片
 codesign --force --deep --sign - --identifier com.atelier.native-sample "$APP" >/dev/null 2>&1 || codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 

@@ -73,7 +73,7 @@ struct AtelierNativeApp: App {
 
                 Divider()
 
-                Button("重新读取磁盘分片（只读）") { store.reloadFromDisk() }
+                Button("重新读取磁盘分片") { store.reloadFromDisk() }
                     .keyboardShortcut("r", modifiers: [.command, .option])
 
                 Button("在访达中打开数据目录") { store.openDataFolderInFinder() }
@@ -141,7 +141,6 @@ struct WindowConfigurator: NSViewRepresentable {
         DispatchQueue.main.async {
             if let window = view.window {
                 window.title = "Atelier"
-                window.subtitle = "原生样品 · AppKit/SwiftUI"
                 window.minSize = NSSize(width: 1040, height: 660)
                 window.isReleasedWhenClosed = false
             }
@@ -153,8 +152,7 @@ struct WindowConfigurator: NSViewRepresentable {
         DispatchQueue.main.async {
             if let window = nsView.window {
                 window.title = "Atelier"
-                window.subtitle = "原生样品 · AppKit/SwiftUI"
-            }
+                }
         }
     }
 }

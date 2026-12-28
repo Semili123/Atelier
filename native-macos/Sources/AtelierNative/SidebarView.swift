@@ -204,16 +204,20 @@ struct SessionRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
-                Text(session.timeLabel + " 开局")
+                Text(session.displayTitle)
                     .font(.system(size: 12.5, weight: .medium))
+                    .lineLimit(1)
                 if session.isArchived {
                     Image(systemName: "archivebox")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Text("\(session.messages.count)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
             }
-            Text("开局 · \(session.messages.count) 条消息")
+            Text(session.previewLine)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)

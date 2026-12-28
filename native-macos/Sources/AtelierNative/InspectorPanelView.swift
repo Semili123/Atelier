@@ -207,8 +207,23 @@ struct CardDetailPanel: View {
                             VStack(alignment: .leading, spacing: 10) {
                                 ForEach(Array(card.allGreetings.prefix(10).enumerated()), id: \.offset) { idx, g in
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text(idx == 0 ? "默认开场白" : "备选开场白 #\(idx)")
-                                            .font(.caption.weight(.semibold))
+                                        HStack {
+                                            Text(idx == 0 ? "默认开场白" : "备选开场白 #\(idx)")
+                                                .font(.caption.weight(.semibold))
+                                            Spacer()
+                                            if let own = store.sessionForCharacter(card), own.messages.isEmpty, !own.isArchived {
+                                                Button("用此开场白开始") {
+                                                    store.selectSession(own)
+                                                    if store.seedGreeting(g) {
+                                                        store.cardDetailId = nil
+                                                        store.mainTab = .chat
+                                                    }
+                                                }
+                                                .buttonStyle(.link)
+                                                .font(.caption)
+                                                .help("把这段开场白写入该角色的空会话，然后开始对话")
+                                            }
+                                        }
                                         Text(String(g.prefix(140)) + (g.count > 140 ? "…" : ""))
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
@@ -292,6 +307,32 @@ struct StatusContextForm: View {
                         .font(.callout)
                     }
                     .padding(.top, 2)
+                }
+            }
+
+            if let summary = store.promptSummary {
+                Section("上一轮提示词") {
+                    LabeledContent("模型") {
+                        Text(summary.model).foregroundStyle(.secondary)
+                    }
+                    LabeledContent("送入消息") {
+                        Text("\(summary.messageCount) 条（系统提示词 \(summary.systemPromptChars) 字）").foregroundStyle(.secondary)
+                    }
+                    LabeledContent("命中世界书") {
+                        Text(summary.matchedLoreTitles.isEmpty ? "无" : "\(summary.matchedLoreTitles.count) 条")
+                            .foregroundStyle(.secondary)
+                    }
+                    if !summary.matchedLoreTitles.isEmpty {
+                        Text(summary.matchedLoreTitles.prefix(6).joined(separator: "、"))
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(3)
+                    }
+                    if summary.droppedHistoryCount > 0 {
+                        LabeledContent("上下文裁剪") {
+                            Text("省略较早 \(summary.droppedHistoryCount) 条").foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
 
@@ -418,6 +459,10 @@ struct SessionSettingsForm: View {
                     }
                     LabeledContent("提供方") {
                         Text(store.providerName).foregroundStyle(.secondary)
+                    }
+                    LabeledContent("对话写入") {
+                        Text(s.isArchived ? "归档只读" : "写回当前会话分片")
+                            .foregroundStyle(.secondary)
                     }
                 }
             } else {
