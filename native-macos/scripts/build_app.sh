@@ -19,7 +19,22 @@ swift build -c release
 # 先跑数据解析与只读安全自检，不启动 GUI
 if [[ "${SKIP_SELF_TEST:-0}" != "1" ]]; then
   echo "==> self-test (data checks + prompt/SSE unit checks)"
-  "$BIN_DIR/AtelierNative" --self-test
+  # 自检在隔离副本上运行，绝不改写真实用户的 shards/ 与 Key 文件
+  SELFTEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/atelier-selftest.XXXXXX")"
+  trap 'rm -rf "$SELFTEST_DIR"' EXIT
+  REAL_DATA="${ATELIER_REAL_DATA_DIR:-$HOME/Library/Application Support/com.atelier.mac}"
+  if [[ -d "$REAL_DATA/shards" ]]; then
+    cp -R "$REAL_DATA/shards" "$SELFTEST_DIR/shards"
+  fi
+  if [[ -d "$REAL_DATA/media" ]]; then
+    cp -R "$REAL_DATA/media" "$SELFTEST_DIR/media"
+  fi
+  if [[ -f "$REAL_DATA/native-api-keys.json" ]]; then
+    cp "$REAL_DATA/native-api-keys.json" "$SELFTEST_DIR/native-api-keys.json"
+  fi
+  ATELIER_DATA_DIR="$SELFTEST_DIR" "$BIN_DIR/AtelierNative" --self-test
+  rm -rf "$SELFTEST_DIR"
+  trap - EXIT
 fi
 
 echo "==> assemble $APP"

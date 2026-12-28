@@ -28,7 +28,6 @@ struct AtelierNativeApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("选择人物卡 · 新开游玩") {
-                    store.sidebarMode = .cards
                     if let card = store.currentCharacter ?? store.characters.first {
                         store.openCardDetail(card)
                     }

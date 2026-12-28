@@ -84,7 +84,7 @@ struct CommandPaletteView: View {
             PaletteItem(id: "cmd-session", title: "打开本局设置", subtitle: "右栏 · 会话信息与预设/模型", icon: "slider.horizontal.3") {
                 self.store.cardDetailId = nil; self.store.inspectorTab = .session; self.store.showInspector = true
             },
-            PaletteItem(id: "cmd-gallery", title: "打开画廊页", subtitle: "中栏 · 立绘与画廊作品", icon: "photo.on.rectangle") {
+            PaletteItem(id: "cmd-gallery", title: "打开画廊页", subtitle: "中栏 · AI 绘画与当前会话配图", icon: "photo.on.rectangle") {
                 self.store.mainTab = .gallery
             },
             PaletteItem(id: "cmd-chat", title: "回到对话正文", subtitle: "中栏 · 阅读与输入", icon: "text.bubble") {

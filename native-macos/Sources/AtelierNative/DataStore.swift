@@ -75,7 +75,6 @@ final class Store: ObservableObject {
     @Published var loadError: String? = nil
 
     // 界面选择状态
-    @Published var sidebarMode: SidebarMode = .play
     @Published var mainTab: MainContentTab = .chat
     @Published var inspectorTab: InspectorTab = .status
     @Published var sidebarSelection: String? = nil
@@ -103,6 +102,38 @@ final class Store: ObservableObject {
     private let thinkingLevelDefaultsKey = "atelier.native.thinkingLevel"
     private let streamEnabledDefaultsKey = "atelier.native.streamEnabled"
 
+    // API 绘画 / 画廊（偏好存 UserDefaults，生成结果以 media:// 写入当前会话的独立配图消息）
+    @Published var galleryModel: String = "" {
+        didSet { if oldValue != galleryModel { UserDefaults.standard.set(galleryModel, forKey: Store.galleryModelDefaultsKey) } }
+    }
+    @Published var gallerySize: String = "1024x1024" {
+        didSet { if oldValue != gallerySize { UserDefaults.standard.set(gallerySize, forKey: Store.gallerySizeDefaultsKey) } }
+    }
+    @Published var galleryQuality: String = "默认" {
+        didSet { if oldValue != galleryQuality { UserDefaults.standard.set(galleryQuality, forKey: Store.galleryQualityDefaultsKey) } }
+    }
+    @Published var galleryStylePrompt: String = "" {
+        didSet { if oldValue != galleryStylePrompt { UserDefaults.standard.set(galleryStylePrompt, forKey: Store.galleryStyleDefaultsKey) } }
+    }
+    @Published var galleryNegativePrompt: String = "" {
+        didSet { if oldValue != galleryNegativePrompt { UserDefaults.standard.set(galleryNegativePrompt, forKey: Store.galleryNegativeDefaultsKey) } }
+    }
+    @Published var galleryAutoIllustrate: Bool = false {
+        didSet { if oldValue != galleryAutoIllustrate { UserDefaults.standard.set(galleryAutoIllustrate, forKey: Store.galleryAutoDefaultsKey) } }
+    }
+    @Published var galleryPrompt: String = ""
+    @Published var isGeneratingImage: Bool = false
+    @Published var galleryError: String? = nil
+    @Published var galleryNotice: String? = nil
+    @Published var galleryRedrawingId: String? = nil
+    private var galleryTask: Task<Void, Never>? = nil
+    private static let galleryModelDefaultsKey = "atelier.native.galleryModel"
+    private static let gallerySizeDefaultsKey = "atelier.native.gallerySize"
+    private static let galleryQualityDefaultsKey = "atelier.native.galleryQuality"
+    private static let galleryStyleDefaultsKey = "atelier.native.galleryStylePrompt"
+    private static let galleryNegativeDefaultsKey = "atelier.native.galleryNegativePrompt"
+    private static let galleryAutoDefaultsKey = "atelier.native.galleryAutoIllustrate"
+
     // 外观（仅内存）
     @Published var appearanceChoice: String = "跟随系统"
     @Published var fontSize: Double = 15
@@ -117,7 +148,7 @@ final class Store: ObservableObject {
 
     private enum GenerationTarget {
         case append
-        case regenerate
+        case regenerate(messageIndex: Int)
     }
 
     init() {
@@ -131,6 +162,14 @@ final class Store: ObservableObject {
         if UserDefaults.standard.object(forKey: streamEnabledDefaultsKey) != nil {
             streamEnabled = UserDefaults.standard.bool(forKey: streamEnabledDefaultsKey)
         }
+        galleryModel = UserDefaults.standard.string(forKey: Store.galleryModelDefaultsKey) ?? ""
+        let savedSize = UserDefaults.standard.string(forKey: Store.gallerySizeDefaultsKey) ?? "1024x1024"
+        gallerySize = GalleryEngine.sizes.contains(savedSize) ? savedSize : "1024x1024"
+        let savedQuality = UserDefaults.standard.string(forKey: Store.galleryQualityDefaultsKey) ?? "默认"
+        galleryQuality = GalleryEngine.qualities.contains(savedQuality) ? savedQuality : "默认"
+        galleryStylePrompt = UserDefaults.standard.string(forKey: Store.galleryStyleDefaultsKey) ?? ""
+        galleryNegativePrompt = UserDefaults.standard.string(forKey: Store.galleryNegativeDefaultsKey) ?? ""
+        galleryAutoIllustrate = UserDefaults.standard.bool(forKey: Store.galleryAutoDefaultsKey)
         loadFromDisk()
     }
 
@@ -358,6 +397,7 @@ final class Store: ObservableObject {
                 }
                 sidebarSelection = selectedSessionKey.map { "sess:\($0)" }
             }
+            ensureGalleryModelSelection()
         } catch {
             loadError = error.localizedDescription
         }
@@ -371,11 +411,23 @@ final class Store: ObservableObject {
         for m in JSONField.list(s["messages"]) {
             guard let md = m as? [String: Any] else { continue }
             var imgs: [URL] = []
-            for (_, val) in md {
-                if let str = val as? String, str.hasPrefix("media://"), let u = resolveMediaURL(str), !imgs.contains(u) {
-                    imgs.append(u)
+            var refs: [String] = []
+            for raw in JSONField.list(md["images"]) {
+                let str = JSONField.string(raw)
+                guard !str.isEmpty else { continue }
+                if str.hasPrefix("media://") || str.hasPrefix("file://") {
+                    if !refs.contains(str) { refs.append(str) }
+                    if let u = resolveMediaURL(str), !imgs.contains(u) { imgs.append(u) }
                 }
             }
+            let metaDict = JSONField.dict(md["imageMeta"])
+            let meta: MessageImageMeta? = metaDict.isEmpty ? nil : MessageImageMeta(
+                prompt: JSONField.string(metaDict["prompt"]),
+                model: JSONField.string(metaDict["model"]),
+                size: JSONField.string(metaDict["size"]),
+                negativePrompt: JSONField.string(metaDict["negativePrompt"]),
+                caption: JSONField.string(metaDict["caption"], default: "剧情配图")
+            )
             let alts = JSONField.list(md["alternatives"]).map { JSONField.string($0) }
             let idx = JSONField.int(md["alternativeIndex"], default: 0)
             msgs.append(ChatMessage(
@@ -384,6 +436,9 @@ final class Store: ObservableObject {
                 content: JSONField.string(md["content"]),
                 createdAt: JSONField.string(md["createdAt"], default: created),
                 imageURLs: imgs,
+                imageRefs: refs,
+                imageMeta: meta,
+                excludeFromContext: JSONField.bool(md["excludeFromContext"]),
                 alternatives: alts,
                 alternativeIndex: idx
             ))
@@ -483,7 +538,7 @@ final class Store: ObservableObject {
             return false
         }
         if activeProviderId != providerId {
-            guard setActiveProvider(providerId) else { return false }
+            guard setActiveProvider(providerId, announce: false) else { return false }
         }
         setModelForCurrentSession(model)
         return true
@@ -499,7 +554,8 @@ final class Store: ObservableObject {
             mutateSession(key: session.key) { $0.modelId = previous }
             return
         }
-        statusBanner = "当前会话模型已切换为 \(target)"
+        // 换模型是无感操作：不在对话栏弹提示，同时清掉之前遗留的旧横幅，仅让模型胶囊与菜单勾选即时更新。
+        statusBanner = nil
     }
 
     func setThinkingLevel(_ level: ThinkingLevel) {
@@ -524,11 +580,12 @@ final class Store: ObservableObject {
     }
 
     var lastAssistantMessage: ChatMessage? {
-        currentSession?.messages.last(where: { $0.role == "assistant" })
+        let list = currentSession?.messages ?? []
+        return list.last(where: { $0.role == "assistant" && !$0.excludeFromContext && !$0.content.isEmpty })
     }
 
     var isLastMessageAssistant: Bool {
-        currentSession?.messages.last?.role == "assistant"
+        currentSession?.messages.last(where: { !$0.excludeFromContext })?.role == "assistant"
     }
 
     func sessionForCharacter(_ card: CharacterCard) -> SessionItem? {
@@ -687,7 +744,7 @@ final class Store: ObservableObject {
     }
 
     @discardableResult
-    func setActiveProvider(_ providerId: String) -> Bool {
+    func setActiveProvider(_ providerId: String, announce: Bool = true) -> Bool {
         guard let p = providers.first(where: { $0.id == providerId }) else { return false }
         guard p.id != activeProviderId else { return true }
         let newModel = p.visibleModels.first ?? p.models.first ?? activeModel
@@ -697,7 +754,7 @@ final class Store: ObservableObject {
         providerName = p.name
         rebuildModels()
         applyActiveProviderModelToCurrentSession(p)
-        statusBanner = "当前 API 通道已切换为 \(p.name)"
+        if announce { statusBanner = "当前 API 通道已切换为 \(p.name)" }
         return true
     }
 
@@ -840,14 +897,14 @@ final class Store: ObservableObject {
             statusBanner = "归档会话只读，无法重新生成。"
             return
         }
-        guard session.messages.last?.role == "assistant" else {
+        guard let assistantIndex = session.messages.lastIndex(where: { $0.role == "assistant" && !$0.excludeFromContext }) else {
             statusBanner = "最后一条不是角色回复，无法重新生成。"
             return
         }
         guard let character = currentCharacter else { return }
         guard let (provider, model, key) = validateProviderAndKey() else { return }
 
-        let history = Array(session.messages.dropLast())
+        let history = session.messages.enumerated().filter { $0.offset != assistantIndex }.map { $0.element }
         let built = PromptBuilder.build(
             card: character,
             preset: currentPreset,
@@ -858,7 +915,7 @@ final class Store: ObservableObject {
         )
         beginGeneration(
             sessionKey: session.key,
-            target: .regenerate,
+            target: .regenerate(messageIndex: assistantIndex),
             prompt: built,
             provider: provider,
             model: model,
@@ -1007,26 +1064,32 @@ final class Store: ObservableObject {
         }
         let now = FormattingHelpers.nowISO()
         var didApply = false
+        var generatedMessageId: String?
         mutateSession(key: sessionKey) { s in
             guard !s.isArchived else { return }
             switch target {
             case .append:
+                let newId = "msg-\(UUID().uuidString.lowercased())"
                 s.messages.append(ChatMessage(
-                    id: "msg-\(UUID().uuidString.lowercased())",
+                    id: newId,
                     role: "assistant",
                     content: cleaned,
                     createdAt: now
                 ))
+                generatedMessageId = newId
                 didApply = true
-            case .regenerate:
-                guard let idx = s.messages.indices.last, s.messages[idx].role == "assistant" else { return }
-                var targetMsg = s.messages[idx]
+            case .regenerate(let messageIndex):
+                guard s.messages.indices.contains(messageIndex),
+                      s.messages[messageIndex].role == "assistant",
+                      !s.messages[messageIndex].excludeFromContext else { return }
+                var targetMsg = s.messages[messageIndex]
                 var alts = targetMsg.alternatives.isEmpty ? [targetMsg.content] : targetMsg.alternatives
                 alts.append(cleaned)
                 targetMsg.alternatives = alts
                 targetMsg.alternativeIndex = alts.count - 1
                 targetMsg.content = cleaned
-                s.messages[idx] = targetMsg
+                s.messages[messageIndex] = targetMsg
+                generatedMessageId = targetMsg.id
                 didApply = true
             }
             s.updatedAt = now
@@ -1035,11 +1098,16 @@ final class Store: ObservableObject {
         _ = persistSession(key: sessionKey)
         if stopped {
             statusBanner = "已停止生成，已保留已生成内容。"
-        }
+        } else if galleryAutoIllustrate, let anchorId = generatedMessageId {
+            Task { [weak self] in
+                await self?.generateGalleryImage(auto: true, anchorMessageId: anchorId)
             }
+        }
+    }
 
     func switchAlternative(step: Int) {
-        guard !isGenerating, let s = currentSession, !s.isArchived, let idx = s.messages.indices.last else { return }
+        guard !isGenerating, let s = currentSession, !s.isArchived,
+              let idx = s.messages.lastIndex(where: { $0.role == "assistant" && !$0.excludeFromContext }) else { return }
         var msg = s.messages[idx]
         guard msg.role == "assistant", msg.alternatives.count > 1 else { return }
         let next = min(max(msg.versionIndex + step, 0), msg.alternatives.count - 1)
@@ -1108,6 +1176,17 @@ final class Store: ObservableObject {
             d["role"] = msg.role
             d["content"] = msg.content
             if d["createdAt"] == nil { d["createdAt"] = msg.createdAt }
+            if !msg.imageRefs.isEmpty { d["images"] = msg.imageRefs }
+            if let meta = msg.imageMeta {
+                d["imageMeta"] = [
+                    "prompt": meta.prompt,
+                    "model": meta.model,
+                    "size": meta.size,
+                    "negativePrompt": meta.negativePrompt,
+                    "caption": meta.caption
+                ]
+            }
+            if msg.excludeFromContext { d["excludeFromContext"] = true }
             if msg.role == "assistant" {
                 if msg.alternatives.isEmpty {
                     d.removeValue(forKey: "alternatives")
@@ -1133,6 +1212,237 @@ final class Store: ObservableObject {
             statusBanner = "存档写入失败（\(error.localizedDescription)），本次消息仍保留在内存中。"
             return false
         }
+    }
+
+    // MARK: - API 绘画与画廊
+
+    var galleryModelChoices: [(provider: ProviderConfig, models: [String])] {
+        providers.map { (provider: $0, models: $0.models) }.filter { !$0.models.isEmpty }
+    }
+
+    var suggestedImageModel: String {
+        let all = providers.flatMap { $0.models }
+        if let img = all.first(where: { GalleryEngine.isImageModel($0) }) { return img }
+        if !currentModelForSession.isEmpty, models.contains(currentModelForSession) { return currentModelForSession }
+        return all.first ?? models.first ?? ""
+    }
+
+    func ensureGalleryModelSelection() {
+        if !galleryModel.isEmpty, models.contains(galleryModel) { return }
+        let suggestion = suggestedImageModel
+        if galleryModel != suggestion { galleryModel = suggestion }
+    }
+
+    func selectGalleryModel(_ model: String) {
+        if galleryModel != model { galleryModel = model }
+    }
+
+    private func plannerModelChoice() -> String {
+        let all = providers.flatMap { $0.models }
+        if let chat = all.first(where: { !GalleryEngine.isImageModel($0) }) { return chat }
+        return currentModelForSession.isEmpty ? (all.first ?? "") : currentModelForSession
+    }
+
+    /// 供界面调用：启动后台配图任务，支持在绘制过程中取消。
+    func startGalleryGeneration(
+        auto: Bool = false,
+        anchorMessageId: String? = nil,
+        reusePrompt: String? = nil,
+        replaceMessageId: String? = nil
+    ) {
+        guard galleryTask == nil, !isGeneratingImage else {
+            if !auto { galleryNotice = "当前已有配图正在绘制，可先点击「停止绘制」。" }
+            return
+        }
+        galleryTask = Task { [weak self] in
+            await self?.generateGalleryImage(auto: auto, anchorMessageId: anchorMessageId, reusePrompt: reusePrompt, replaceMessageId: replaceMessageId)
+            self?.galleryTask = nil
+        }
+    }
+
+    func cancelGalleryGeneration() {
+        guard let task = galleryTask else { return }
+        task.cancel()
+        galleryTask = nil
+        galleryNotice = "正在取消绘制…"
+    }
+
+    /// 生成一张 API 配图：写入 media/<file>，并在当前会话追加 excludeFromContext 的独立配图消息（或原地重绘指定配图）。
+    func generateGalleryImage(
+        auto: Bool = false,
+        anchorMessageId: String? = nil,
+        reusePrompt: String? = nil,
+        replaceMessageId: String? = nil
+    ) async {
+        guard !isGeneratingImage else {
+            if !auto { galleryNotice = "当前已有配图正在绘制，请稍候…" }
+            return
+        }
+        guard let session = currentSession, !session.isArchived else {
+            if !auto { galleryError = "请选择一个进行中的会话再生成配图。" }
+            return
+        }
+        ensureGalleryModelSelection()
+        let modelName = galleryModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !modelName.isEmpty, let provider = providers.first(where: { $0.models.contains(modelName) }) ?? providerForModel(modelName) else {
+            if !auto { galleryError = "请先在设置 → 模型与 API 添加可用的生图模型。" }
+            return
+        }
+        let key = resolveAPIKey(for: provider)
+        if provider.protocolName.lowercased() != "ollama" && key.trimmingCharacters(in: .whitespaces).isEmpty && !isLocalBaseURL(provider.baseURL) {
+            if !auto { galleryError = "未找到 API 密钥。请在设置 → 模型与 API 填入该通道的 API Key。" }
+            return
+        }
+
+        let replaceMsg = replaceMessageId.flatMap { id in session.messages.first(where: { $0.id == id && !$0.imageURLs.isEmpty }) }
+        let anchorMsg: ChatMessage? = {
+            if replaceMessageId != nil, let m = replaceMsg { return m }
+            if let id = anchorMessageId, let m = session.messages.first(where: { $0.id == id && !$0.excludeFromContext }) { return m }
+            return session.messages.last(where: { $0.role == "assistant" && !$0.excludeFromContext && !$0.content.isEmpty })
+                ?? session.messages.last(where: { $0.role == "assistant" && !$0.excludeFromContext })
+        }()
+        let anchorContent = anchorMsg?.content
+        let sceneRaw = anchorMsg?.content ?? currentCharacter?.scenario ?? currentCharacter?.description ?? ""
+        let sceneText = GalleryEngine.stripSceneText(sceneRaw)
+        let characterName = currentCharacter?.name ?? "角色"
+        let customInstruction = galleryPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        isGeneratingImage = true
+        galleryError = nil
+        galleryNotice = auto ? nil : "正在调用 \(modelName) 绘制画面…"
+        galleryRedrawingId = replaceMessageId
+        defer {
+            isGeneratingImage = false
+            galleryRedrawingId = nil
+        }
+
+        var plan: GalleryImagePlan
+        if let reuse = reusePrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !reuse.isEmpty {
+            plan = GalleryImagePlan(prompt: reuse, negative: nil, caption: replaceMsg?.imageMeta?.caption ?? "剧情配图")
+        } else if !customInstruction.isEmpty {
+            plan = GalleryImagePlan(prompt: customInstruction, negative: nil, caption: String(customInstruction.prefix(16)))
+        } else {
+            plan = await planImageAsync(
+                characterName: characterName,
+                userName: personaName,
+                sceneText: sceneText,
+                stylePrompt: galleryStylePrompt,
+                customInstruction: ""
+            )
+        }
+        if Task.isCancelled {
+            galleryError = nil
+            if !auto { galleryNotice = "已取消绘制。" }
+            return
+        }
+        let merged = GalleryEngine.mergePrompt(plan: plan, stylePrompt: galleryStylePrompt, negativePrompt: galleryNegativePrompt)
+        let caption = plan.caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "剧情配图" : String(plan.caption.prefix(30))
+        let finalSize = GalleryEngine.sizes.contains(gallerySize) ? gallerySize : "1024x1024"
+        let finalQuality = galleryQuality == "默认" ? "" : galleryQuality
+
+        do {
+            let generated = try await GalleryEngine.generate(
+                provider: provider,
+                model: modelName,
+                apiKey: key,
+                prompt: merged.prompt,
+                size: finalSize,
+                quality: finalQuality
+            )
+            guard let live = sessions.first(where: { $0.key == session.key }), !live.isArchived else { return }
+            if let anchorId = anchorMsg?.id, anchorId != (replaceMessageId ?? ""),
+               let liveAnchor = live.messages.first(where: { $0.id == anchorId }),
+               liveAnchor.content != anchorContent {
+                if !auto { galleryError = "生成期间原剧情已变更，这张配图已丢弃。" }
+                return
+            }
+            guard let (ref, url) = try saveGalleryImage(generated) else {
+                throw GalleryEngineError.server("无法写入 media 目录。")
+            }
+            let meta = MessageImageMeta(prompt: merged.prompt, model: modelName, size: finalSize, negativePrompt: merged.negative ?? "", caption: caption)
+            let now = FormattingHelpers.nowISO()
+            if let replaceId = replaceMessageId, live.messages.contains(where: { $0.id == replaceId }) {
+                mutateSession(key: session.key) { s in
+                    guard let idx = s.messages.firstIndex(where: { $0.id == replaceId }) else { return }
+                    s.messages[idx].imageRefs = [ref]
+                    s.messages[idx].imageURLs = [url]
+                    s.messages[idx].imageMeta = meta
+                    s.messages[idx].content = "🎨 \(caption)"
+                    s.updatedAt = now
+                }
+            } else {
+                let msg = ChatMessage(
+                    id: "msg-\(UUID().uuidString.lowercased())",
+                    role: "assistant",
+                    content: "🎨 \(caption)",
+                    createdAt: now,
+                    imageURLs: [url],
+                    imageRefs: [ref],
+                    imageMeta: meta,
+                    excludeFromContext: true
+                )
+                mutateSession(key: session.key) { s in
+                    s.messages.append(msg)
+                    s.updatedAt = now
+                }
+            }
+            _ = persistSession(key: session.key)
+            if replaceMessageId == nil { galleryPrompt = "" }
+            galleryError = nil
+            if !auto { galleryNotice = "已生成配图「\(caption)」并保存到本地 media。" }
+        } catch {
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                galleryError = nil
+                galleryNotice = auto ? nil : "已取消绘制。"
+                return
+            }
+            galleryNotice = nil
+            galleryError = "配图生成失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func planImageAsync(characterName: String, userName: String, sceneText: String, stylePrompt: String, customInstruction: String) async -> GalleryImagePlan {
+        let fallback = GalleryEngine.fallbackPlan(sceneText: sceneText)
+        let plannerModel = plannerModelChoice()
+        guard !plannerModel.isEmpty, let provider = providerForModel(plannerModel) else { return fallback }
+        let key = resolveAPIKey(for: provider)
+        if provider.protocolName.lowercased() != "ollama" && key.trimmingCharacters(in: .whitespaces).isEmpty && !isLocalBaseURL(provider.baseURL) { return fallback }
+        let cfg = ChatStreamConfig(
+            provider: provider,
+            apiKey: key,
+            model: plannerModel,
+            temperature: 0.6,
+            topP: 0.95,
+            maxTokens: 900,
+            stream: false,
+            reasoningMode: nil,
+            reasoningEffort: nil,
+            thinkingBudget: nil
+        )
+        do {
+            let raw = try await ChatEngine.complete(config: cfg, messages: GalleryEngine.plannerMessages(
+                characterName: characterName,
+                userName: userName,
+                sceneText: sceneText,
+                stylePrompt: stylePrompt,
+                customInstruction: customInstruction
+            ))
+            return GalleryEngine.parsePlan(raw, fallbackScene: sceneText)
+        } catch {
+            return fallback
+        }
+    }
+
+    private func saveGalleryImage(_ image: GalleryGeneratedImage) throws -> (ref: String, url: URL)? {
+        let mediaDir = dataDirectory.appendingPathComponent("media")
+        try FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)
+        let ext = GalleryEngine.fileExtension(forMime: image.mimeType)
+        let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(16)
+        let rand = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(4))
+        let filename = "\(token)-\(rand).\(ext)"
+        let url = mediaDir.appendingPathComponent(filename)
+        try image.data.write(to: url, options: .atomic)
+        return ("media://\(filename)", url)
     }
 
     // MARK: - 外观
@@ -1261,6 +1571,64 @@ enum SelfTest {
         let commandPromptBuilt = PromptBuilder.build(card: fixtureCard, preset: fixturePreset, userName: "龙飞", history: history, contextLength: 4096, extraInstruction: "自然推进剧情")
         check((commandPromptBuilt.messages.first?.content ?? "").contains("[本轮指令]") && (commandPromptBuilt.messages.first?.content ?? "").contains("自然推进剧情"), "快捷指令的本轮指令进入系统提示词")
         check(!store.quickPhrases.isEmpty && !store.runnableQuickCommands.isEmpty, "快捷短语与可运行快捷指令已从 library.json 解析（\(store.quickPhrases.count)/\(store.runnableQuickCommands.count)）")
+
+        // v0.8.6：API 绘画引擎、配图消息与无感换模型自检
+        let ep1 = try? GalleryEngine.endpointURL(baseURL: "https://api.example.com/v1/")
+        let ep2 = try? GalleryEngine.endpointURL(baseURL: "https://api.example.com/v1/chat/completions")
+        let ep3 = try? GalleryEngine.endpointURL(baseURL: "https://api.example.com/v1/images/generations")
+        check(ep1?.absoluteString == "https://api.example.com/v1/images/generations"
+              && ep2?.absoluteString == "https://api.example.com/v1/images/generations"
+              && ep3?.absoluteString == "https://api.example.com/v1/images/generations",
+              "生图端点归一化（去尾斜杠 / 剥离 chat/completions / 保持 images/generations）")
+        let bodyAuto = GalleryEngine.buildBody(model: "GPT-Image-2.6", prompt: "a cat", size: "auto", quality: "默认")
+        let bodyFixed = GalleryEngine.buildBody(model: "GPT-Image-2.6", prompt: "a cat", size: "1024x1024", quality: "hd")
+        check((bodyAuto["n"] as? Int) == 1 && bodyAuto["size"] == nil && bodyAuto["quality"] == nil
+              && (bodyFixed["size"] as? String) == "1024x1024" && (bodyFixed["quality"] as? String) == "hd",
+              "生图请求体（model/prompt/n=1，auto 与默认画质省略 size/quality）")
+        let imgJSON = "{\"data\":[{\"b64_json\":\"aGVsbG8=\",\"revised_prompt\":\"rp\"},{\"url\":\"https://img.example/x.png\"}]}".data(using: .utf8)!
+        let parsedItems = try? GalleryEngine.parseImageItems(from: imgJSON)
+        let errJSON = "{\"error\":{\"message\":\"quota exceeded\"}}".data(using: .utf8)!
+        var errThrown = false
+        do { _ = try GalleryEngine.parseImageItems(from: errJSON) } catch { errThrown = true }
+        check(parsedItems?.count == 2 && parsedItems?.first?.b64Json == "aGVsbG8=" && parsedItems?.last?.url == "https://img.example/x.png" && errThrown,
+              "生图响应解析（兼容 b64_json 与 url，并抛出服务端 error）")
+        let pngData = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let jpgData = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+        let webpData = Data("RIFF".utf8) + Data([0, 0, 0, 0]) + Data("WEBP".utf8)
+        check(GalleryEngine.detectMime(pngData) == "image/png" && GalleryEngine.detectMime(jpgData) == "image/jpeg"
+              && GalleryEngine.detectMime(webpData) == "image/webp" && GalleryEngine.fileExtension(forMime: "image/jpeg") == "jpg",
+              "生成图片魔数识别（PNG / JPEG / WebP）与扩展名")
+        let planRaw = "```json\n{\"prompt\":\"a silver-haired girl under neon rain, cinematic lighting\",\"negative\":\"lowres\",\"caption\":\"雨夜霓虹\"}\n```"
+        let parsedPlan = GalleryEngine.parsePlan(planRaw, fallbackScene: "正文")
+        let fallbackPlan = GalleryEngine.parsePlan("not json at all", fallbackScene: "<think>hidden</think> 雨中的对话 <UpdateVariable>{\"a\":1}</UpdateVariable>")
+        let mergedPlan = GalleryEngine.mergePrompt(plan: parsedPlan, stylePrompt: "anime style", negativePrompt: "watermark")
+        check(parsedPlan.prompt.contains("neon rain") && parsedPlan.caption == "雨夜霓虹"
+              && !fallbackPlan.prompt.contains("hidden") && fallbackPlan.prompt.contains("雨中的对话")
+              && mergedPlan.prompt == "anime style, a silver-haired girl under neon rain, cinematic lighting"
+              && mergedPlan.negative == "watermark, lowres",
+              "画面提示词规划解析、失败回退清洗正文与画风/反向词合并")
+        check(GalleryEngine.isImageModel("GPT-Image-2.6") && GalleryEngine.isImageModel("flux-dev") && !GalleryEngine.isImageModel("DeepSeek-V4.1-Flash"),
+              "生图模型识别（GPT-Image / flux 等关键字）")
+        let artMsg = ChatMessage(id: "art-1", role: "assistant", content: "🎨 雨夜霓虹", createdAt: FormattingHelpers.nowISO(),
+                                 imageURLs: [], imageRefs: ["media://demo.png"],
+                                 imageMeta: MessageImageMeta(prompt: "p", model: "GPT-Image-2.6", size: "1024x1024", negativePrompt: "", caption: "雨夜霓虹"),
+                                 excludeFromContext: true)
+        let promptAfterArt = PromptBuilder.build(card: fixtureCard, preset: fixturePreset, userName: "龙飞",
+                                                 history: history + [artMsg], contextLength: 4096)
+        let allPromptText = promptAfterArt.messages.map(\.content).joined(separator: "\n")
+        check(!allPromptText.contains("🎨 雨夜霓虹") && !allPromptText.contains("media://demo.png"),
+              "AI 配图独立展示消息（excludeFromContext）不进入模型上下文")
+        let silentModel = store.currentModelForSession
+        if let otherModel = store.models.first(where: { $0 != silentModel }) {
+            // 模拟对话栏残留的旧横幅，换模型后应被清除且不产生新提示。
+            store.statusBanner = "旧状态提示"
+            store.setModelForCurrentSession(otherModel)
+            check(store.currentModelForSession == otherModel && store.statusBanner == nil,
+                  "切换模型无感：清除旧横幅且不产生对话栏状态提示")
+            store.setModelForCurrentSession(silentModel)
+        } else {
+            check(true, "单模型环境：无其他模型可切换，跳过静默换模型检查")
+        }
 
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1

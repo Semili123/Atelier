@@ -173,10 +173,18 @@ struct NativeReadingView: NSViewRepresentable {
             } else {
                 for (idx, msg) in view.messages.enumerated() {
                     let isUser = msg.role == "user"
-                    let speaker = isUser ? view.personaName : (view.character?.name ?? "角色")
+                    let isIllustration = msg.excludeFromContext
+                    let speaker = isIllustration ? "AI 绘画" : (isUser ? view.personaName : (view.character?.name ?? "角色"))
                     var metaParts: [String] = [formattedDate(msg.createdAt, style: .full)]
-                    if !isUser && msg.versionCount > 1 {
+                    if !isUser && !isIllustration && msg.versionCount > 1 {
                         metaParts.append("版本 \(msg.versionIndex + 1)/\(msg.versionCount)")
+                    }
+                    if isIllustration {
+                        if let meta = msg.imageMeta {
+                            let bits = [meta.model, meta.size].filter { !$0.isEmpty }
+                            if !bits.isEmpty { metaParts.append(bits.joined(separator: " · ")) }
+                        }
+                        metaParts.append("不进入模型上下文")
                     }
                     attr.append(NSAttributedString(string: speaker + "\n", attributes: [
                         .font: speakerFont,

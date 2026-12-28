@@ -1,8 +1,10 @@
 import SwiftUI
 
+/// 统一侧栏：以人物卡为一级分组，卡片下方直接列出属于它的游玩会话；
+/// 搜索同时匹配卡名/标签/描述和会话标题/预览，不再有「游玩 / 卡片」两套并列视图。
 struct SidebarView: View {
     @EnvironmentObject var store: Store
-    @State private var expandedGroups: Set<String> = []
+    @State private var collapsedCards: Set<String> = []
 
     var body: some View {
         VStack(spacing: 0) {
@@ -15,18 +17,13 @@ struct SidebarView: View {
                     Text("Atelier")
                         .font(.system(size: 14, weight: .semibold))
                     Spacer()
+                    Text("\(store.characters.count) 张卡 · \(store.sessions.count) 个游玩")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
                 }
                 .padding(.horizontal, 4)
 
-                Picker("视图", selection: $store.sidebarMode) {
-                    Text("游玩").tag(SidebarMode.play)
-                    Text("卡片").tag(SidebarMode.cards)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-
                 Button {
-                    store.sidebarMode = .cards
                     if let card = store.currentCharacter ?? store.characters.first {
                         store.openCardDetail(card)
                     }
@@ -37,6 +34,7 @@ struct SidebarView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
+                .help("在右侧人物卡详情中选择开场白开始")
             }
             .padding(.horizontal, 12)
             .padding(.top, 8)
@@ -58,11 +56,7 @@ struct SidebarView: View {
                 .background(Color.orange.opacity(0.12))
             }
 
-            if store.sidebarMode == .play {
-                historyList
-            } else {
-                cardsList
-            }
+            unifiedList
         }
         .searchable(text: $store.sidebarQuery, placement: .sidebar, prompt: "搜索角色或游玩记录")
         .safeAreaInset(edge: .bottom) {
@@ -98,64 +92,69 @@ struct SidebarView: View {
         }
     }
 
-    private var historyList: some View {
+    private var unifiedList: some View {
         List(selection: $store.sidebarSelection) {
-            Section {
-                ForEach(store.characters) { card in
-                    let items = filteredSessions(for: card)
-                    if !items.isEmpty {
-                        DisclosureGroup(isExpanded: Binding(
-                            get: { expandedGroups.contains(card.id) },
-                            set: { isOpen in
-                                if isOpen { expandedGroups.insert(card.id) } else { expandedGroups.remove(card.id) }
-                            }
-                        )) {
-                            ForEach(items) { s in
-                                SessionRow(session: s)
-                                    .tag("sess:\(s.key)")
-                                    .contextMenu {
-                                        Button("打开会话") { store.selectSession(s) }
-                                        Button("查看本局设置") {
-                                            store.selectSession(s)
-                                            store.inspectorTab = .session
-                                            store.showInspector = true
-                                        }
-                                        Divider()
-                                        Button("打开人物卡详情") { store.openCardDetail(card) }
-                                        Button("导出该角色卡 JSON…") { store.exportCardJSON(card) }
-                                    }
-                            }
-                        } label: {
-                            HStack {
-                                Text(card.name)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                Spacer()
-                                Text("\(items.count)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-            } header: {
-                HStack {
-                    Text("游玩历史")
-                    Spacer()
-                    Button("管理") {
-                        store.sidebarMode = .cards
-                    }
-                    .buttonStyle(.borderless)
+            if visibleCards.isEmpty {
+                Text(store.sidebarQuery.trimmingCharacters(in: .whitespaces).isEmpty ? "还没有人物卡" : "没有匹配的人物卡或游玩记录")
                     .font(.caption)
-                    .help("切换到人物卡库管理")
+                    .foregroundStyle(.secondary)
+                    .selectionDisabled(true)
+            }
+            ForEach(visibleCards) { card in
+                let items = filteredSessions(for: card)
+                let isCollapsed = collapsedCards.contains(card.id)
+                let total = (store.sessionsByCharacter[card.id] ?? []).count
+
+                CardGroupRow(
+                    card: card,
+                    image: store.cachedImage(for: card.avatarURL, maxPixel: 120),
+                    sessionCount: total,
+                    isDetailActive: store.cardDetailId == card.id,
+                    isCollapsed: isCollapsed
+                )
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    store.openCardDetail(card)
+                }
+                .selectionDisabled(true)
+                .contextMenu {
+                    Button("打开人物卡详情与开场白") { store.openCardDetail(card) }
+                    if let own = store.sessionForCharacter(card) {
+                        Button("打开最近游玩") { store.selectSession(own) }
+                    }
+                    Button(isCollapsed ? "展开游玩记录" : "折叠游玩记录") { toggle(card.id) }
+                    Divider()
+                    Button("导出该角色卡 JSON…") { store.exportCardJSON(card) }
+                }
+
+                if !isCollapsed {
+                    if items.isEmpty {
+                        Text("暂无游玩记录 · 点按卡片选择开场白开始")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .padding(.leading, 42)
+                            .selectionDisabled(true)
+                    }
+                    ForEach(items) { s in
+                        SessionRow(session: s)
+                            .padding(.leading, 42)
+                            .tag("sess:\(s.key)")
+                            .contextMenu {
+                                Button("打开会话") { store.selectSession(s) }
+                                Button("查看本局设置") {
+                                    store.selectSession(s)
+                                    store.inspectorTab = .session
+                                    store.showInspector = true
+                                }
+                                Divider()
+                                Button("打开人物卡详情") { store.openCardDetail(card) }
+                                Button("导出该角色卡 JSON…") { store.exportCardJSON(card) }
+                            }
+                    }
                 }
             }
         }
         .listStyle(.sidebar)
-        .onAppear {
-            if expandedGroups.isEmpty {
-                expandedGroups = Set(store.characters.map { $0.id })
-            }
-        }
         .onChange(of: store.sidebarSelection) { _, newVal in
             guard let newVal, newVal.hasPrefix("sess:") else { return }
             let key = String(newVal.dropFirst(5))
@@ -163,63 +162,39 @@ struct SidebarView: View {
                 store.selectSession(s)
             }
         }
-    }
-
-    private var cardsList: some View {
-        List(selection: Binding(
-            get: { store.cardDetailId.map { "card:\($0)" } },
-            set: { newVal in
-                if let newVal, newVal.hasPrefix("card:") {
-                    let id = String(newVal.dropFirst(5))
-                    if let card = store.characters.first(where: { $0.id == id }) {
-                        store.openCardDetail(card)
-                    }
-                } else {
-                    store.cardDetailId = nil
-                }
-            }
-        )) {
-            Section("人物卡库 · \(filteredCards.count)") {
-                if filteredCards.isEmpty {
-                    Text("没有匹配的人物卡")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(filteredCards) { card in
-                    CardSidebarRow(card: card, image: store.cachedImage(for: card.avatarURL, maxPixel: 120))
-                        .tag("card:\(card.id)")
-                        .contextMenu {
-                            Button("查看卡片详情") { store.openCardDetail(card) }
-                            if let own = store.sessionForCharacter(card) {
-                                Button("打开会话") {
-                                    store.selectSession(own)
-                                }
-                            }
-                            Divider()
-                            Button("导出角色卡 JSON…") { store.exportCardJSON(card) }
-                        }
-                }
-            }
+        .onChange(of: store.selectedCharacterId) { _, newId in
+            if let id = newId { collapsedCards.remove(id) }
         }
-        .listStyle(.sidebar)
     }
 
-    private var filteredCards: [CharacterCard] {
+    private func toggle(_ cardId: String) {
+        if collapsedCards.contains(cardId) {
+            collapsedCards.remove(cardId)
+        } else {
+            collapsedCards.insert(cardId)
+        }
+    }
+
+    private var visibleCards: [CharacterCard] {
         let q = store.sidebarQuery.trimmingCharacters(in: .whitespaces)
         if q.isEmpty { return store.characters }
         return store.characters.filter { c in
-            c.name.localizedCaseInsensitiveContains(q)
-                || c.tags.joined(separator: " ").localizedCaseInsensitiveContains(q)
-                || c.description.localizedCaseInsensitiveContains(q)
+            cardMatches(c, q: q) || !filteredSessions(for: c).isEmpty
         }
+    }
+
+    private func cardMatches(_ card: CharacterCard, q: String) -> Bool {
+        card.name.localizedCaseInsensitiveContains(q)
+            || card.tags.joined(separator: " ").localizedCaseInsensitiveContains(q)
+            || card.description.localizedCaseInsensitiveContains(q)
     }
 
     private func filteredSessions(for card: CharacterCard) -> [SessionItem] {
         let all = (store.sessionsByCharacter[card.id] ?? []).sorted { $0.createdAt > $1.createdAt }
         let q = store.sidebarQuery.trimmingCharacters(in: .whitespaces)
-        if q.isEmpty { return all }
+        if q.isEmpty || cardMatches(card, q: q) { return all }
         return all.filter { s in
-            s.displayTitle.localizedCaseInsensitiveContains(q) || s.previewLine.localizedCaseInsensitiveContains(q) || card.name.localizedCaseInsensitiveContains(q)
+            s.displayTitle.localizedCaseInsensitiveContains(q) || s.previewLine.localizedCaseInsensitiveContains(q)
         }
     }
 }
@@ -252,9 +227,14 @@ struct SessionRow: View {
     }
 }
 
-struct CardSidebarRow: View {
+/// 人物卡分组头：头像、名字、游玩/世界书计数，以及折叠指示；
+/// 点按进入右栏人物卡详情（开场白、世界书、人物设定），会话行缩进列在它下方。
+struct CardGroupRow: View {
     let card: CharacterCard
     let image: NSImage?
+    let sessionCount: Int
+    let isDetailActive: Bool
+    let isCollapsed: Bool
 
     var body: some View {
         HStack(spacing: 9) {
@@ -269,20 +249,30 @@ struct CardSidebarRow: View {
                         .overlay(Image(systemName: "person.fill").font(.caption).foregroundStyle(.secondary))
                 }
             }
-            .frame(width: 34, height: 34)
+            .frame(width: 30, height: 30)
             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(card.name)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .lineLimit(1)
-                Text("\(card.worldBookTitle) · \(card.allGreetings.count) 个开场白")
+                HStack(spacing: 5) {
+                    Text(card.name)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .lineLimit(1)
+                    if isDetailActive {
+                        Image(systemName: "info.circle.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tint)
+                    }
+                }
+                Text("\(sessionCount) 个游玩 · \(card.loreEntries.count) 条世界书")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
+            Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.tertiary)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
     }
 }

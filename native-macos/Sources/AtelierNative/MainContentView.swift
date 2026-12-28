@@ -101,25 +101,55 @@ struct RootSplitView: View {
                 .environmentObject(store)
         }
         .sheet(item: $galleryPreview) { item in
-            VStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 12) {
                 Image(nsImage: item.image)
                     .resizable()
                     .scaledToFit()
-                    .frame(maxWidth: 720, maxHeight: 600)
+                    .frame(maxWidth: 760, maxHeight: 560)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .frame(maxWidth: .infinity)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.title)
+                        .font(.headline)
+                    if !item.subtitle.isEmpty {
+                        Text(item.subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let prompt = item.prompt, !prompt.isEmpty {
+                        ScrollView {
+                            Text(prompt)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 72)
+                        .padding(8)
+                        .background(Color.secondary.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+                .padding(.horizontal, 4)
                 HStack(spacing: 10) {
                     Button("关闭") { galleryPreview = nil }
                     Spacer()
+                    if let prompt = item.prompt, !prompt.isEmpty {
+                        Button("复制提示词") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(prompt, forType: .string)
+                            store.galleryNotice = "已复制生图提示词。"
+                        }
+                    }
                     Button("在访达中显示") {
                         NSWorkspace.shared.activateFileViewerSelecting([item.url])
                     }
                     Button("导出原图…") { exportGalleryImage(item) }
                         .buttonStyle(.borderedProminent)
                 }
-                .padding(.horizontal, 16)
             }
-            .padding()
-            .frame(minWidth: 560)
+            .padding(16)
+            .frame(minWidth: 600)
         }
     }
 
@@ -145,18 +175,26 @@ struct GalleryPreviewItem: Identifiable {
     let id = UUID()
     let url: URL
     let image: NSImage
+    let title: String
+    let subtitle: String
+    let prompt: String?
 }
 
 struct GalleryItem: Identifiable {
     let id: String
+    let messageId: String
     let title: String
     let subtitle: String
     let url: URL
+    let prompt: String
+    let model: String
+    let size: String
 }
 
 struct MainContentView: View {
     @EnvironmentObject var store: Store
     let openImagePreview: (GalleryPreviewItem) -> Void
+    @State private var showGalleryStylePopover = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -169,6 +207,8 @@ struct MainContentView: View {
             }
             FooterView()
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .clipped()
     }
 
     // DSH 式下划线双页签：对话 / 画廊；右侧保留当前人物卡入口
@@ -265,28 +305,38 @@ struct MainContentView: View {
         }
     }
 
-    // MARK: - 画廊
+    // MARK: - AI 绘画画廊（仅聚合当前会话由 API 生成的配图，最新在前）
 
     private var galleryItems: [GalleryItem] {
+        guard let session = store.currentSession else { return [] }
         var items: [GalleryItem] = []
-        var seenPaths = Set<String>()
-        func append(url: URL?, id: String, title: String, subtitle: String) {
-            guard let url, FileManager.default.fileExists(atPath: url.path) else { return }
-            let path = url.path
-            guard !seenPaths.contains(path) else { return }
-            seenPaths.insert(path)
-            items.append(GalleryItem(id: id, title: title, subtitle: subtitle, url: url))
-        }
-        for card in store.characters {
-            append(url: card.portraitURL, id: "portrait-\(card.id)", title: "角色立绘 · \(card.name)", subtitle: "人物卡立绘")
-            append(url: card.avatarURL, id: "avatar-\(card.id)", title: "角色头像 · \(card.name)", subtitle: "人物卡头像")
-        }
-        for session in store.sessions {
-            let cardName = store.characters.first(where: { $0.id == session.characterId })?.name ?? "角色"
-            for msg in session.messages {
-                for url in msg.imageURLs {
-                    append(url: url, id: "msg-\(msg.id)-\(url.lastPathComponent)", title: "对话图片 · \(cardName)", subtitle: "\(session.displayTitle) · \(msg.role == "user" ? "玩家" : cardName)")
-                }
+        for msg in session.messages.reversed() {
+            guard !msg.imageURLs.isEmpty else { continue }
+            let isGenerated = msg.imageMeta != nil || msg.excludeFromContext || !msg.imageRefs.isEmpty
+            guard isGenerated else { continue }
+            let meta = msg.imageMeta
+            let caption = (meta?.caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                ? (msg.content.replacingOccurrences(of: "🎨", with: "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "AI 配图"
+                    : msg.content.replacingOccurrences(of: "🎨", with: "").trimmingCharacters(in: .whitespacesAndNewlines))
+                : (meta?.caption ?? "AI 配图")
+            let model = meta?.model ?? ""
+            let size = meta?.size ?? ""
+            let subtitleParts = [model, size].filter { !$0.isEmpty }
+            let subtitle = subtitleParts.isEmpty ? "API 绘画" : subtitleParts.joined(separator: " · ")
+            let prompt = meta?.prompt ?? ""
+            for url in msg.imageURLs {
+                guard FileManager.default.fileExists(atPath: url.path) else { continue }
+                items.append(GalleryItem(
+                    id: "\(msg.id)-\(url.lastPathComponent)",
+                    messageId: msg.id,
+                    title: caption,
+                    subtitle: subtitle,
+                    url: url,
+                    prompt: prompt,
+                    model: model,
+                    size: size
+                ))
             }
         }
         return items
@@ -294,23 +344,29 @@ struct MainContentView: View {
 
     private var galleryPane: some View {
         let items = galleryItems
-        return Group {
+        return VStack(spacing: 0) {
+            galleryControls
+            Divider()
             if items.isEmpty {
                 VStack(spacing: 10) {
-                    Image(systemName: "photo.on.rectangle")
-                        .font(.system(size: 30, weight: .light))
+                    Image(systemName: "sparkles.rectangle.stack")
+                        .font(.system(size: 32, weight: .light))
                         .foregroundStyle(.secondary)
-                    Text("画廊还没有图片")
+                    Text("还没有 AI 配图")
                         .font(.headline)
-                    Text("人物卡立绘、头像与对话中引用的图片会显示在这里。")
+                    Text("在对话中聊到想定格的画面后，点击上方「生成配图」。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Text("Atelier 会调用所选生图模型为当前会话作画，并保存到本地 media 目录。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
+                .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(nsColor: .windowBackgroundColor))
             } else {
                 ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 16)], spacing: 16) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 16)], spacing: 16) {
                         ForEach(items) { item in
                             GalleryTile(item: item, store: store, openPreview: openImagePreview)
                         }
@@ -320,6 +376,203 @@ struct MainContentView: View {
                 .background(Color(nsColor: .windowBackgroundColor))
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private var galleryControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "paintbrush.pointed")
+                    .foregroundStyle(.secondary)
+                Text("AI 绘画")
+                    .font(.system(size: 13, weight: .semibold))
+                if let card = store.currentCharacter {
+                    Text("为「\(card.name)」的当前会话生成配图")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { showGalleryStylePopover.toggle() }
+                } label: {
+                    Label(showGalleryStylePopover ? "收起画风与反向词" : "画风与反向词", systemImage: "slider.horizontal.3")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .help("展开设置全局画风提示词与反向词")
+            }
+
+            HStack(spacing: 10) {
+                Text("生图模型")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if store.galleryModelChoices.isEmpty {
+                    Text("没有可用模型，请先在设置 → 模型与 API 添加")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Picker("生图模型", selection: Binding(
+                        get: { store.galleryModel },
+                        set: { store.selectGalleryModel($0) }
+                    )) {
+                        ForEach(store.galleryModelChoices, id: \.provider.id) { group in
+                            Section(group.provider.name) {
+                                ForEach(group.models, id: \.self) { m in
+                                    Text(GalleryEngine.isImageModel(m) ? "\(m)  · 生图" : m).tag(m)
+                                }
+                            }
+                        }
+                        if !store.galleryModel.isEmpty && !store.models.contains(store.galleryModel) {
+                            Text("\(store.galleryModel)（已不在模型列表）").tag(store.galleryModel)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(minWidth: 180, maxWidth: 250, alignment: .leading)
+                }
+
+                Text("尺寸")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Picker("尺寸", selection: $store.gallerySize) {
+                    ForEach(GalleryEngine.sizes, id: \.self) { size in
+                        Text(size == "auto" ? "自动" : size).tag(size)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 110, alignment: .leading)
+
+                Text("画质")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Picker("画质", selection: $store.galleryQuality) {
+                    ForEach(GalleryEngine.qualities, id: \.self) { q in
+                        Text(q).tag(q)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 90, alignment: .leading)
+
+                Spacer(minLength: 0)
+
+                Toggle("每轮自动配图", isOn: $store.galleryAutoIllustrate)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .help("每次角色回复完成后，自动使用所选生图模型为这一段剧情生成一张配图")
+            }
+
+            HStack(alignment: .bottom, spacing: 10) {
+                TextField("", text: $store.galleryPrompt, prompt: Text("画面提示词（可留空：自动取当前会话最新剧情，交由聊天模型规划画面）"), axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(1...3)
+                    .font(.callout)
+                    .disabled(store.isGeneratingImage)
+
+                if store.isGeneratingImage {
+                    Button {
+                        store.cancelGalleryGeneration()
+                    } label: {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("停止绘制")
+                        }
+                        .frame(minWidth: 84)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .accessibilityLabel("停止绘制")
+                    .help("取消正在进行的配图请求，可稍后重新生成")
+                } else {
+                    Button {
+                        store.startGalleryGeneration()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "sparkles")
+                            Text("生成配图")
+                        }
+                        .frame(minWidth: 84)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
+                    .disabled(store.galleryModelChoices.isEmpty || store.currentSession == nil || store.currentSession?.isArchived == true)
+                    .help("调用所选模型 /images/generations 生成一张配图并保存到当前会话")
+                }
+            }
+
+            if showGalleryStylePopover {
+                GalleryStyleSection()
+                    .environmentObject(store)
+            }
+
+            if let err = store.galleryError, !err.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 0)
+                    Button {
+                        store.galleryError = nil
+                    } label: {
+                        Image(systemName: "xmark").font(.caption2)
+                    }
+                    .buttonStyle(.plain)
+                }
+            } else if let notice = store.galleryNotice, !notice.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: store.isGeneratingImage ? "hourglass" : "checkmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+private struct GalleryStyleSection: View {
+    @EnvironmentObject var store: Store
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("画风提示词会追加到每次生图提示词前，适合固定统一画风；反向词用于排除不想要的画面元素。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("画风提示词")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("", text: $store.galleryStylePrompt, prompt: Text("如 anime illustration, soft lighting, film grain"), axis: .vertical)
+                        .textFieldStyle(.roundedBorder)
+                        .lineLimit(1...2)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("反向词（negative prompt）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("", text: $store.galleryNegativePrompt, prompt: Text("如 lowres, bad anatomy, extra fingers, watermark"), axis: .vertical)
+                        .textFieldStyle(.roundedBorder)
+                        .lineLimit(1...2)
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.secondary.opacity(0.06))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }
 
@@ -327,6 +580,10 @@ struct GalleryTile: View {
     let item: GalleryItem
     let store: Store
     let openPreview: (GalleryPreviewItem) -> Void
+
+    private var isRedrawing: Bool {
+        store.galleryRedrawingId == item.messageId
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -339,27 +596,81 @@ struct GalleryTile: View {
                 } else {
                     Text("图片无法读取").font(.caption).foregroundStyle(.secondary)
                 }
+                if isRedrawing {
+                    Color.black.opacity(0.45)
+                    VStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("重绘中…").font(.caption).foregroundStyle(.white)
+                    }
+                }
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 240)
+            .frame(height: 220)
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .contentShape(Rectangle())
             .onTapGesture {
                 if let img = store.cachedImage(for: item.url, maxPixel: 1600) {
-                    openPreview(GalleryPreviewItem(url: item.url, image: img))
+                    openPreview(GalleryPreviewItem(
+                        url: item.url,
+                        image: img,
+                        title: item.title,
+                        subtitle: item.subtitle,
+                        prompt: item.prompt
+                    ))
                 }
             }
 
-            Text(item.title)
-                .font(.callout)
-                .lineLimit(1)
-            Text(item.subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            HStack(alignment: .top, spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.title)
+                        .font(.callout)
+                        .lineLimit(1)
+                    Text(item.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Button {
+                    store.startGalleryGeneration(reusePrompt: item.prompt, replaceMessageId: item.messageId)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .disabled(store.isGeneratingImage || item.prompt.isEmpty)
+                .help("用原提示词重新生成并替换这张配图")
+            }
         }
-        .help("点击预览 \(item.url.lastPathComponent)")
+        .help("点击预览 \(item.url.lastPathComponent)；标题：\(item.title)")
+        .contextMenu {
+            Button("预览大图") {
+                if let img = store.cachedImage(for: item.url, maxPixel: 1600) {
+                    openPreview(GalleryPreviewItem(
+                        url: item.url,
+                        image: img,
+                        title: item.title,
+                        subtitle: item.subtitle,
+                        prompt: item.prompt
+                    ))
+                }
+            }
+            Button("在访达中显示") {
+                NSWorkspace.shared.activateFileViewerSelecting([item.url])
+            }
+            Button("复制原提示词") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(item.prompt, forType: .string)
+                store.galleryNotice = "已复制生图提示词。"
+            }
+            .disabled(item.prompt.isEmpty)
+            Divider()
+            Button("用原提示词重绘并替换") {
+                store.startGalleryGeneration(reusePrompt: item.prompt, replaceMessageId: item.messageId)
+            }
+            .disabled(store.isGeneratingImage || item.prompt.isEmpty)
+        }
     }
 }
 

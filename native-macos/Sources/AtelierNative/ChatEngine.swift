@@ -136,6 +136,7 @@ enum PromptBuilder {
         var keptReversed: [ChatMessage] = []
         var used = 0
         for msg in history.reversed() {
+            if msg.excludeFromContext { continue }
             let role = msg.role.lowercased()
             guard role == "user" || role == "assistant" else { continue }
             let content = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -146,7 +147,7 @@ enum PromptBuilder {
             used += cost
         }
         let kept = keptReversed.reversed()
-        let dropped = history.filter { $0.role == "user" || $0.role == "assistant" }.count - kept.count
+        let dropped = history.filter { !$0.excludeFromContext && ($0.role == "user" || $0.role == "assistant") }.count - kept.count
 
         var turns: [ChatTurnMessage] = [ChatTurnMessage(role: "system", content: system)]
         for msg in kept {
@@ -177,7 +178,7 @@ enum ChatEngineError: LocalizedError {
         switch self {
         case .missingBaseURL: return "当前接口未配置 Base URL，请检查 meta.json 或设置页。"
         case .missingModel: return "当前没有可用模型。"
-        case .missingAPIKey: return "未找到接口密钥。请打开设置 → 模型与 API 填入 API Key，或点击「读取正式版 Key」。"
+        case .missingAPIKey: return "未找到接口密钥。请打开设置 → 模型与 API 填入 API Key。"
         case .unsupportedProtocol(let p): return "当前原生对话暂不支持协议「\(p)」，请使用 OpenAI 兼容 / Ollama / Anthropic 接口。"
         case .invalidURL(let raw): return "接口地址无效：\(raw)"
         case .http(let status, let body):

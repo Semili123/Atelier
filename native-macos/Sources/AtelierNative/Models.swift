@@ -33,12 +33,25 @@ struct CharacterCard: Identifiable, Hashable {
     }
 }
 
+struct MessageImageMeta: Hashable {
+    var prompt: String
+    var model: String
+    var size: String
+    var negativePrompt: String
+    var caption: String
+}
+
 struct ChatMessage: Identifiable, Hashable {
     let id: String
     let role: String
     var content: String
     let createdAt: String
-    let imageURLs: [URL]
+    var imageURLs: [URL]
+    /// 持久化的 media:// 引用（与 Tauri 版 ChatMessage.images 一致）
+    var imageRefs: [String]
+    var imageMeta: MessageImageMeta?
+    /// AI 配图等独立展示消息不进入模型上下文
+    let excludeFromContext: Bool
     /// 多版本回复（与 Tauri 侧 alternatives / alternativeIndex 字段一致，对齐 SillyTavern swipes）
     var alternatives: [String]
     var alternativeIndex: Int
@@ -49,6 +62,9 @@ struct ChatMessage: Identifiable, Hashable {
         content: String,
         createdAt: String,
         imageURLs: [URL] = [],
+        imageRefs: [String] = [],
+        imageMeta: MessageImageMeta? = nil,
+        excludeFromContext: Bool = false,
         alternatives: [String] = [],
         alternativeIndex: Int = 0
     ) {
@@ -57,6 +73,9 @@ struct ChatMessage: Identifiable, Hashable {
         self.content = content
         self.createdAt = createdAt
         self.imageURLs = imageURLs
+        self.imageRefs = imageRefs
+        self.imageMeta = imageMeta
+        self.excludeFromContext = excludeFromContext
         self.alternatives = alternatives
         self.alternativeIndex = alternativeIndex
     }
@@ -184,11 +203,6 @@ struct PromptSummary: Equatable {
     let generatedAt: String
     let streamed: Bool
     let thinking: String
-}
-
-enum SidebarMode: String, CaseIterable {
-    case play = "游玩"
-    case cards = "卡片"
 }
 
 enum MainContentTab: String, CaseIterable {
