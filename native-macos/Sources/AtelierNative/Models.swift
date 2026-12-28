@@ -5,7 +5,7 @@ struct LoreEntry: Identifiable, Hashable {
     let id: String
     let title: String
     let keys: [String]
-    let content: String
+    var content: String
     var enabled: Bool
     let constant: Bool
     // 批次2：世界书完整匹配字段（兼容 SillyTavern / 旧 Tauri 分片）
@@ -713,7 +713,7 @@ enum MainContentTab: String, CaseIterable {
 }
 
 enum InspectorTab: String, CaseIterable {
-    case status = "酒馆状态"
+    case status = "状态星盘"
     case session = "本局设置"
     case diagnostics = "提示词诊断"
 }

@@ -326,7 +326,12 @@ private struct WorldEngine {
         messageCount: Int = 0,
         generationType: String = "normal",
         queryEmbedding: [Double]? = nil,
-        entryEmbeddings: [String: [Double]] = [:]
+        entryEmbeddings: [String: [Double]] = [:],
+        /// MVU 协议条目（变量规则/输出指令），预算内优先保留。
+        protocolFormatIDs: Set<String> = [],
+        protocolRuleIDs: Set<String> = [],
+        /// 依赖当前状态变量渲染的 EJS 条目，优先于普通风味常驻。
+        dynamicIDs: Set<String> = []
     ) -> ResolvedWorld {
         var result = ResolvedWorld()
         var pool: [LoreEntry] = []
@@ -420,11 +425,23 @@ private struct WorldEngine {
             }
         }
         var selected = ungrouped + groupBest.values
-        // 常驻优先，其次 order 升序，最后原始顺序
+        // 优先级：MVU 输出指令 → MVU 变量规则 → EJS 状态分支 → 深度注入常驻 → 普通常驻/关键词；
+        // 同优先级按作者 order 升序，避免低优先级风味常驻挤掉状态协议与阶段指引。
+        func priorityRank(_ e: LoreEntry) -> Int {
+            if protocolFormatIDs.contains(e.id) { return 0 }
+            if protocolRuleIDs.contains(e.id) { return 1 }
+            if dynamicIDs.contains(e.id) { return 2 }
+            if e.position == 4 { return 3 }
+            if e.constant { return 4 }
+            return 5
+        }
+        var originalIndex: [String: Int] = [:]
+        for (i, e) in entries.enumerated() where originalIndex[e.id] == nil { originalIndex[e.id] = i }
         selected.sort { a, b in
-            if a.0.constant != b.0.constant { return a.0.constant && !b.0.constant }
+            let ra = priorityRank(a.0), rb = priorityRank(b.0)
+            if ra != rb { return ra < rb }
             if a.0.order != b.0.order { return a.0.order < b.0.order }
-            return a.1 < b.1
+            return (originalIndex[a.0.id] ?? a.1) < (originalIndex[b.0.id] ?? b.1)
         }
         var used = 0
         for (entry, _) in selected {
@@ -527,6 +544,8 @@ enum PromptEngine {
         var generationType: String = "normal"
         /// 已结算的 MVU 变量快照（由 MvuEngine.buildContextPrompt 生成）
         var mvuSnapshot: String = ""
+        /// 已结算的 MVU 原始变量树（用于 EJS 世界书条件、getvar 与变量宏展开）
+        var mvuStatData: [String: Any] = [:]
         /// 真实 Embedding API 的查询向量（仅当索引与配置模型一致时提供）
         var queryEmbedding: [Double]? = nil
         /// 世界书条目 / RAG 文档的预计算向量（key 为条目或文档 id）
@@ -562,10 +581,15 @@ enum PromptEngine {
             lastMessage: latest?.content ?? "",
             lastUserMessage: lastUser,
             lastCharMessage: lastChar,
-            variables: input.globalMacroVariables.merging(input.sessionMacroVariables) { _, new in new }
+            variables: input.globalMacroVariables
+                .merging(input.sessionMacroVariables) { _, new in new }
+                .merging(MvuEngine.flattenStatVariables(input.mvuStatData)) { _, new in new }
         )
         func expand(_ text: String) -> String {
-            var body = MacroEngine.applyVariableDirectives(text, context: &ctx)
+            guard !text.isEmpty else { return text }
+            var body = CardTemplateEngine.render(text, statData: input.mvuStatData, variables: ctx.variables)
+            body = CardTemplateEngine.replaceMessageVariableMacros(body, statData: input.mvuStatData)
+            body = MacroEngine.applyVariableDirectives(body, context: &ctx)
             body = MacroEngine.resolve(body, context: &ctx)
             return body
         }
@@ -597,16 +621,42 @@ enum PromptEngine {
             linked = input.worldBooks.filter { input.sessionWorldBookIds.contains($0.id) }.flatMap { $0.entries }
         }
         let extensionWorld = input.extensions.filter { $0.enabled }.flatMap { $0.worldEntries }
-        let pool = (card?.loreEntries ?? []) + (preset?.worldEntries ?? []) + linked + extensionWorld
+        let rawPool = (card?.loreEntries ?? []) + (preset?.worldEntries ?? []) + linked + extensionWorld
+        let dynamicLoreIDs = Set(rawPool.filter { $0.content.contains("<%") }.map { $0.id })
+        // 先按当前状态变量渲染世界书里的 EJS 条件分支，再交给世界书引擎做预算/深度注入，
+        // 避免未渲染的 multi-branch 模板撑爆 Token 预算或被整条丢弃。
+        let pool: [LoreEntry] = rawPool.map { entry in
+            guard entry.content.contains("<%") else { return entry }
+            var rendered = entry
+            rendered.content = CardTemplateEngine.render(entry.content, statData: input.mvuStatData, variables: ctx.variables)
+            return rendered
+        }
+        func lowerContent(_ e: LoreEntry) -> String { e.content.lowercased() }
+        let protocolFormatIDs = Set(pool.filter { e in
+            let c = lowerContent(e)
+            return c.contains("<updatevariable") || c.contains("<jsonpatch") || c.contains("<status_current_variables") || c.contains("format_message_variable::")
+        }.map { $0.id })
+        let protocolRuleIDs = Set(pool.filter { e in
+            if protocolFormatIDs.contains(e.id) { return false }
+            let c = e.content
+            let t = e.title.lowercased()
+            return c.contains("<变量更新规则>") || c.contains("变量更新规则") || t.contains("变量更新规则") || t.contains("变量处理指令") || t.contains("mvu")
+        }.map { $0.id })
+        let hasMvuLore = !input.mvuStatData.isEmpty || !protocolFormatIDs.isEmpty || !protocolRuleIDs.isEmpty
+        // MVU 卡的状态协议与阶段分支配件往往依赖大段规则；在不挤占历史预算的前提下放宽世界书预算，
+        // 否则 25% 预算会先被低优先级风味常驻占满，导致模型收不到变量输出指令。
+        let mvuLoreBudget = min(12000, max(0, totalBudget - historyBudget - 600))
+        let effectiveLoreBudget = hasMvuLore ? max(loreBudget, mvuLoreBudget) : loreBudget
         let scanDepth = max(1, input.loreScanDepth)
         let scanMessages = Array(cleanHistory.suffix(scanDepth))
         let rawScan = scanMessages.map { MessageTextSanitizer.displayText($0.content) }.joined(separator: "\n")
         let scanText = applyPromptRules(rawScan, rules: input.textRules, depth: 0)
         let world = WorldEngine.resolve(
             entries: pool, scanText: scanText, vectorQuery: scanText, vectorEnabled: input.vectorEnabled,
-            tokenBudget: loreBudget, maxEntries: max(1, input.loreMaxEntries),
+            tokenBudget: effectiveLoreBudget, maxEntries: max(1, input.loreMaxEntries),
             messageCount: cleanHistory.count, generationType: input.generationType,
-            queryEmbedding: input.queryEmbedding, entryEmbeddings: input.worldEmbeddings
+            queryEmbedding: input.queryEmbedding, entryEmbeddings: input.worldEmbeddings,
+            protocolFormatIDs: protocolFormatIDs, protocolRuleIDs: protocolRuleIDs, dynamicIDs: dynamicLoreIDs
         )
         let matchedTitles = world.selected.map { $0.title }
 

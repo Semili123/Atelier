@@ -12,7 +12,23 @@ enum MessageTextSanitizer {
     /// 通常自闭合或为空的状态栏/前端占位标签。
     private static let placeholderTags = ["StatusPlaceHolderImpl"]
 
-    static func displayText(_ raw: String) -> String {
+    /// 从消息里提取 `<options>选项1|选项2|...</options>` 的候选项（取最后一组）。
+    static func options(in raw: String) -> [String] {
+        guard !raw.isEmpty, let re = try? NSRegularExpression(
+            pattern: "<\\s*options\\b[^>]*>([\\s\\S]*?)<\\s*/\\s*options\\s*>",
+            options: [.caseInsensitive]
+        ) else { return [] }
+        let ns = raw as NSString
+        let matches = re.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+        guard let last = matches.last, last.numberOfRanges >= 2 else { return [] }
+        let body = ns.substring(with: last.range(at: 1))
+        return body
+            .components(separatedBy: "|")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    static func displayText(_ raw: String, renderOptions: Bool = false) -> String {
         guard !raw.isEmpty else { return "" }
         var text = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -20,6 +36,30 @@ enum MessageTextSanitizer {
         guard text.contains("<") else {
             return text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
+
+        // `<options>` 是角色卡给玩家的行动选项：给模型/摘要的上下文里隐藏避免复读，阅读区渲染为编号列表。
+        let optionPattern = "<\\s*options\\b[^>]*>[\\s\\S]*?<\\s*/\\s*options\\s*>"
+        if let re = try? NSRegularExpression(pattern: optionPattern, options: [.caseInsensitive]) {
+            let ns = text as NSString
+            let matches = re.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            if !matches.isEmpty {
+                if renderOptions, let last = matches.last, last.numberOfRanges >= 1 {
+                    let lastBody = ns.substring(with: last.range)
+                    let opts = options(in: lastBody)
+                    let block = opts.isEmpty ? "" : "【可选行动】\n" + opts.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+                    var rebuilt = text
+                    for (idx, m) in matches.enumerated().reversed() {
+                        let replacement = idx == matches.count - 1 ? block : ""
+                        let r = Range(m.range, in: rebuilt)
+                        if let r { rebuilt.replaceSubrange(r, with: replacement) }
+                    }
+                    text = rebuilt
+                } else {
+                    text = re.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: "")
+                }
+            }
+        }
+        text = text.replacingOccurrences(of: "<\\s*/?\\s*options\\b[^>]*>", with: "", options: [.regularExpression, .caseInsensitive])
 
         for tag in pairedControlTags {
             // 完整区块：<Tag ...>...</Tag>

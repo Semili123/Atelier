@@ -304,7 +304,7 @@ struct NativeReadingView: NSViewRepresentable {
                     style.lineSpacing = 5.5
                     style.paragraphSpacing = 12
                     style.lineBreakMode = .byWordWrapping
-                    let sanitized = MessageTextSanitizer.displayText(msg.content)
+                    let sanitized = MessageTextSanitizer.displayText(msg.content, renderOptions: true)
                     let text = RegexTextEngine.applyDisplay(sanitized, rules: view.displayRules, role: msg.role, depth: view.messages.count - 1 - idx)
                     attr.append(self.dialogueStyledString(text + "\n", font: bodyFont, color: NSColor.labelColor, paragraphStyle: style, dialogueColor: dialogueColor))
 
@@ -352,7 +352,7 @@ struct NativeReadingView: NSViewRepresentable {
                     style.paragraphSpacing = 12
                     style.lineBreakMode = .byWordWrapping
                     let live: String
-                    let cleanedStream = RegexTextEngine.applyDisplay(MessageTextSanitizer.displayText(view.streamingText), rules: view.displayRules, role: "assistant", depth: 0)
+                    let cleanedStream = RegexTextEngine.applyDisplay(MessageTextSanitizer.displayText(view.streamingText, renderOptions: true), rules: view.displayRules, role: "assistant", depth: 0)
                     if cleanedStream.isEmpty {
                         live = view.isStreaming && !view.streamingText.isEmpty ? "…" : (view.streamingText.isEmpty ? "…" : "")
                     } else {

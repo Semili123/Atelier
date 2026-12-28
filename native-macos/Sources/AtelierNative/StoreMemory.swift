@@ -41,7 +41,7 @@ extension Store {
             loreMaxEntries: loreMaxEntries,
             generationType: generationType,
             mvuSnapshot: MvuEngine.buildContextPrompt(statData: session?.mvuStatData ?? [:]),
-            queryEmbedding: embCtx.query,
+            mvuStatData: session?.mvuStatData ?? [:],
             worldEmbeddings: embCtx.world,
             ragEmbeddings: embCtx.rag
         ))

@@ -42,7 +42,7 @@ struct AtelierNativeApp: App {
             }
 
             CommandMenu("酒馆") {
-                Button("酒馆状态（右栏）") {
+                Button("状态星盘（右栏）") {
                     store.cardDetailId = nil
                     store.inspectorTab = .status
                     store.showInspector = true

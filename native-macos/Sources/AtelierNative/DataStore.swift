@@ -730,6 +730,7 @@ final class Store: ObservableObject {
         if isGenerating { stopGenerating() }
         selectedCharacterId = item.characterId
         selectedSessionKey = item.key
+        hydrateMvuIfNeeded(for: item.key, persist: false)
         sidebarSelection = "sess:\(item.key)"
         cardDetailId = nil
         mainTab = .chat
@@ -2380,6 +2381,93 @@ enum SelfTest {
         let mvuVM = MvuEngine.buildStatusViewModel(statData: mvuAfter, receipts: [])
         let mvuTimeKept = (mvuAfter["时间"] as? String) == "黄昏"
         check(affinity == 7 && (items?.count ?? 0) == 1 && mvuAtomic && mvuTimeKept && mvuParseOK && mvuAnalysis == "变化" && mvuInit != nil && !mvuVM.groups.isEmpty, "MVU 引擎：Patch/delta 结算、非法路径原子回滚、标签解析与状态视图")
+
+        // 0.8.14：真实 MVU 卡初始化协议（[InitVar] YAML + 开场白 JSONPatch + insert / insert 别名 + _ 只读字段）
+        let initYAML = """
+        时间:
+          日期: 2024年12月6日
+          时段: 下午
+          星期: 周五
+        郑怡云:
+          攻略阶段: 0
+          是否怀孕: false
+        安诺:
+          计划阶段: 接近
+        凌小北:
+          互动度: 30
+        """
+        let yamlParsed = MvuEngine.parseInitVar(initYAML)
+        let greetingPatchMsg = "<UpdateVariable><Analysis>开场</Analysis><JSONPatch>[{\"op\":\"replace\",\"path\":\"/时间/日期\",\"value\":\"2024年11月15日\"},{\"op\":\"replace\",\"path\":\"/郑怡云/攻略阶段\",\"value\":8},{\"op\":\"insert\",\"path\":\"/新增/清单/-\",\"value\":\"x\"},{\"op\":\"replace\",\"path\":\"/_只读\",\"value\":1}]</JSONPatch></UpdateVariable>"
+        var mergedState: [String: Any] = yamlParsed ?? [:]
+        var mv814OK = false
+        if case .success(_, let ops) = MvuEngine.parsePatches(inMessage: greetingPatchMsg),
+           case .success(let payload) = MvuEngine.applyPatches(current: mergedState, operations: ops) {
+            mergedState = payload.next
+            let timeDict = mergedState["时间"] as? [String: Any]
+            let zheng = mergedState["郑怡云"] as? [String: Any]
+            let an = mergedState["安诺"] as? [String: Any]
+            let lin = mergedState["凌小北"] as? [String: Any]
+            let added = mergedState["新增"] as? [String: Any]
+            let dateStr = timeDict?["日期"] as? String
+            let stage = (zheng?["攻略阶段"] as? NSNumber)?.doubleValue ?? -1
+            let preg = zheng?["是否怀孕"] as? Bool
+            let plan = an?["计划阶段"] as? String
+            let interact = (lin?["互动度"] as? NSNumber)?.doubleValue ?? -1
+            mv814OK = dateStr == "2024年11月15日" && stage == 8 && preg == false && plan == "接近" && interact == 30 && (added?["清单"] as? [Any])?.count == 1 && mergedState["_只读"] == nil
+        }
+        check(mv814OK, "状态变量初始化：YAML [InitVar] + 开场白 JSONPatch(replace/insert) 合并，只读 _ 字段被忽略")
+
+        let ejsTemplate = "<%_ if (getvar('stat_data.郑怡云.攻略阶段') < 16) { _%>低阶段<%_ } else if (getvar('stat_data.郑怡云.攻略阶段') >= 16 && getvar('stat_data.郑怡云.攻略阶段') < 41) { _%>中阶段<%_ } else { _%>高阶段<%_ } _%>|阶段=<%= getvar('stat_data.安诺.计划阶段') %>|<%_ if (getvar('stat_data.不存在') === undefined) { _%>未定义<%_ } _%>"
+        let ejsLow = CardTemplateEngine.render(ejsTemplate, statData: mergedState)
+        var highState = mergedState
+        var zhengHigh = (highState["郑怡云"] as? [String: Any]) ?? [:]
+        zhengHigh["攻略阶段"] = 140
+        highState["郑怡云"] = zhengHigh
+        let ejsHigh = CardTemplateEngine.render(ejsTemplate, statData: highState)
+        let fmtMacro = CardTemplateEngine.replaceMessageVariableMacros("快照：{{format_message_variable::stat_data}}", statData: mergedState)
+        check(ejsLow == "低阶段|阶段=接近|未定义" && ejsHigh == "高阶段|阶段=接近|未定义" && fmtMacro.contains("\"攻略阶段\":8") && !fmtMacro.contains("format_message_variable") && !ejsLow.contains("<%"), "EJS 条件模板（getvar / if / else if / else / undefined）与 format_message_variable 宏展开")
+
+        let paddedEJS = "<%_ if (false) { _%>" + String(repeating: "占位", count: 2000) + "<%_ } _%>" + ejsTemplate
+        let ejsCard = CharacterCard(id: "ejs-card", name: "模板卡", description: "", personality: "", scenario: "", firstMessage: "", alternateGreetings: [], tags: [], avatarURL: nil, portraitURL: nil, loreEntries: [
+            LoreEntry(id: "ejs-lore", title: "阶段指引", keys: ["状态"], content: paddedEJS, constant: true, position: 0, order: 1),
+            LoreEntry(id: "ejs-macro", title: "变量快照", keys: [], content: "<status_current_variables>{{format_message_variable::stat_data}}</status_current_variables>", constant: true, position: 0, order: 2)
+        ], creatorNotes: "", systemPrompt: "")
+        let ejsPrompt = PromptEngine.assemble(PromptEngine.Input(
+            card: ejsCard, preset: nil, userName: "玩家", userDescription: "", history: [ChatMessage(id: "e1", role: "user", content: "查看状态", createdAt: FormattingHelpers.nowISO())], contextLength: 4096, extraInstruction: "", worldBooks: [], sessionWorldBookIds: [], memorySummary: "", memoryBook: [], ragDocuments: [], sessionMacroVariables: [:], globalMacroVariables: [:], extensions: [], textRules: [], model: "m", contextBudgetRatio: 0.6, ragTopK: 4, vectorEnabled: false, sessionMessages: [], loreBudgetRatio: 0.05, loreMaxEntries: 8,
+            mvuSnapshot: MvuEngine.buildContextPrompt(statData: mergedState), mvuStatData: mergedState
+        ))
+        let ejsPromptSys = ejsPrompt.messages.first?.content ?? ""
+        check(ejsPrompt.matchedLoreTitles.contains("阶段指引") && ejsPromptSys.contains("低阶段|阶段=接近|未定义") && !ejsPromptSys.contains("中阶段") && ejsPromptSys.contains("\"攻略阶段\":8") && !ejsPromptSys.contains("<%"), "提示词装配：世界书 EJS 先按状态渲染再计 Token 预算，变量宏注入最新状态")
+
+        // 真实 MVU 卡（自检使用隔离副本，不改写用户真实 shards）
+        if let realMvuCard = store.characters.first(where: { store.cardUsesMvu($0) }),
+           let realSession = store.sessions.first(where: { $0.characterId == realMvuCard.id && !$0.isArchived }) {
+            let realVM = MvuEngine.buildStatusViewModel(statData: realSession.mvuStatData, receipts: realSession.mvuReceipts)
+            check(!realSession.mvuStatData.isEmpty && !realVM.groups.isEmpty && !realVM.timeSummary.isEmpty, "真实 MVU 角色卡「\(realMvuCard.name)」自动初始化状态（\(realSession.mvuStatData.count) 组 / \(realVM.groups.count) 张状态卡）")
+            if let firstRealEJS = realMvuCard.loreEntries.first(where: { $0.content.contains("<%") }) {
+                let rendered = CardTemplateEngine.render(firstRealEJS.content, statData: realSession.mvuStatData)
+                check(!rendered.contains("<%") && !rendered.contains("%>"), "真实角色卡「\(realMvuCard.name)」的 EJS 世界书条目可渲染为纯文本")
+            }
+            check(realVM.groups.contains(where: { $0.rows.contains(where: { $0.progress != nil }) || $0.rows.contains(where: { $0.boolValue != nil }) }), "真实角色卡状态卡包含数值进度/布尔胶囊字段")
+            let realPrompt = PromptEngine.assemble(PromptEngine.Input(
+                card: realMvuCard, preset: nil, userName: store.personaName.isEmpty ? "玩家" : store.personaName, userDescription: "", history: realSession.messages, contextLength: 16384, extraInstruction: "", worldBooks: store.worldBooks, sessionWorldBookIds: realSession.contextBinding?.worldBookIds ?? [], memorySummary: "", memoryBook: [], ragDocuments: [], sessionMacroVariables: realSession.macroVariables, globalMacroVariables: [:], extensions: [], textRules: store.textRules, model: "fixture-model", contextBudgetRatio: 0.25, ragTopK: 4, vectorEnabled: false, sessionMessages: realSession.messages, loreScanDepth: 12, loreBudgetRatio: 0.25, loreMaxEntries: 24,
+                mvuSnapshot: MvuEngine.buildContextPrompt(statData: realSession.mvuStatData), mvuStatData: realSession.mvuStatData
+            ))
+            let realPromptJoined = realPrompt.messages.map { $0.content }.joined(separator: "\n")
+            let hasRule = realPromptJoined.contains("<变量更新规则>")
+            let hasInstruction = realPromptJoined.contains("<status_current_variables>") && realPromptJoined.contains("攻略阶段")
+            let hasStage = realPromptJoined.contains("<zhengyiyun_staged_performance>")
+            let noRawEJS = !realPromptJoined.contains("<%") && !realPromptJoined.contains("format_message_variable")
+            check(hasRule && hasInstruction && hasStage && noRawEJS, "真实 MVU 角色卡提示词包含变量规则/输出指令/阶段分支并注入最新状态（命中 \(realPrompt.matchedLoreTitles.count) 条世界书）")
+        } else {
+            check(true, "未检测到真实 MVU 角色卡，跳过真实卡校验")
+        }
+
+        let optionReply = "夜深了。\n<options>先睡一会|走到窗边看看|开口问她</options>"
+        let hiddenReply = MessageTextSanitizer.displayText(optionReply)
+        let shownReply = MessageTextSanitizer.displayText(optionReply, renderOptions: true)
+        let parsedOptions = MessageTextSanitizer.options(in: optionReply)
+        check(parsedOptions == ["先睡一会", "走到窗边看看", "开口问她"] && !hiddenReply.contains("窗边") && !hiddenReply.contains("<options") && shownReply.contains("1. 先睡一会") && shownReply.contains("3. 开口问她") && !shownReply.contains("<options"), "角色卡 <options> 行动选项：提示词/摘要中隐藏，阅读区编号渲染并可供原生选项栏点击")
 
         let oaResp = "{\"data\":[{\"embedding\":[0.1,0.2],\"index\":0},{\"embedding\":[0.3,0.4],\"index\":1}]}".data(using: .utf8)!
         let oaVecs = (try? EmbeddingEngine.parseResponse(oaResp, protocolName: "openai")) ?? []

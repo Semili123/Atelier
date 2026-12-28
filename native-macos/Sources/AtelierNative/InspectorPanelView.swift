@@ -376,40 +376,58 @@ struct StatusContextForm: View {
             }
 
             let mvuVM = MvuEngine.buildStatusViewModel(statData: effectiveMvu, receipts: store.currentSession?.mvuReceipts ?? [])
+            let mvuCardDetected = store.cardUsesMvu(store.currentCharacter)
             Section {
                 if effectiveMvu.isEmpty {
-                    Text("当前会话尚无已结算变量。开场白含 <initvar> 或角色回复含 <UpdateVariable> / <JSONPatch> 时会自动初始化并本地结算。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    HStack(spacing: 6) {
-                        Label(mvuVM.timeSummary, systemImage: "clock")
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(mvuCardDetected
+                             ? "检测到这张角色卡声明了 MVU 状态变量，但开场白和 [InitVar] 世界书里暂未读到可初始化的数据。"
+                             : "当前会话尚无已结算的状态变量。开场白里的 <UpdateVariable>/<JSONPatch>、<initvar> 或 [InitVar] 世界书会在载入时自动初始化。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Spacer(minLength: 4)
-                        if mvuVM.changedCount > 0 {
-                            Text("上轮 \(mvuVM.changedCount) 项变更")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(Brand.accent)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if mvuCardDetected, let key = store.currentSession?.key {
+                            Button("从开场白重新读取") { store.resetMvuState(sessionKey: key) }
+                                .lmButton(.soft, size: .mini)
+                                .font(.caption)
                         }
                     }
-                    if !mvuVM.tags.isEmpty {
-                        Text(mvuVM.tags.map { "#\($0)" }.joined(separator: "  "))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Label(mvuVM.timeSummary, systemImage: "clock")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                            if mvuVM.changedCount > 0 {
+                                Text("最近变更 \(mvuVM.changedCount) 项")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(Brand.accent)
+                            }
+                        }
+                        if !mvuVM.tags.isEmpty {
+                            Text(mvuVM.tags.map { "#\($0)" }.joined(separator: "  "))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let latest = store.currentSession?.mvuReceipts.last(where: { !$0.analysis.isEmpty }) {
+                            Text(latest.analysis)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(4)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let notice = store.mvuNotice, !notice.isEmpty {
+                            Text(notice)
+                                .font(.caption2)
+                                .foregroundStyle(notice.contains("失败") ? .orange : .secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                    if let latest = store.currentSession?.mvuReceipts.last(where: { !$0.analysis.isEmpty }) {
-                        Text(latest.analysis)
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    if let notice = store.mvuNotice, !notice.isEmpty {
-                        Text(notice)
-                            .font(.caption2)
-                            .foregroundStyle(notice.contains("失败") ? .orange : .secondary)
-                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     if mvuVM.groups.isEmpty {
                         Text("变量树为空对象，等待下一次规则结算。")
                             .font(.caption)
@@ -421,14 +439,20 @@ struct StatusContextForm: View {
                 }
             } header: {
                 HStack(spacing: 6) {
-                    Text("剧情状态 · \(effectiveMvu.isEmpty ? "未初始化" : "已结算")")
+                    Text("角色状态")
+                    Text(effectiveMvu.isEmpty ? "未初始化" : "已就绪")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(effectiveMvu.isEmpty ? Color.secondary : Brand.accent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill((effectiveMvu.isEmpty ? Color.secondary : Brand.accent).opacity(0.12)))
                     Spacer(minLength: 4)
                     if !effectiveMvu.isEmpty, let key = store.currentSession?.key {
-                        Button("清空") { store.resetMvuState(sessionKey: key) }
+                        Button("重读") { store.resetMvuState(sessionKey: key) }
                             .buttonStyle(.plain)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-                            .help("清空当前会话变量，之后会从开场白重新初始化")
+                            .help("清除当前状态变量，并从开场白 / [InitVar] 重新读取")
                     }
                 }
             }
@@ -516,19 +540,41 @@ struct MvuRowView: View {
     var indented: Bool = false
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+        HStack(alignment: .center, spacing: 6) {
             Text(row.label)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .padding(.leading, indented ? 8 : 0)
                 .lineLimit(1)
             Spacer(minLength: 4)
-            if !row.tags.isEmpty {
+            if let boolValue = row.boolValue {
+                Text(row.valueText)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(boolValue ? Brand.accent : Color.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill((boolValue ? Brand.accent : Color.secondary).opacity(0.12)))
+            } else if !row.tags.isEmpty {
                 Text(row.tags.prefix(4).map { "#\($0)" }.joined(separator: " "))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                     .multilineTextAlignment(.trailing)
+            } else if let progress = row.progress {
+                HStack(spacing: 5) {
+                    Capsule()
+                        .fill(Color.secondary.opacity(0.16))
+                        .frame(width: 42, height: 5)
+                        .overlay(alignment: .leading) {
+                            Capsule()
+                                .fill(Brand.accent)
+                                .frame(width: max(3, 42 * CGFloat(min(1, max(0, progress)))), height: 5)
+                        }
+                    Text(row.valueText)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.primary.opacity(0.86))
+                        .lineLimit(1)
+                }
             } else {
                 Text(row.valueText)
                     .font(.caption.monospacedDigit())

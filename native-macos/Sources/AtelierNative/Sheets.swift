@@ -78,7 +78,7 @@ struct CommandPaletteView: View {
 
     private var filteredItems: [PaletteItem] {
         var all: [PaletteItem] = [
-            PaletteItem(id: "cmd-status", title: "切换到酒馆状态", subtitle: "右栏 · 剧情变量与罗盘", icon: "rectangle.righthalf.inset.filled") {
+            PaletteItem(id: "cmd-status", title: "切换到状态星盘", subtitle: "右栏 · 角色状态变量与阶段", icon: "rectangle.righthalf.inset.filled") {
                 self.store.cardDetailId = nil; self.store.inspectorTab = .status; self.store.showInspector = true
             },
             PaletteItem(id: "cmd-session", title: "打开本局设置", subtitle: "右栏 · 会话信息与预设/模型", icon: "slider.horizontal.3") {

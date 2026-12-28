@@ -906,6 +906,7 @@ struct ComposerFooter: View {
 
     private func composerBox(_ session: SessionItem) -> some View {
         VStack(spacing: 5) {
+            CharacterOptionsBar()
             QuickReplyBarView()
             messageActionBar
 

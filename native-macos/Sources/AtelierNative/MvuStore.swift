@@ -1,49 +1,158 @@
 import Foundation
 
 extension Store {
-    // MARK: - MVU 状态初始化与结算
+    // MARK: - 角色状态变量（MVU）初始化与结算
 
-    /// 从开场白/角色卡中提取 <initvar> 等初始变量（仅在会话尚未有变量时）。
+    /// 粗检测角色卡是否声明了 MVU / 状态变量协议，用于未初始化时给出更准确的引导。
+    func cardUsesMvu(_ card: CharacterCard?) -> Bool {
+        guard let card else { return false }
+        let texts = [card.firstMessage] + card.alternateGreetings + card.loreEntries.map { $0.title + "\n" + $0.content }
+        for text in texts {
+            if text.range(of: "<\\s*(UpdateVariable|JSONPatch|initvar|status_current_variables)\\b", options: [.regularExpression, .caseInsensitive]) != nil { return true }
+            if MvuEngine.isInitVarEntry(text) { return true }
+        }
+        return false
+    }
+
+    private enum MvuInitOrigin {
+        case greetingTag
+        case initVarEntry
+        case greetingPatch
+        case historyPatch
+
+        var label: String {
+            switch self {
+            case .greetingTag: return "开场白 <initvar>"
+            case .initVarEntry: return "[InitVar] 世界书"
+            case .greetingPatch: return "开场白 <UpdateVariable>"
+            case .historyPatch: return "历史消息补丁"
+            }
+        }
+    }
+
+    /// 为尚未初始化的会话补齐状态变量：
+    /// 1. 解析 `<initvar>` / `<status_current_variables>`（JSON 或 YAML）作为底稿；
+    /// 2. 没有显式底稿时读取角色卡/绑定世界书里的 `[InitVar]` 世界书条目（YAML / JSON）；
+    /// 3. 按时间顺序回放开场白与历史助手消息里的 `<UpdateVariable><JSONPatch>`，
+    ///    这样使用「开场白内 JSONPatch 初始化」的真实 MVU 卡（如母上攻略）也能直接进入已结算状态。
     func hydrateMvuIfNeeded(for sessionKey: String, persist: Bool = false) {
         guard let idx = sessions.firstIndex(where: { $0.key == sessionKey }) else { return }
         guard sessions[idx].mvuStatData.isEmpty else { return }
-        var candidates: [String] = sessions[idx].messages.filter { $0.role == "assistant" && !$0.excludeFromContext }.map { $0.content }
-        if let c = characters.first(where: { $0.id == sessions[idx].characterId }) {
-            candidates.append(c.firstMessage)
-            candidates.append(contentsOf: c.alternateGreetings)
+        let session = sessions[idx]
+        let card = characters.first(where: { $0.id == session.characterId })
+        let linkedIds = session.contextBinding?.worldBookIds ?? []
+        let linkedEntries = worldBooks.filter { linkedIds.contains($0.id) }.flatMap { $0.entries }
+        let cardEntries = card?.loreEntries ?? []
+        let initVarEntries = (cardEntries + linkedEntries).filter { MvuEngine.isInitVarEntry($0.title) }
+
+        let assistantMessages = session.messages.filter { $0.role == "assistant" && !$0.excludeFromContext }
+        var greetingCandidates: [String] = assistantMessages.map { $0.content }
+        if let c = card {
+            greetingCandidates.append(c.firstMessage)
+            greetingCandidates.append(contentsOf: c.alternateGreetings)
         }
-        var initial: [String: Any]?
-        for text in candidates {
-            if let data = MvuEngine.parseInitFromText(text) {
-                initial = data
+
+        // 1) 显式初始化标签
+        var base: [String: Any]?
+        var origin: MvuInitOrigin = .greetingPatch
+        for text in greetingCandidates {
+            if text.range(of: "<\\s*initvar\\b", options: [.regularExpression, .caseInsensitive]) != nil,
+               let parsed = MvuEngine.parseInitVar(text) {
+                base = parsed
+                origin = .greetingTag
+                break
+            }
+            if let parsed = MvuEngine.parseInitFromText(text) {
+                base = parsed
+                origin = .greetingTag
                 break
             }
         }
-        guard let data = initial else { return }
-        applyMvuInitialState(data, to: idx)
-        if persist { _ = persistSession(key: sessionKey) }
-    }
-
-    private func applyMvuInitialState(_ data: [String: Any], to idx: Int) {
-        sessions[idx].mvuStatData = data
-        let now = FormattingHelpers.nowISO()
-        let changes: [MvuChange] = data.keys.sorted().prefix(12).map { key in
-            MvuChange(
-                path: "/stat_data/" + MvuEngine.escapeSegment(key),
-                op: "add",
-                before: nil,
-                after: MvuValue(any: data[key] ?? NSNull())
-            )
+        // 2) [InitVar] 世界书兜底（即使条目被禁用也会读取，符合 MVU 约定）
+        if base == nil {
+            for entry in initVarEntries {
+                if let parsed = MvuEngine.parseInitVar(entry.content) {
+                    base = parsed
+                    origin = .initVarEntry
+                    break
+                }
+            }
         }
-        let receipt = MvuReceipt(
-            id: "mvu-\(UUID().uuidString.lowercased())",
-            at: now,
-            messageId: "",
-            analysis: "从开场白/角色卡初始化变量",
-            changes: changes
-        )
-        sessions[idx].mvuReceipts.append(receipt)
+
+        var state = base ?? [:]
+        var receipts: [MvuReceipt] = []
+        let baseOrigin = origin
+        var recallNotice: String?
+        if !state.isEmpty {
+            let changes: [MvuChange] = state.keys.sorted().prefix(12).map { key in
+                MvuChange(
+                    path: "/stat_data/" + MvuEngine.escapeSegment(key),
+                    op: "add",
+                    before: nil,
+                    after: MvuValue(any: state[key] ?? NSNull())
+                )
+            }
+            receipts.append(MvuReceipt(
+                id: "mvu-\(UUID().uuidString.lowercased())",
+                at: FormattingHelpers.nowISO(),
+                messageId: "",
+                analysis: baseOrigin == .initVarEntry ? "从 [InitVar] 世界书初始化变量" : "从开场白初始化变量",
+                changes: changes
+            ))
+        }
+
+        // 3) 按顺序回放消息里的 JSONPatch（开场白 + 尚未结算的后续回复）
+        var patchApplied = false
+        for msg in assistantMessages {
+            switch MvuEngine.parsePatches(inMessage: msg.content) {
+            case .none:
+                continue
+            case .failure(let message):
+                recallNotice = "变量解析失败：\(message)"
+                continue
+            case .success(let analysis, let operations):
+                guard !operations.isEmpty else { continue }
+                var result = MvuEngine.applyPatches(current: state, operations: operations)
+                // 底稿与开场白补丁结构冲突时，回退为空状态应用一次，保证新开一局仍可运行。
+                if case .failure = result, !state.isEmpty,
+                   case .success(let retry) = MvuEngine.applyPatches(current: [:], operations: operations) {
+                    result = .success(retry)
+                }
+                switch result {
+                case .failure(let error):
+                    recallNotice = "变量结算失败：\(error.localizedDescription)"
+                case .success(let payload):
+                    state = payload.next
+                    patchApplied = true
+                    receipts.append(MvuReceipt(
+                        id: "mvu-\(UUID().uuidString.lowercased())",
+                        at: FormattingHelpers.nowISO(),
+                        messageId: msg.id,
+                        analysis: analysis ?? "",
+                        changes: payload.changes
+                    ))
+                }
+            }
+        }
+
+        guard !state.isEmpty else {
+            if persist, let notice = recallNotice { mvuNotice = notice }
+            return
+        }
+        sessions[idx].mvuStatData = state
+        sessions[idx].mvuReceipts.append(contentsOf: receipts)
         trimMvuReceipts(&sessions[idx])
+
+        if persist {
+            let sourceLabel = base == nil ? (patchApplied ? MvuInitOrigin.greetingPatch.label : "角色卡") : baseOrigin.label
+            let total = receipts.reduce(0) { $0 + $1.changes.count }
+            if let notice = recallNotice {
+                mvuNotice = "\(notice)（已载入 \(sourceLabel)）"
+            } else {
+                mvuNotice = "已从 \(sourceLabel) 读取状态变量：\(total) 项"
+            }
+            _ = persistSession(key: sessionKey)
+        }
     }
 
     private func trimMvuReceipts(_ session: inout SessionItem) {
@@ -71,9 +180,13 @@ extension Store {
         }()
         guard let msg else { return false }
 
-        // 没有变量时先尝试从本条/开场白初始化
+        // 没有变量时先尝试从开场白 / [InitVar] / 历史 Patch 初始化；初始化会同时应用本条消息的 Patch。
         if sessions[idx].mvuStatData.isEmpty {
             hydrateMvuIfNeeded(for: sessionKey, persist: false)
+        }
+        // 同一条消息已经结算过（包括开场白在 hydrate 中的初始化回放）时不再重复应用 delta。
+        if !msg.id.isEmpty, sessions[idx].mvuReceipts.contains(where: { $0.messageId == msg.id }) {
+            return false
         }
 
         var changed = false
@@ -81,7 +194,7 @@ extension Store {
         case .none:
             break
         case .failure(let message):
-            mvuNotice = "MVU 变量结算失败：\(message)"
+            mvuNotice = "状态变量结算失败：\(message)"
         case .success(let analysis, let operations):
             guard !operations.isEmpty else {
                 if sessions[idx].mvuStatData.isEmpty { mvuNotice = nil }
@@ -90,7 +203,7 @@ extension Store {
             let result = MvuEngine.applyPatches(current: sessions[idx].mvuStatData, operations: operations)
             switch result {
             case .failure(let error):
-                mvuNotice = "MVU 变量结算失败：\(error.localizedDescription)"
+                mvuNotice = "状态变量结算失败：\(error.localizedDescription)"
             case .success(let payload):
                 sessions[idx].mvuStatData = payload.next
                 let receipt = MvuReceipt(
@@ -103,20 +216,24 @@ extension Store {
                 sessions[idx].mvuReceipts.append(receipt)
                 trimMvuReceipts(&sessions[idx])
                 changed = true
-                mvuNotice = payload.changes.isEmpty ? "本轮变量没有实际变化" : "已结算变量：\(payload.changes.count) 项变更"
+                mvuNotice = payload.changes.isEmpty ? "本轮变量没有实际变化" : "已结算状态变量：\(payload.changes.count) 项变更"
             }
         }
         if changed && persist { _ = persistSession(key: sessionKey) }
         return changed
     }
 
-    /// 手动清空当前会话的已结算变量与回执（用于重开一局或变量写坏时恢复）。
+    /// 手动清空当前会话的已结算变量与回执，并立刻从开场白 / [InitVar] 重新读取。
     func resetMvuState(sessionKey: String) {
         guard let idx = sessions.firstIndex(where: { $0.key == sessionKey }), !sessions[idx].isArchived else { return }
         sessions[idx].mvuStatData = [:]
         sessions[idx].mvuReceipts = []
-        mvuNotice = "已清空当前会话的剧情变量；发送或载入开场白后会重新初始化。"
+        mvuNotice = nil
         _ = persistSession(key: sessionKey)
         hydrateMvuIfNeeded(for: sessionKey, persist: true)
+        if sessions[idx].mvuStatData.isEmpty {
+            mvuNotice = "已清空状态变量；这张角色卡的开场白与世界书中没有可读取的初始化变量。"
+            _ = persistSession(key: sessionKey)
+        }
     }
 }

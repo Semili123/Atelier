@@ -329,6 +329,18 @@ enum MvuEngine {
         }
     }
 
+    /// 兼容 StageDog MVU 与标准 JSON Patch 中常见的操作别名。
+    static func canonicalOp(_ raw: String) throws -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "add", "insert": return "add"
+        case "replace", "set", "update": return "replace"
+        case "remove", "delete": return "remove"
+        case "delta": return "delta"
+        default:
+            throw MvuError.message("不支持的操作类型：\(raw)")
+        }
+    }
+
     /// 原子事务：所有操作在副本上成功后才返回新状态；任何一步出错则原状态不变。
     static func applyPatches(
         current: [String: Any],
@@ -341,13 +353,13 @@ enum MvuEngine {
         var statNode = MvuValue(any: current)
         let changesCollector = ChangeCollector()
         do {
-            for (i, rawOp) in operations.enumerated() {
-                let op = rawOp.op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                guard ["add", "replace", "remove", "delta"].contains(op) else {
-                    throw MvuError.message("不支持的操作类型：\(rawOp.op)")
-                }
+            for rawOp in operations {
+                let rawKind = rawOp.op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let op = try canonicalOp(rawKind)
                 let (pointer, segments) = try normalizePointer(rawOp.path)
                 let statSegments = Array(segments.dropFirst())
+                // MVU 约定下划线开头的字段为只读元数据，模型误输出修改时静默跳过而不回滚整批操作。
+                if statSegments.contains(where: { $0.hasPrefix("_") }) { continue }
                 if op != "remove" && rawOp.value == nil {
                     throw MvuError.message("\(statSegments.joined(separator: "/")) 缺少 value")
                 }
@@ -402,8 +414,7 @@ enum MvuEngine {
                         after: after
                     ))
                 }
-                _ = i
-            }
+                }
             let data = try JSONSerialization.data(withJSONObject: statNode.anyValue, options: [.sortedKeys])
             guard data.count <= maxBytes else {
                 return .failure(.message("变量总量超过上限（\(maxBytes / 1024) KB），已拒绝本次写入"))
@@ -527,8 +538,7 @@ enum MvuEngine {
             for m in matches {
                 let block = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
                 if block.isEmpty { continue }
-                guard let data = block.data(using: .utf8),
-                      let parsed = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+                guard let parsed = parseFirstJSONObjectOrArray(in: block) else {
                     return .failure("回复中的 JSONPatch 不是合法 JSON。")
                 }
                 do {
@@ -556,6 +566,158 @@ enum MvuEngine {
             }
         }
         return .none
+    }
+
+    // MARK: 初始变量（[InitVar] YAML / JSON 兼容）
+
+    static func isInitVarEntry(_ title: String) -> Bool {
+        title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().contains("[initvar]")
+    }
+
+    private static func cleanInitBlocks(_ raw: String) -> [String] {
+        var blocks: [String] = []
+        for pattern in ["<initvar[^>]*>([\\s\\S]*?)</initvar>", "<status_current_variables[^>]*>([\\s\\S]*?)</status_current_variables>"] {
+            if let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                let ns = raw as NSString
+                for m in re.matches(in: raw, range: NSRange(location: 0, length: ns.length)) {
+                    blocks.append(ns.substring(with: m.range(at: 1)))
+                }
+            }
+        }
+        if let re = try? NSRegularExpression(pattern: "```(?:json|yaml|yml|JSON|YAML)?\\s*([\\s\\S]*?)```") {
+            let ns = raw as NSString
+            for m in re.matches(in: raw, range: NSRange(location: 0, length: ns.length)) {
+                blocks.append(ns.substring(with: m.range(at: 1)))
+            }
+        }
+        blocks.append(raw)
+        return blocks
+    }
+
+    private static func normalizeInitDict(_ raw: [String: Any]) -> [String: Any]? {
+        var candidate = (raw["stat_data"] as? [String: Any]) ?? raw
+        if candidate["op"] is String && candidate["path"] is String { return nil }
+        if candidate.count <= 2, (candidate["operations"] is [Any] || candidate["ops"] is [Any]) { return nil }
+        if candidate.isEmpty { return nil }
+        if let bytes = try? JSONSerialization.data(withJSONObject: candidate, options: [.sortedKeys]), bytes.count > maxJSONBytes { return nil }
+        if candidate.values.contains(where: { $0 is NSNull }) {
+            candidate = candidate.filter { !($0.value is NSNull) }
+        }
+        return candidate.isEmpty ? nil : candidate
+    }
+
+    /// 解析 `[InitVar]` 世界书条目：既支持 JSON，也支持 StageDog MVU 示例里的缩进 YAML 映射。
+    static func parseInitVar(_ raw: String) -> [String: Any]? {
+        for block in cleanInitBlocks(raw) {
+            let c = block.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !c.isEmpty else { continue }
+            if let s = c.firstIndex(of: "{"), let e = c.lastIndex(of: "}"), s < e,
+               let data = String(c[s...e]).data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let normalized = normalizeInitDict(obj) {
+                return normalized
+            }
+            if let yaml = parseYAMLMapping(c) {
+                return yaml
+            }
+        }
+        return nil
+    }
+
+    private struct YAMLLine {
+        let indent: Int
+        let text: String
+    }
+
+    private static func unquoteYAML(_ raw: String) -> String {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count >= 2 else { return t }
+        if (t.hasPrefix("\"") && t.hasSuffix("\"")) || (t.hasPrefix("'") && t.hasSuffix("'")) {
+            return String(t.dropFirst().dropLast())
+        }
+        return t
+    }
+
+    private static func parseYAMLScalar(_ raw: String) -> MvuValue {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return .null }
+        if (t.hasPrefix("\"") && t.hasSuffix("\"")) || (t.hasPrefix("'") && t.hasSuffix("'")) {
+            return .string(String(t.dropFirst().dropLast()))
+        }
+        let lower = t.lowercased()
+        if ["true", "yes", "on"].contains(lower) { return .bool(true) }
+        if ["false", "no", "off"].contains(lower) { return .bool(false) }
+        if ["null", "~", "nil"].contains(lower) { return .null }
+        if let i = Int(t) { return .number(Double(i)) }
+        if let d = Double(t), d.isFinite { return .number(d) }
+        if t.hasPrefix("["), t.hasSuffix("]") {
+            let inner = String(t.dropFirst().dropLast())
+            let parts = inner.split(separator: ",").map { unquoteYAML(String($0)) }.filter { !$0.isEmpty }
+            return .array(parts.map { parseYAMLScalar($0) })
+        }
+        return .string(t)
+    }
+
+    private static func parseYAMLBlock(_ lines: [YAMLLine], _ index: inout Int, indent: Int) -> MvuValue? {
+        guard index < lines.count else { return nil }
+        if lines[index].text.hasPrefix("- ") || lines[index].text == "-" {
+            var arr: [MvuValue] = []
+            while index < lines.count, lines[index].indent == indent, lines[index].text.hasPrefix("-") {
+                let rest = String(lines[index].text.dropFirst()).trimmingCharacters(in: .whitespaces)
+                arr.append(rest.isEmpty ? .null : parseYAMLScalar(rest))
+                index += 1
+            }
+            return .array(arr)
+        }
+        var dict: [String: MvuValue] = [:]
+        while index < lines.count {
+            let line = lines[index]
+            if line.indent < indent { break }
+            if line.indent > indent { index += 1; continue }
+            guard let colon = line.text.firstIndex(of: ":") else { index += 1; continue }
+            let key = unquoteYAML(String(line.text[..<colon]))
+            guard !key.isEmpty else { index += 1; continue }
+            let rest = String(line.text[line.text.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            index += 1
+            if rest.isEmpty {
+                if index < lines.count, lines[index].indent > indent,
+                   let nested = parseYAMLBlock(lines, &index, indent: lines[index].indent) {
+                    dict[key] = nested
+                } else {
+                    dict[key] = .object([:])
+                }
+            } else {
+                dict[key] = parseYAMLScalar(rest)
+            }
+        }
+        return .object(dict)
+    }
+
+    static func parseYAMLMapping(_ raw: String) -> [String: Any]? {
+        var lines: [YAMLLine] = []
+        for rawLine in raw.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("#"), trimmed != "---", trimmed != "..." else { continue }
+            var indent = 0
+            var idx = rawLine.startIndex
+            while idx < rawLine.endIndex {
+                let ch = rawLine[idx]
+                if ch == " " { indent += 1; idx = rawLine.index(after: idx) }
+                else if ch == "\t" { indent += 2; idx = rawLine.index(after: idx) }
+                else { break }
+            }
+            let content = String(rawLine[idx...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !content.isEmpty else { continue }
+            lines.append(YAMLLine(indent: indent, text: content))
+        }
+        guard !lines.isEmpty else { return nil }
+        var index = 0
+        guard let parsed = parseYAMLBlock(lines, &index, indent: lines[0].indent),
+              case .object(let dict) = parsed, !dict.isEmpty else { return nil }
+        var out: [String: Any] = [:]
+        for (k, v) in dict { out[k] = v.anyValue }
+        if let bytes = try? JSONSerialization.data(withJSONObject: out, options: [.sortedKeys]), bytes.count > maxJSONBytes { return nil }
+        return out
     }
 
     /// 从开场白/角色卡文本中提取 `<initvar>` / `<status_current_variables>` 或代码块 JSON 作为初始变量。
@@ -598,6 +760,88 @@ enum MvuEngine {
         return nil
     }
 
+    /// 把变量树展开成 `stat_data.郑怡云.攻略阶段` 形式的扁平宏变量，供 {{getvar::...}} 和 EJS getvar 共用。
+    static func flattenStatVariables(_ statData: [String: Any]) -> [String: String] {
+        guard !statData.isEmpty else { return [:] }
+        let node = MvuValue(any: statData)
+        func jsonCompact(_ v: MvuValue) -> String {
+            if let data = try? JSONSerialization.data(withJSONObject: v.anyValue, options: [.sortedKeys]),
+               let s = String(data: data, encoding: .utf8) { return s }
+            return formatValue(v)
+        }
+        var out: [String: String] = ["stat_data": jsonCompact(node)]
+        func walk(_ value: MvuValue, path: String) {
+            switch value {
+            case .object(let dict):
+                for (k, v) in dict { walk(v, path: path + "." + k) }
+            case .array:
+                out[path] = jsonCompact(value)
+            case .string(let s):
+                out[path] = s
+            case .number(let d):
+                out[path] = formatNumber(d)
+            case .bool(let b):
+                out[path] = b ? "true" : "false"
+            case .null:
+                out[path] = ""
+            }
+        }
+        if case .object(let root) = node {
+            for (k, v) in root { walk(v, path: "stat_data." + k) }
+        }
+        return out
+    }
+
+    /// 读取 `stat_data` 下某个点路径/斜杠路径的值；路径不存在时返回 nil（对应 EJS 里的 undefined）。
+    static func lookupStatVariable(_ statData: [String: Any], path rawPath: String) -> MvuValue? {
+        guard !statData.isEmpty else { return nil }
+        var raw = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw == "stat_data" { return MvuValue(any: statData) }
+        if raw.hasPrefix("stat_data.") { raw = String(raw.dropFirst("stat_data.".count)) }
+        else if raw.hasPrefix("stat_data/") { raw = String(raw.dropFirst("stat_data/".count)) }
+        else { return nil }
+        let parts = raw.split(whereSeparator: { $0 == "." || $0 == "/" }).map(String.init).filter { !$0.isEmpty }
+        guard !parts.isEmpty else { return MvuValue(any: statData) }
+        var cur: MvuValue = MvuValue(any: statData)
+        for part in parts {
+            switch cur {
+            case .object(let dict):
+                guard let next = dict[part] else { return nil }
+                cur = next
+            case .array(let arr):
+                guard let idx = Int(part), idx >= 0, idx < arr.count else { return nil }
+                cur = arr[idx]
+            default:
+                return nil
+            }
+        }
+        return cur
+    }
+
+    /// `{{format_message_variable::stat_data}}` 的展开文本（与酒馆 MVU 卡期望的 JSON 结构一致）。
+    static func formatMessageVariable(_ name: String, statData: [String: Any]) -> String? {
+        let key = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard key == "stat_data" || key.hasPrefix("stat_data.") || key.hasPrefix("stat_data/") else { return nil }
+        guard !statData.isEmpty else { return key == "stat_data" ? "{}" : "" }
+        if key == "stat_data" {
+            let node = MvuValue(any: statData)
+            if let data = try? JSONSerialization.data(withJSONObject: node.anyValue, options: [.sortedKeys]),
+               let s = String(data: data, encoding: .utf8) { return s }
+            return "{}"
+        }
+        guard let value = lookupStatVariable(statData, path: key) else { return "" }
+        switch value {
+        case .string(let s): return s
+        case .number(let d): return formatNumber(d)
+        case .bool(let b): return b ? "true" : "false"
+        case .null: return ""
+        case .array, .object:
+            if let data = try? JSONSerialization.data(withJSONObject: value.anyValue, options: [.sortedKeys]),
+               let s = String(data: data, encoding: .utf8) { return s }
+            return formatValue(value)
+        }
+    }
+
     /// 移除模型误输出的 MVU 机器标签（与 MessageTextSanitizer 的显示清理保持同口径）。
     static func stripBlocks(_ text: String) -> String {
         guard text.range(of: "<\\s*(UpdateVariable|JSONPatch|initvar|Analysis)\\b", options: [.regularExpression, .caseInsensitive]) != nil else { return text }
@@ -616,7 +860,7 @@ enum MvuEngine {
         let value = MvuValue(any: statData).anyValue
         guard let data = try? JSONSerialization.data(withJSONObject: ["stat_data": value], options: [.sortedKeys]),
               var json = String(data: data, encoding: .utf8) else { return "" }
-        if json.count > 1400 { json = String(json.prefix(1400)) + "…（已截断）" }
+        if json.count > 6000 { json = String(json.prefix(6000)) + "…（已截断）" }
         return "<current_variables>\n当前状态变量（JSON，供你了解角色与现场状态；变量本身由规则自动结算，不要在正文里复述或修改）：\n\(json)\n</current_variables>"
     }
 
@@ -638,6 +882,10 @@ enum MvuEngine {
         var tags: [String] = []
         var delta: String?
         var deltaTone: String?
+        /// 0...1 的进度，用于「警惕程度 / 身体开放度 / 好感」等 0~100 仪表字段。
+        var progress: Double? = nil
+        /// 布尔值单独渲染成是/否胶囊标签。
+        var boolValue: Bool? = nil
     }
 
     struct Subgroup: Identifiable {
@@ -723,27 +971,65 @@ enum MvuEngine {
         guard case .object(let root) = node else { return .empty }
         let latest = receipts.last
         let deltas = deltaMap(from: latest)
-        var timeParts: [String] = []
         var tags: [String] = []
 
         func addTag(_ t: String) {
             let clean = t.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty, clean.count <= 12, !tags.contains(clean), tags.count < 12 { tags.append(clean) }
         }
-        let timeKeyPattern = try? NSRegularExpression(pattern: "^(当前时间|时间|时间段|时段|星期|time)$", options: [.caseInsensitive])
-        let dateKeyPattern = try? NSRegularExpression(pattern: "^(当前日期|日期|date)$", options: [.caseInsensitive])
-        let tagKeyPattern = try? NSRegularExpression(pattern: "标签|tags?$", options: [.caseInsensitive])
-        func matches(_ re: NSRegularExpression?, _ key: String) -> Bool {
-            guard let re else { return false }
+        func matches(_ pattern: String, _ key: String) -> Bool {
+            guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return false }
             return re.firstMatch(in: key, range: NSRange(location: 0, length: (key as NSString).length)) != nil
         }
+        func textValue(_ v: MvuValue?) -> String? {
+            guard let v else { return nil }
+            if let s = v.stringValue {
+                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty ? nil : t
+            }
+            if let n = v.numberValue { return formatNumber(n) }
+            return nil
+        }
+        let tagKeyPattern = "标签|tags?$"
+
+        // 时间摘要：优先从「时间」对象按 时段 → 星期 → 日期 的固定顺序拼接，避免字典遍历顺序导致文字跳变。
+        let timeContainerKeys = root.keys.filter { key in
+            guard let obj = root[key]?.objectValue else { return false }
+            return matches("^(当前时间|时间|time|datetime)$", key)
+                || (obj.keys.contains(where: { matches("^(日期|date)$", $0) }) && obj.keys.contains(where: { matches("^(时段|时间段|星期)$", $0) }))
+        }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        var periodText: String?
+        var weekdayText: String?
+        var dateText: String?
+        if let firstTimeKey = timeContainerKeys.first, let dict = root[firstTimeKey]?.objectValue {
+            for (k, v) in dict {
+                let s = textValue(v)
+                guard let s else { continue }
+                if periodText == nil, matches("^(时段|时间段|时间)$", k) { periodText = s }
+                else if weekdayText == nil, matches("^(星期|周几|weekday)$", k) { weekdayText = s }
+                else if dateText == nil, matches("^(日期|date)$", k) { dateText = s }
+            }
+        }
+        // 兼容把 日期/时段 直接放在根层的卡。
+        for (k, v) in root {
+            let s = textValue(v)
+            guard let s else { continue }
+            if periodText == nil, matches("^(时段|时间段)$", k) { periodText = s }
+            else if weekdayText == nil, matches("^(星期|周几|weekday)$", k) { weekdayText = s }
+            else if dateText == nil, matches("^(日期|date)$", k) { dateText = s }
+        }
+
+        // 标签与嵌套时间兜底扫描（按 key 排序，保证稳定）。
         func scanMeta(_ dict: [String: MvuValue], depth: Int) {
-            for (key, val) in dict {
-                if matches(timeKeyPattern, key), let s = val.stringValue ?? val.numberValue.map({ formatNumber($0) }), timeParts.count < 2 {
-                    timeParts.append(s)
-                }
-                if matches(dateKeyPattern, key), let s = val.stringValue, timeParts.count < 3, !timeParts.contains(s) {
-                    timeParts.append(s)
+            for key in dict.keys.sorted() {
+                if key.hasPrefix("_") { continue }
+                guard let val = dict[key] else { continue }
+                if periodText == nil || dateText == nil {
+                    let s = textValue(val)
+                    if let s {
+                        if periodText == nil, matches("^(当前时间|时间|时间段|时段|time)$", key) { periodText = s }
+                        else if dateText == nil, matches("^(当前日期|日期|date)$", key) { dateText = s }
+                    }
                 }
                 if matches(tagKeyPattern, key), let arr = val.arrayValue {
                     for v in arr { if let s = v.stringValue { addTag(s) } }
@@ -752,35 +1038,53 @@ enum MvuEngine {
             }
         }
         scanMeta(root, depth: 1)
+        let summaryParts = [periodText, weekdayText, dateText].compactMap { $0 }
+        let summary = summaryParts.isEmpty ? "未设定时间" : summaryParts.joined(separator: " · ")
 
+        let meterPattern = "(度|好感|程度|进度|比例|概率|信任|亲密|开放|警惕|稳定|互动|体力|精力|理智|欲望|经验|等级|level|affection|trust|progress|stability|arousal|hp|mp)"
         func makeRow(_ key: String, _ val: MvuValue, pathPrefix: String) -> Row {
             let pointer = pathPrefix + "/" + escapeSegment(key)
             var row = Row(label: key, valueText: formatValue(val), pointer: pointer)
             if let arr = val.arrayValue, !arr.isEmpty, arr.allSatisfy({ $0.stringValue != nil }) {
                 row.tags = arr.prefix(8).compactMap { $0.stringValue }
             }
+            if let b = val.boolValue { row.boolValue = b }
+            if let n = val.numberValue, n >= 0, n <= 100,
+               !key.contains("阶段"), matches(meterPattern, key) {
+                row.progress = n / 100
+            }
             if let delta = deltas[pointer] { row.delta = delta.label; row.deltaTone = delta.tone }
             return row
         }
 
-        let icons = ["🏠", "👤", "💫", "📦", "🧭", "⚡", "🌙", "📌"]
+        let icons = ["👤", "💫", "🧭", "📦", "⚡", "🌙", "📌"]
+        func groupIcon(_ key: String, _ index: Int) -> String {
+            let lower = key.lowercased()
+            if ["user", "玩家", "我"].contains(lower) { return "🧍" }
+            if key.contains("家庭") || key == "家" { return "🏠" }
+            return icons[index % icons.count]
+        }
         var groups: [GroupCard] = []
         var looseRows: [Row] = []
-        let sortedKeys = root.keys.sorted()
+        let sortedKeys = root.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
         for key in sortedKeys {
+            if key.hasPrefix("_") { continue }
             if groups.count >= 16 { break }
             let val = root[key] ?? .null
             let isTagField = matches(tagKeyPattern, key) && val.arrayValue != nil
             if isTagField && root.count > 1 { continue }
+            if timeContainerKeys.contains(key) { continue } // 已在顶部时间摘要展示，避免重复占用右栏高度
             let basePath = "/stat_data/" + escapeSegment(key)
             if case .object(let subDict) = val {
                 var rows: [Row] = []
                 var subgroups: [Subgroup] = []
-                for subKey in subDict.keys.sorted() {
+                let subKeys = subDict.keys.filter { !$0.hasPrefix("_") }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                for subKey in subKeys {
                     if rows.count + subgroups.count >= 30 { break }
                     let subVal = subDict[subKey] ?? .null
                     if case .object(let inner) = subVal {
-                        let subRows = inner.keys.sorted().prefix(15).map { k in
+                        let innerKeys = inner.keys.filter { !$0.hasPrefix("_") }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                        let subRows = innerKeys.prefix(15).map { k in
                             makeRow(k, inner[k] ?? .null, pathPrefix: basePath + "/" + escapeSegment(subKey))
                         }
                         subgroups.append(Subgroup(title: subKey, rows: Array(subRows)))
@@ -788,20 +1092,18 @@ enum MvuEngine {
                         rows.append(makeRow(subKey, subVal, pathPrefix: basePath))
                     }
                 }
-                groups.append(GroupCard(key: key, title: key, icon: icons[groups.count % icons.count], rows: rows, subgroups: subgroups))
+                groups.append(GroupCard(key: key, title: key, icon: groupIcon(key, groups.count), rows: rows, subgroups: subgroups))
             } else if let arr = val.arrayValue, !arr.isEmpty, arr.allSatisfy({ $0.stringValue != nil }) {
-                var row = makeRow(key, val, pathPrefix: "")
-                row = Row(label: row.label, valueText: row.valueText, pointer: basePath, tags: row.tags, delta: row.delta, deltaTone: row.deltaTone)
-                groups.append(GroupCard(key: key, title: key, icon: icons[groups.count % icons.count], rows: [row], subgroups: []))
+                let row = makeRow(key, val, pathPrefix: "/stat_data")
+                groups.append(GroupCard(key: key, title: key, icon: groupIcon(key, groups.count), rows: [row], subgroups: []))
             } else {
-                looseRows.append(makeRow(key, val, pathPrefix: ""))
+                looseRows.append(makeRow(key, val, pathPrefix: "/stat_data"))
             }
         }
         if !looseRows.isEmpty {
             let overview = GroupCard(key: "__overview", title: "状态概览", icon: "📋", rows: Array(looseRows.prefix(20)), subgroups: [])
             groups.insert(overview, at: 0)
         }
-        let summary = timeParts.isEmpty ? "未设定时间" : timeParts.joined(separator: " · ")
         return StatusViewModel(timeSummary: summary, tags: tags, groups: groups, changedCount: latest?.changes.count ?? 0)
     }
 }

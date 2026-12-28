@@ -298,6 +298,45 @@ extension Store {
 }
 // MARK: - 输入框上方的快捷回复按钮栏
 
+/// 角色卡 `<options>...</options>` 行动选项的原生按钮栏：只读取最后一条助手回复，点击直接发送。
+struct CharacterOptionsBar: View {
+    @EnvironmentObject var store: Store
+
+    private var options: [String] {
+        guard let session = store.currentSession, !session.isArchived,
+              let last = session.messages.last(where: { !$0.excludeFromContext }),
+              last.role == "assistant", !store.isGenerating else { return [] }
+        return MessageTextSanitizer.options(in: last.content)
+    }
+
+    var body: some View {
+        let items = options
+        if !items.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    Image(systemName: "list.bullet")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Brand.accent.opacity(0.85))
+                        .padding(.leading, 2)
+                    ForEach(Array(items.enumerated()), id: \.offset) { idx, option in
+                        Button {
+                            store.sendMessage(option)
+                        } label: {
+                            Text("\(idx + 1). \(option)")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .lmButton(.soft, size: .mini)
+                        .help(option)
+                    }
+                }
+                .padding(.horizontal, 1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
 struct QuickReplyBarView: View {
     @EnvironmentObject var store: Store
 
