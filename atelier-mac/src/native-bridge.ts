@@ -9,6 +9,7 @@ import { state, set, settingsTab, scheduleSave, draft } from "./app-state.ts";
 import { render, showToast } from "./app-render.ts";
 import { invokeCommand, isTauri, createBackup } from "./bridge.ts";
 import { openCharacterEditor, importCardFile } from "./character-editor.ts";
+import { dispatchDomAction } from "./dispatch-action.ts";
 import { setInspector, applyTheme } from "./inspector-view.ts";
 import {
   buildCharacterContextMenu,
@@ -106,8 +107,11 @@ function exportActiveCharacter(): void {
   showToast("已在角色卡编辑器中打开该卡，可点击「导出」选择 PNG / JSON 格式");
 }
 
-function triggerAppMenuAction(id: string): void {
+export function triggerAppMenuAction(id: string): void {
   switch (id) {
+    case "app:command-palette":
+      void import("./command-palette.ts").then(m => m.toggleCommandPalette());
+      break;
     case "app:open-settings":
       setInspector(true, "api");
       break;
@@ -179,6 +183,70 @@ function triggerAppMenuAction(id: string): void {
   }
 }
 
+
+/** 原生 NSAlert 确认框（plugin-dialog 在 macOS 底层走 NSAlert，支持自定义中文按钮文案）。 */
+export async function confirmNativeAction(message: string, title: string, okLabel: string, kind: "info" | "warning" | "error" = "warning"): Promise<boolean> {
+  if (!isTauri()) return window.confirm(message);
+  try {
+    const { confirm } = await import("@tauri-apps/plugin-dialog");
+    return await confirm(message, { title, kind, okLabel, cancelLabel: "取消" });
+  } catch (error) {
+    console.warn("[native] confirm dialog failed, fallback window.confirm", error);
+    return window.confirm(message);
+  }
+}
+
+async function runNativeConfirmedMessageDelete(id: string): Promise<void> {
+  const ok = await confirmNativeAction("删除后无法撤销。确定删除这条消息吗？", "删除消息？", "删除", "warning");
+  if (!ok) return;
+  // 两个动作在同一同步任务内完成：Web 确认弹窗从未绘制到屏幕，完全复用 events.ts 删除逻辑
+  dispatchDomAction("ask-delete-message", { id });
+  dispatchDomAction("confirm-chat-delete");
+}
+
+async function runNativeConfirmedCharacterDelete(id: string): Promise<void> {
+  const card = state.characters.find(c => c.id === id);
+  if (!card) return;
+  const ok = await confirmNativeAction(
+    "角色设定、世界书和此角色的对话记录将一并删除。此操作无法撤销。",
+    `删除「${card.name}」？`,
+    "删除角色",
+    "warning",
+  );
+  if (!ok) return;
+  dispatchDomAction("ask-delete-character", { id });
+  dispatchDomAction("confirm-delete-character");
+  dispatchDomAction("cancel-delete-character");
+}
+
+/** 拦截 WKWebView 内 <a download> 下载（在 Tauri 中默认不会真正保存文件），改为原生 NSSavePanel 原子写盘。 */
+function initNativeDownloadBridge(): void {
+  document.addEventListener("click", (event) => {
+    if (!isTauri()) return;
+    const anchor = (event.target as HTMLElement | null)?.closest<HTMLAnchorElement>("a[download]");
+    if (!anchor) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const href = anchor.getAttribute("href") || anchor.href;
+    const filename = anchor.getAttribute("download") || "atelier-download.png";
+    void (async () => {
+      try {
+        const response = await fetch(href);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const bytes = Array.from(new Uint8Array(await response.arrayBuffer()));
+        const { save } = await import("@tauri-apps/plugin-dialog");
+        const targetPath = await save({ title: "保存图片", defaultPath: filename });
+        if (!targetPath) return;
+        await invokeCommand("write_export_file", { path: targetPath, bytes });
+        showToast("已保存到所选位置");
+      } catch (error) {
+        console.warn("[native] download save failed", error);
+        showToast("保存失败，请重试");
+      }
+    })();
+  }, true);
+}
+
 export function handleNativeMenuId(id: string): void {
   if (id.startsWith("app:")) {
     triggerAppMenuAction(id);
@@ -207,7 +275,7 @@ export function handleNativeMenuId(id: string): void {
       clickDataAction("fork-chat", targetId);
       break;
     case "msg-delete":
-      clickDataAction("ask-delete-message", targetId);
+      void runNativeConfirmedMessageDelete(targetId);
       break;
     case "char-open":
       clickDataAction("select-character", targetId);
@@ -219,7 +287,7 @@ export function handleNativeMenuId(id: string): void {
       clickDataAction("pick-avatar", targetId);
       break;
     case "char-delete":
-      clickDataAction("ask-delete-character", targetId);
+      void runNativeConfirmedCharacterDelete(targetId);
       break;
     case "group-open":
       clickDataAction("select-group", targetId);
@@ -227,11 +295,9 @@ export function handleNativeMenuId(id: string): void {
     case "group-settings":
       setInspector(true, "play");
       break;
-    case "session-jump": {
-      const entry = Array.from(document.querySelectorAll<HTMLElement>("[data-sid]")).find(el => el.dataset.sid === targetId);
-      entry?.click();
+    case "session-jump":
+      dispatchDomAction("search-jump", { sid: targetId });
       break;
-    }
     case "session-status":
       setInspector(true, "status");
       break;
@@ -291,6 +357,7 @@ async function onContextMenu(event: MouseEvent): Promise<void> {
 export function initNativeIntegration(): void {
   if (initialized || typeof document === "undefined" || !isTauri()) return;
   initialized = true;
+  initNativeDownloadBridge();
   nativeAvailable = true;
 
   void setNativeWindowMaterial("sidebar");

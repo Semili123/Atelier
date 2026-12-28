@@ -5,6 +5,7 @@ import "./workspace.css";
 import "./macos-native.css";
 import { RegionHtmlCache } from "./ui-scheduler.ts";
 import { initNativeIntegration } from "./native-bridge.ts";
+import { initCommandPalette, renderCommandPaletteOverlay } from "./command-palette.ts";
 import { workspace, readingPosition } from "./workspace.ts";
 import { enhanceSelects, uiIcon } from "./ui.ts";
 import { fitDialogs } from "./dialog-layout.ts";
@@ -345,7 +346,7 @@ function render(): void {
   const leftHtml = renderSidebar();
   const mainHtml = state.characters.length ? renderChat() : emptyMainHtml();
   const rightHtml = renderInspector();
-  const overlaysHtml = `${renderModals()}${renderGlobalLightbox()}`;
+  const overlaysHtml = `${renderModals()}${renderGlobalLightbox()}${renderCommandPaletteOverlay()}`;
 
   let appEl = root.querySelector<HTMLElement>(":scope > .app");
   let bodyEl = appEl?.querySelector<HTMLElement>(":scope > .body");
@@ -504,6 +505,7 @@ async function init(): Promise<void> {
   });
   bindEvents();
   initNativeIntegration();
+  initCommandPalette();
   let fitTimer: number | undefined;
   const scheduleDialogFit = () => {
     window.clearTimeout(fitTimer);

@@ -331,6 +331,8 @@ pub fn install_macos_native<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
 
     // 显示（视图）
     let view_menu = Submenu::with_id(app, "menu:view", "显示", true)?;
+    add_app_item(&view_menu, app, "app:command-palette", "命令面板…", Some("Cmd+K"))?;
+    add_separator(&view_menu, app)?;
     add_app_item(&view_menu, app, "app:toggle-left", "显示 / 隐藏侧栏", Some("Cmd+B"))?;
     add_app_item(&view_menu, app, "app:toggle-right", "显示 / 隐藏酒馆状态栏", Some("Cmd+Alt+V"))?;
     add_app_item(&view_menu, app, "app:toggle-focus", "专注阅读模式", Some("Cmd+J"))?;
