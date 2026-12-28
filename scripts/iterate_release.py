@@ -318,15 +318,16 @@ def write_readme(path: Path, version: str, arch: str, source_commit: str, target
 Atelier 的纯 AppKit / SwiftUI 原生版（方案 B，无 WKWebView，不依赖 Tauri 网页壳）。本包由统一迭代发布脚本生成于 {stamp}，对应 Git 提交 `{source_commit}`。
 
 ## 当前能力
-- DSH 式三栏原生界面：`游玩 / 卡片` 侧栏、`对话 / 画廊` 中栏、`酒馆状态 / 本局设置` 右栏、独立 `⌘,` 设置窗口、`⌘K` 命令面板与 `⌘D` 原生骰子窗口
-- 真实流式对话（OpenAI 兼容 SSE；Ollama / Anthropic 为已编写但尚未真机联调的基础适配）
+- 精简纯原生界面：左侧按角色分组的会话历史，中栏对话正文与原生输入区，独立 `⌘,` 设置窗口；画廊、卡片浏览、右栏 Inspector、骰子等入口已隐藏
+- 真实流式/非流式对话（OpenAI 兼容已真机联调；Anthropic / Ollama 已实现请求与解析），输入区可切换模型、思考等级（关/低/中/高）与流式/非流式
+- 多模型 API 通道：设置窗口可新增/编辑/删除/切换 API 通道（名称、OpenAI 兼容 / Anthropic / Ollama 协议、Base URL、API Key、模型列表），测试连接后可自动拉取模型；通道写回 `meta.json` 的 `providers` 并保留未知字段
+- 模型列表：设置页支持筛选、A→Z 排序、单个移除、手动添加与批量拉取；对话框模型菜单按通道分组、当前会话模型置顶、其余按名称排序，选择其他通道模型时自动切换当前通道
+- API Key 本地保存：写入数据目录 `native-api-keys.json`（权限 0600），启动与日常使用不再访问系统钥匙串，避免 ad-hoc 签名更新后反复弹出钥匙串授权框；仅点击「读取旧版 Key」时按需访问一次钥匙串
 - 提示词组装：预设、角色设定、玩家人格、世界书关键词/常驻与 6000 字预算、作者注、基础宏、历史裁剪
-- 消息操作：复制、重新生成、多版本切换（alternatives）、停止生成保留部分内容、默认/指定开场白
-- 会话原子写回当前进行中会话分片（保留未知字段）；归档会话只读；不修改人物卡、预设、媒体与正式版钥匙串
-- API Key：在「设置 → 模型与 API」保存到样品专属钥匙串（com.atelier.native-sample），或使用 ATELIER_API_KEY 环境变量；不读取正式版 com.atelier.mac 钥匙串
+- 消息操作：复制、重新生成、多版本切换（alternatives）、停止生成保留部分内容、默认/指定开场白；会话原子写回当前进行中会话分片（保留未知字段）
 
 ## 使用
-解压后将 `Atelier.app` 拖入“应用程序”。这是未公证的本地开发版（ad-hoc 签名，SHA-256 与 codesign 校验见 `SHA256SUMS`），首次打开请右键选择“打开”。首次使用请先在「设置 → 模型与 API」填入对话 API Key。
+解压后将 `Atelier.app` 拖入“应用程序”。这是未公证的本地开发版（ad-hoc 签名，SHA-256 与 codesign 校验见 `SHA256SUMS`），首次打开请右键选择“打开”。首次使用请在「设置」中配置 API 通道并填入 API Key（已有旧版 Key 可点击「读取旧版 Key」一次性导入）。
 
 ## 尚未移植
 MVU 后台结算与事件回执、剧情罗盘/故事导演/AI 检定联动、候选分支重写、记忆簿/RAG、改卡与体检、TTS/AI 配图写回、STScript 与正则脚本、多会话新建/分支管理、并发写锁与外部 mtime 冲突检测。完整的旧 Tauri 版 v0.7.0 压缩包保留在 `archive/` 中可回退。

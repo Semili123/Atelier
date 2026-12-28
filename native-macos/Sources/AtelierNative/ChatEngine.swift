@@ -177,7 +177,7 @@ enum ChatEngineError: LocalizedError {
         switch self {
         case .missingBaseURL: return "当前接口未配置 Base URL，请检查 meta.json 或设置页。"
         case .missingModel: return "当前没有可用模型。"
-        case .missingAPIKey: return "未找到接口密钥。请在设置 → 模型与 API 填入 API Key（仅保存在本机样品钥匙串），或设置环境变量 ATELIER_API_KEY。"
+        case .missingAPIKey: return "未找到接口密钥。请打开设置 → 模型与 API 填入 API Key，或点击「读取正式版 Key」。"
         case .unsupportedProtocol(let p): return "当前原生对话暂不支持协议「\(p)」，请使用 OpenAI 兼容 / Ollama / Anthropic 接口。"
         case .invalidURL(let raw): return "接口地址无效：\(raw)"
         case .http(let status, let body):
@@ -576,6 +576,58 @@ enum ChatEngine {
         }
         try Task.checkCancellation()
         return data
+    }
+
+    /// 测试通道连通性并拉取模型列表（OpenAI 兼容 / Anthropic / Ollama）。
+    static func fetchModels(provider: ProviderConfig, apiKey: String) async throws -> [String] {
+        let base = try normalizedBase(provider.baseURL)
+        let proto = provider.protocolName.lowercased()
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        var urlString = base + "/models"
+        switch proto {
+        case "openai", "":
+            break
+        case "ollama":
+            urlString = base + "/api/tags"
+        case "anthropic":
+            break
+        default:
+            throw ChatEngineError.unsupportedProtocol(provider.protocolName)
+        }
+        guard let url = URL(string: urlString) else { throw ChatEngineError.invalidURL(urlString) }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 20
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if proto == "anthropic" {
+            req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            if !key.isEmpty { req.setValue(key, forHTTPHeaderField: "x-api-key") }
+        } else if !key.isEmpty {
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+        let data = try await completionData(for: req)
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ChatEngineError.server("模型列表响应不是 JSON 对象")
+        }
+        let rawList = JSONField.list(obj["data"]) + JSONField.list(obj["models"])
+        var result: [String] = []
+        for item in rawList {
+            let name: String
+            if let s = item as? String {
+                name = s
+            } else if let d = item as? [String: Any] {
+                name = JSONField.string(d["id"]) != "" ? JSONField.string(d["id"])
+                    : (JSONField.string(d["name"]) != "" ? JSONField.string(d["name"]) : JSONField.string(d["model"]))
+            } else {
+                name = ""
+            }
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !result.contains(trimmed) { result.append(trimmed) }
+        }
+        guard !result.isEmpty else {
+            throw ChatEngineError.server("接口连通，但未返回任何模型")
+        }
+        return result
     }
 
     private static func completeOpenAI(config: ChatStreamConfig, messages: [ChatTurnMessage]) async throws -> String {

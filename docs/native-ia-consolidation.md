@@ -175,3 +175,33 @@ MVU 后台结算与事件回执、剧情罗盘/故事导演/AI 检定骰子联�
 
 - 真实数据目录 `~/Library/Application Support/com.atelier.mac/{shards,media}` 11 个文件在全部测试前后 SHA-256 对比一致；正式版 `com.atelier.mac` 钥匙串未触碰；`com.atelier.native-sample` 测试偏好已清理后由用户首次启动自行选择。
 - 迭代发布：`native-macos/VERSION` 从 `0.8.0` 升至 `0.8.1`，经 `iterate_release.py` 完成 Swift release 编译、22 项自检、ad-hoc 签名、zip 集成校验与旧版清理；外层 `Atelier.app` / `Atelier-0.8.1-macos-arm64.zip` 更新，旧 `Atelier-0.8.0` 归档并裁掉过时回滚包。
+
+## 十、精简界面与修复模型 API 可用性（v0.8.2，2026-12-28）
+
+用户反馈「模型 API 无法使用」，要求先隐藏画廊与多余功能，保证程序能直接运行使用。
+
+### 10.1 原因定位
+
+- 真实配置 `meta.json` 使用 `provider-3c7d1135`（`protocol=openai`，`baseUrl=https://38.175.201.118/v1`）；`com.atelier.mac` 钥匙串中存在 `provider:provider-3c7d1135`（40 字节），而原生版只读自己的 `com.atelier.native-sample`，该 service 原本没有任何条目；因此发送时 `validateProviderAndKey` 判定缺少 API Key。
+- 用现有 Key 直接请求上游 `/v1/models` 与 `/v1/chat/completions` 均返回 HTTP 200；把现有 Key 复制到 `com.atelier.native-sample/provider:provider-3c7d1135` 后，原生版真机发送（模型 `DeepSeek-Flash-1214`）返回「接口正常」并写回隔离副本。
+- 修复：`NativeKeychain` 增加只读 `importLegacyKey(providerId:)`（先查 `com.atelier.mac` 的 `provider:<id>`，再兼容旧 `api_key`，只复制到原生条目，不改正式版）；`Store.importLegacyAPIKey()` 与设置页「读取正式版 Key」按钮接入；设置页显示 Key「已配置/未配置」状态。
+
+### 10.2 界面精简（功能代码保留，入口隐藏）
+
+- 新增 `AppFeatureFlags.swift`（控制输入区 `+` 快捷菜单）；当前阶段从界面移除/隐藏：画廊、卡片浏览/人物卡详情、右侧 Inspector（酒馆状态/本局设置/提示词摘要/世界书）、骰子与命令面板、工具栏查找/专注/更多菜单、App 自定义菜单、设置窗口除「模型与 API」外的 4 个页签、空状态「查看人物卡详情」。数据层与 Inspector/Sheets/设置其余页等源码仍保留，可从主界面入口恢复。
+- 保留核心链路：左侧按角色分组的会话历史与搜索、正文阅读区、输入区（模型/思考/流式切换、发送/停止）、消息操作（复制/重新生成/版本切换）、设置窗口「模型与 API」。
+
+### 10.3 验证
+
+- `SELF-TEST PASSED (22/22)`；真机隔离副本（`/tmp/atelier_native_e2e/realcopy2`）使用真实接口与真实 Key 发送成功，界面无画廊/卡片/右栏入口，设置窗口仅保留接口与 API Key、可用模型。
+- 发布 v0.8.2：升版、编译自检、签名、zip 复验、旧版归档清理；真实数据目录未触碰。
+
+## 十一、多 API 通道、模型列表优化与本地 Key 文件
+
+用户在 v0.8.2 之后要求「添加上接入不同模型 API 的通道」，随后要求「优化模型列表，同时想办法关掉每次启动都要用钥匙串的问题」。
+
+- **多 API 通道**：设置页从只读单接口视图改为通道管理：列出所有通道（当前通道置顶；显示协议、Base URL、模型数、Key 已配置/缺少 Key），支持新增/编辑/删除（至少保留一个，删除前确认）/设为当前。编辑项包含名称、协议（OpenAI 兼容 / Anthropic / Ollama）、Base URL、API Key、模型列表；「测试连接并获取模型」按协议请求 `/models`（OpenAI/Anthropic）或 `/api/tags`（Ollama），成功后替换模型列表。保存时写回 `meta.json` 的 `providers`（保留已有 provider 的未知字段如 `modelPrompts`）和 `settings.activeProviderId / activeModel`，不触碰其他 `settings` 字段；删除通道只删除本机本地 Key 文件中的对应条目。
+- **请求路由**：`providerForModel` 优先匹配当前通道；对话框模型菜单按通道分组展示（当前通道排第一），选择其他通道的模型时 `selectModel` 自动切换 `activeProviderId` 并更新当前会话 `modelId`；若保存/切换通道时当前会话模型不属于新通道，自动把当前会话模型切到新通道第一个模型，其他会话不变。
+- **模型列表优化**：设置页用结构化列表替代原始多行文本框，支持筛选、A→Z 排序（去重）、单个移除、手动添加、清空；拉取接口后自动按名称排序。对话框模型菜单当前会话模型置顶、其余按本地化自然排序，降低 13+ 模型长菜单的查找成本。
+- **关闭每次启动的钥匙串授权**：根因是原生版为 ad-hoc 签名，每次重新编译/发布签名的 cdhash 变化，而系统钥匙串条目的 ACL 绑定旧签名，启动时 `hasStoredAPIKey`/读 Key 触发系统密码弹窗并卡住主线程。修复为 `NativeSecretFile`：API Key 存入数据目录 `native-api-keys.json`（`provider:<id>` -> Key，原子写入，权限 `0600`，不放进 `shards/`），启动、设置页状态、保存通道、测试连接与发送请求全部只读该文件；`NativeKeychain` 仅在用户主动点击「读取旧版 Key」时访问一次，作为一次性迁移入口，旧钥匙串条目保留不删。真实用户现有 Key 已通过 `security` CLI 迁移到 `~/Library/Application Support/com.atelier.mac/native-api-keys.json`（0600，未输出明文），旧 Tauri 钥匙串与本机旧条目未改动。
+- **验证**：`SELF_TEST PASSED (22/22)`；隔离副本 `/tmp/atelier_native_e2e/chtest`（含真实 `meta.json` 与 `native-api-keys.json` 副本）新构建启动未弹出 SecurityAgent，设置页显示「Key 已配置」，点击「测试连接并获取模型」成功获取 13→15 个模型且未访问钥匙串；新增测试通道写入 `meta.json`、保留 `modelPrompts` 与 18 个 settings 键、当前会话模型更新而其他会话不变；保存通道后模型列表保持完整；清理测试实例，未写入真实 `shards/`。

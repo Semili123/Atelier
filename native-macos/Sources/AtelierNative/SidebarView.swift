@@ -18,22 +18,6 @@ struct SidebarView: View {
                 }
                 .padding(.horizontal, 4)
 
-                Picker("视图", selection: $store.sidebarMode) {
-                    Text("游玩").tag(SidebarMode.play)
-                    Text("卡片").tag(SidebarMode.cards)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-
-                Button {
-                    store.sidebarMode = .cards
-                } label: {
-                    Label("浏览人物卡", systemImage: "person.crop.square")
-                        .font(.callout)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
             }
             .padding(.horizontal, 12)
             .padding(.top, 8)
@@ -55,11 +39,7 @@ struct SidebarView: View {
                 .background(Color.orange.opacity(0.12))
             }
 
-            if store.sidebarMode == .play {
-                historyList
-            } else {
-                cardsList
-            }
+            historyList
         }
         .searchable(text: $store.sidebarQuery, placement: .sidebar, prompt: "搜索角色或游玩记录")
         .safeAreaInset(edge: .bottom) {
@@ -112,13 +92,6 @@ struct SidebarView: View {
                                     .tag("sess:\(s.key)")
                                     .contextMenu {
                                         Button("打开会话") { store.selectSession(s) }
-                                        Button("查看本局设置") {
-                                            store.selectSession(s)
-                                            store.inspectorTab = .session
-                                            store.showInspector = true
-                                        }
-                                        Divider()
-                                        Button("导出该角色卡 JSON…") { store.exportCardJSON(card) }
                                     }
                             }
                         } label: {

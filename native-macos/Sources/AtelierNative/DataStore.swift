@@ -22,7 +22,7 @@ enum InspectorTab: String {
 enum NativeKeychain {
     static let service = "com.atelier.native-sample"
 
-    static func read(account: String) -> String? {
+    static func read(account: String, service: String = service) -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -54,12 +54,85 @@ enum NativeKeychain {
         }
         return false
     }
+
+    @discardableResult
+    static func delete(account: String, service: String = service) -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    /// 只读正式版 `com.atelier.mac` 中已保存的 Key，并复制到原生版自己的条目；不修改正式版条目。
+    static func importLegacyKey(providerId: String) -> Bool {
+        let legacyService = "com.atelier.mac"
+        let accounts = ["provider:\(providerId)", "api_key"]
+        for account in accounts {
+            if let secret = read(account: account, service: legacyService), !secret.isEmpty {
+                return save(account: "provider:\(providerId)", secret: secret)
+            }
+        }
+        return false
+    }
+}
+
+/// API Key 本地存储：保存在数据目录的 native-api-keys.json，权限 0600。
+/// 不再在启动/读模型/保存时访问系统钥匙串，避免 ad-hoc 签名更新后每次启动弹出钥匙串密码框。
+enum NativeSecretFile {
+    static let fileName = "native-api-keys.json"
+
+    static func url(in dataDirectory: URL) -> URL {
+        dataDirectory.appendingPathComponent(fileName)
+    }
+
+    private static func load(_ url: URL) -> [String: String] {
+        guard let data = try? Data(contentsOf: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        var out: [String: String] = [:]
+        for (k, v) in obj { if let s = v as? String { out[k] = s } }
+        return out
+    }
+
+    private static func persist(_ dict: [String: String], to url: URL) -> Bool {
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            try data.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    static func read(_ url: URL, account: String) -> String? {
+        let secret = load(url)[account] ?? ""
+        return secret.isEmpty ? nil : secret
+    }
+
+    @discardableResult
+    static func save(_ url: URL, account: String, secret: String) -> Bool {
+        var dict = load(url)
+        dict[account] = secret
+        return persist(dict, to: url)
+    }
+
+    @discardableResult
+    static func delete(_ url: URL, account: String) -> Bool {
+        var dict = load(url)
+        guard dict.removeValue(forKey: account) != nil else { return true }
+        return persist(dict, to: url)
+    }
 }
 
 @MainActor
 final class Store: ObservableObject {
     let dataDirectory: URL
     var shardsDirectory: URL { dataDirectory.appendingPathComponent("shards") }
+    private var nativeSecretURL: URL { NativeSecretFile.url(in: dataDirectory) }
 
     // 磁盘分片数据
     @Published var characters: [CharacterCard] = []
@@ -459,6 +532,9 @@ final class Store: ObservableObject {
 
     func providerForModel(_ model: String) -> ProviderConfig? {
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let active = providers.first(where: { $0.id == activeProviderId }), active.models.contains(trimmed) {
+            return active
+        }
         return providers.first(where: { $0.models.contains(trimmed) }) ?? currentProvider
     }
 
@@ -473,6 +549,20 @@ final class Store: ObservableObject {
     }
 
     /// 只改变当前会话的模型并写回该会话分片；不影响其他会话与全局激活模型。
+    /// 从某个 API 通道的模型菜单选择模型：必要时切换当前通道，避免同名模型走错接口。
+    @discardableResult
+    func selectModel(_ model: String, providerId: String) -> Bool {
+        guard providers.contains(where: { $0.id == providerId && $0.models.contains(model) }) else {
+            setModelForCurrentSession(model)
+            return false
+        }
+        if activeProviderId != providerId {
+            guard setActiveProvider(providerId) else { return false }
+        }
+        setModelForCurrentSession(model)
+        return true
+    }
+
     func setModelForCurrentSession(_ model: String) {
         guard !isGenerating, let session = currentSession, !session.isArchived else { return }
         let target = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -547,22 +637,199 @@ final class Store: ObservableObject {
         return lower.contains("localhost") || lower.contains("127.0.0.1") || lower.contains("[::1]")
     }
 
+    func hasStoredAPIKey(for providerId: String) -> Bool {
+        if let env = ProcessInfo.processInfo.environment["ATELIER_API_KEY"], !env.isEmpty { return true }
+        return !(NativeSecretFile.read(nativeSecretURL, account: "provider:\(providerId)") ?? "").isEmpty
+    }
+
     func hasStoredAPIKey() -> Bool {
         guard let pid = currentProvider?.id else { return false }
-        if let env = ProcessInfo.processInfo.environment["ATELIER_API_KEY"], !env.isEmpty { return true }
-        return !(NativeKeychain.read(account: "provider:\(pid)") ?? "").isEmpty
+        return hasStoredAPIKey(for: pid)
     }
 
     @discardableResult
     func saveAPIKey(_ key: String) -> Bool {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let pid = currentProvider?.id, !trimmed.isEmpty else { return false }
-        return NativeKeychain.save(account: "provider:\(pid)", secret: trimmed)
+        return NativeSecretFile.save(nativeSecretURL, account: "provider:\(pid)", secret: trimmed)
+    }
+
+    /// 仅在用户主动点击「读取旧版 Key」时访问一次系统钥匙串，把找到的 Key 复制进本地文件。
+    @discardableResult
+    func importLegacyAPIKey() -> Bool {
+        guard let pid = currentProvider?.id else { return false }
+        return importLegacyAPIKey(providerId: pid)
+    }
+
+    @discardableResult
+    func importLegacyAPIKey(providerId: String) -> Bool {
+        let accounts = ["provider:\(providerId)", "api_key"]
+        let services = ["com.atelier.mac", NativeKeychain.service]
+        for service in services {
+            for account in accounts {
+                if let secret = NativeKeychain.read(account: account, service: service), !secret.isEmpty {
+                    return NativeSecretFile.save(nativeSecretURL, account: "provider:\(providerId)", secret: secret)
+                }
+            }
+        }
+        return false
+    }
+
+    func apiKeyForProviderID(_ providerId: String) -> String {
+        if let env = ProcessInfo.processInfo.environment["ATELIER_API_KEY"], !env.isEmpty { return env }
+        return NativeSecretFile.read(nativeSecretURL, account: "provider:\(providerId)") ?? ""
     }
 
     private func resolveAPIKey(for provider: ProviderConfig) -> String {
-        if let env = ProcessInfo.processInfo.environment["ATELIER_API_KEY"], !env.isEmpty { return env }
-        return NativeKeychain.read(account: "provider:\(provider.id)") ?? ""
+        apiKeyForProviderID(provider.id)
+    }
+
+    // MARK: - 多 API 通道管理（写回 meta.json，保留未知字段）
+
+    func newProviderId() -> String {
+        "provider-\(UUID().uuidString.prefix(8).lowercased())"
+    }
+
+    private func rebuildModels() {
+        var list: [String] = []
+        for p in providers {
+            for m in p.models where !list.contains(m) { list.append(m) }
+        }
+        if !activeModel.isEmpty && !list.contains(activeModel) { list.insert(activeModel, at: 0) }
+        models = list
+    }
+
+    private func persistProviders(_ newProviders: [ProviderConfig], activeProviderId newActiveId: String, activeModel newActiveModel: String) -> Bool {
+        let metaURL = shardsDirectory.appendingPathComponent("meta.json")
+        do {
+            let data = try Data(contentsOf: metaURL)
+            guard var meta = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                statusBanner = "保存通道失败：meta.json 格式异常。"
+                return false
+            }
+            var oldById: [String: [String: Any]] = [:]
+            for raw in JSONField.list(meta["providers"]) {
+                if let d = raw as? [String: Any], !JSONField.string(d["id"]).isEmpty {
+                    oldById[JSONField.string(d["id"])] = d
+                }
+            }
+            var rawProviders: [[String: Any]] = []
+            for p in newProviders {
+                var d = oldById[p.id] ?? [:]
+                d["id"] = p.id
+                d["name"] = p.name
+                d["protocol"] = p.protocolName
+                d["baseUrl"] = p.baseURL
+                d["models"] = p.models
+                rawProviders.append(d)
+            }
+            meta["providers"] = rawProviders
+            var settings = JSONField.dict(meta["settings"])
+            settings["activeProviderId"] = newActiveId
+            settings["activeModel"] = newActiveModel
+            meta["settings"] = settings
+            let out = try JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            try out.write(to: metaURL, options: .atomic)
+            return true
+        } catch {
+            statusBanner = "保存通道失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    @discardableResult
+    func saveProvider(_ provider: ProviderConfig, apiKey: String, makeActive: Bool) -> Bool {
+        let name = provider.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let proto = provider.protocolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let models = provider.models.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !provider.id.isEmpty, !name.isEmpty, !base.isEmpty, !proto.isEmpty, !models.isEmpty else {
+            statusBanner = "请填写通道名称、Base URL、协议，以及至少一个模型。"
+            return false
+        }
+        let cleaned = ProviderConfig(id: provider.id, name: name, protocolName: proto, baseURL: base, models: models)
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !key.isEmpty {
+            guard NativeSecretFile.save(nativeSecretURL, account: "provider:\(cleaned.id)", secret: key) else {
+                statusBanner = "保存通道失败：无法写入本地 Key 文件。"
+                return false
+            }
+        }
+        var newProviders = providers
+        if let idx = newProviders.firstIndex(where: { $0.id == cleaned.id }) {
+            newProviders[idx] = cleaned
+        } else {
+            newProviders.append(cleaned)
+        }
+        let newActiveId = (makeActive || !newProviders.contains(where: { $0.id == activeProviderId }))
+            ? cleaned.id
+            : activeProviderId
+        let activeProvider = newProviders.first(where: { $0.id == newActiveId }) ?? newProviders[0]
+        var newActiveModel = activeModel
+        if makeActive || newActiveId != activeProviderId || newActiveModel.isEmpty || !activeProvider.models.contains(newActiveModel) {
+            newActiveModel = activeProvider.models.first ?? newActiveModel
+        }
+        guard persistProviders(newProviders, activeProviderId: newActiveId, activeModel: newActiveModel) else { return false }
+        let activeChanged = newActiveId != activeProviderId
+        providers = newProviders
+        activeProviderId = newActiveId
+        activeModel = newActiveModel
+        providerName = activeProvider.name
+        rebuildModels()
+        if makeActive || activeChanged {
+            applyActiveProviderModelToCurrentSession(activeProvider)
+        }
+        statusBanner = "已保存 API 通道：\(cleaned.name)"
+        return true
+    }
+
+    @discardableResult
+    func setActiveProvider(_ providerId: String) -> Bool {
+        guard let p = providers.first(where: { $0.id == providerId }) else { return false }
+        guard p.id != activeProviderId else { return true }
+        let newModel = p.models.first ?? activeModel
+        guard persistProviders(providers, activeProviderId: p.id, activeModel: newModel) else { return false }
+        activeProviderId = p.id
+        activeModel = newModel
+        providerName = p.name
+        rebuildModels()
+        applyActiveProviderModelToCurrentSession(p)
+        statusBanner = "当前 API 通道已切换为 \(p.name)"
+        return true
+    }
+
+    private func applyActiveProviderModelToCurrentSession(_ provider: ProviderConfig) {
+        guard let session = currentSession, !session.isArchived, !isGenerating, let first = provider.models.first else { return }
+        if !provider.models.contains(session.modelId), session.modelId != first {
+            setModelForCurrentSession(first)
+        }
+    }
+
+    @discardableResult
+    func deleteProvider(_ providerId: String) -> Bool {
+        guard providers.count > 1 else {
+            statusBanner = "至少保留一个 API 通道。"
+            return false
+        }
+        guard let idx = providers.firstIndex(where: { $0.id == providerId }) else { return false }
+        var newProviders = providers
+        let removed = newProviders.remove(at: idx)
+        var newActiveId = activeProviderId
+        if newActiveId == providerId { newActiveId = newProviders[0].id }
+        let activeProvider = newProviders.first(where: { $0.id == newActiveId }) ?? newProviders[0]
+        var newActiveModel = activeModel
+        if newActiveId != activeProviderId || !activeProvider.models.contains(newActiveModel) {
+            newActiveModel = activeProvider.models.first ?? newActiveModel
+        }
+        guard persistProviders(newProviders, activeProviderId: newActiveId, activeModel: newActiveModel) else { return false }
+        providers = newProviders
+        activeProviderId = newActiveId
+        activeModel = newActiveModel
+        providerName = activeProvider.name
+        rebuildModels()
+        _ = NativeSecretFile.delete(nativeSecretURL, account: "provider:\(removed.id)")
+        statusBanner = "已删除 API 通道：\(removed.name)"
+        return true
     }
 
     private func validateProviderAndKey() -> (ProviderConfig, String, String)? {

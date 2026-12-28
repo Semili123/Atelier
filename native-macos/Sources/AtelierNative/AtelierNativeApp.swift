@@ -25,86 +25,11 @@ struct AtelierNativeApp: App {
         }
         .windowToolbarStyle(.unifiedCompact(showsTitle: true))
         .defaultSize(width: 1280, height: 800)
-        .commands {
-            CommandGroup(replacing: .newItem) {
-                Button("打开人物卡库") {
-                    store.sidebarMode = .cards
-                }
-                .keyboardShortcut("n", modifiers: .command)
-
-                Button("导出当前人物卡 JSON…") {
-                    if let card = store.currentCharacter { store.exportCardJSON(card) }
-                }
-                .keyboardShortcut("e", modifiers: [.command, .option])
-                .disabled(store.currentCharacter == nil)
-
-                Button("预览外部人物卡 JSON…") {
-                    previewExternalCard()
-                }
-                .keyboardShortcut("o", modifiers: .command)
-            }
-
-            CommandMenu("酒馆") {
-                Button("酒馆状态（右栏）") {
-                    store.cardDetailId = nil; store.inspectorTab = .status; store.showInspector = true
-                }
-                .keyboardShortcut("1", modifiers: .command)
-
-                Button("本局设置（右栏）") {
-                    store.cardDetailId = nil; store.inspectorTab = .session; store.showInspector = true
-                }
-                .keyboardShortcut("2", modifiers: .command)
-
-                Button("画廊（中栏）") {
-                    store.mainTab = .gallery
-                }
-                .keyboardShortcut("3", modifiers: .command)
-
-                Divider()
-
-                Button("命运骰子检定…") { store.showDiceSheet = true }
-                    .keyboardShortcut("d", modifiers: .command)
-
-                Button("命令面板与快速跳转…") { store.showCommandPalette = true }
-                    .keyboardShortcut("k", modifiers: .command)
-
-                Button("在正文中查找") { ReaderTextViewRegistry.openFindBar() }
-                    .keyboardShortcut("f", modifiers: [.command, .option])
-
-                Divider()
-
-                Button("重新读取磁盘分片") { store.reloadFromDisk() }
-                    .keyboardShortcut("r", modifiers: [.command, .option])
-
-                Button("在访达中打开数据目录") { store.openDataFolderInFinder() }
-            }
-
-            CommandGroup(after: .sidebar) {
-                Button(store.showInspector ? "隐藏右侧栏" : "显示右侧栏") {
-                    withAnimation { store.showInspector.toggle() }
-                }
-                .keyboardShortcut("v", modifiers: [.command, .option])
-
-                Button("专注阅读模式") {
-                    store.focusMode.toggle()
-                    store.showInspector = !store.focusMode
-                }
-                .keyboardShortcut("f", modifiers: [.command, .shift])
-
-                Divider()
-
-                Button("浅色外观") { store.appearanceChoice = "浅色"; store.applyAppearance() }
-                    .keyboardShortcut("0", modifiers: [.command, .shift])
-                Button("深色外观") { store.appearanceChoice = "深色"; store.applyAppearance() }
-                    .keyboardShortcut("t", modifiers: [.command, .option])
-                Button("跟随系统外观") { store.appearanceChoice = "跟随系统"; store.applyAppearance() }
-            }
-        }
-
         Settings {
             NativeSettingsRootView()
                 .environmentObject(store)
         }
+        .defaultSize(width: 820, height: 700)
     }
 
     private func previewExternalCard() {

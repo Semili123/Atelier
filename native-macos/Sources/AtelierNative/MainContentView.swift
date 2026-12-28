@@ -4,7 +4,6 @@ import SwiftUI
 struct RootSplitView: View {
     @EnvironmentObject var store: Store
     @State private var columnVisibility: NavigationSplitViewVisibility = .doubleColumn
-    @State private var galleryPreview: NSImage?
 
     private var windowSubtitle: String {
         guard let session = store.currentSession else { return "选择会话" }
@@ -20,150 +19,24 @@ struct RootSplitView: View {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 230, ideal: 256, max: 300)
         } detail: {
-            MainContentView(openImagePreview: { galleryPreview = $0 })
+            MainContentView()
                 .navigationTitle(store.currentCharacter?.name ?? "Atelier")
                 .navigationSubtitle(windowSubtitle)
-                .toolbar {
-                    ToolbarItemGroup(placement: .primaryAction) {
-                        Button {
-                            ReaderTextViewRegistry.openFindBar()
-                        } label: {
-                            Image(systemName: "magnifyingglass")
-                        }
-                        .help("查找正文 (⌘F)")
-                        .disabled(store.mainTab != .chat)
-
-                        Button {
-                            withAnimation {
-                                store.focusMode.toggle()
-                            }
-                            if store.focusMode {
-                                store.showInspector = false
-                                columnVisibility = .detailOnly
-                            } else {
-                                columnVisibility = .doubleColumn
-                            }
-                        } label: {
-                            Image(systemName: store.focusMode ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                        }
-                        .help(store.focusMode ? "退出专注模式" : "专注阅读模式")
-
-                        Menu {
-                            Button("重新读取磁盘分片") { store.reloadFromDisk() }
-                            if let card = store.currentCharacter {
-                                Button("导出当前人物卡 JSON…") { store.exportCardJSON(card) }
-                            }
-                            Button("在访达中打开数据目录") { store.openDataFolderInFinder() }
-                        } label: {
-                            Image(systemName: "ellipsis")
-                        }
-                        .help("更多操作")
-                    }
-                }
-                .inspector(isPresented: $store.showInspector) {
-                    InspectorPanelView()
-                        .inspectorColumnWidth(min: 280, ideal: 310, max: 380)
-                }
         }
         .navigationSplitViewStyle(.balanced)
         .onAppear {
             store.applyAppearance()
         }
-        .sheet(isPresented: $store.showCommandPalette) {
-            CommandPaletteView()
-                .environmentObject(store)
-        }
-        .sheet(isPresented: $store.showDiceSheet) {
-            DiceSheetView()
-                .environmentObject(store)
-        }
-        .sheet(item: Binding(
-            get: { galleryPreview.map { PreviewImageBox(image: $0) } },
-            set: { galleryPreview = $0?.image }
-        )) { box in
-            VStack(spacing: 12) {
-                Image(nsImage: box.image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: 640, maxHeight: 560)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                HStack {
-                    Button("关闭") { galleryPreview = nil }
-                    Spacer()
-                    Button("导出原图…") { saveImage(box.image) }
-                        .buttonStyle(.borderedProminent)
-                }
-                .padding(.horizontal, 16)
-            }
-            .padding()
-            .frame(minWidth: 520)
-        }
     }
-
-    private func saveImage(_ image: NSImage) {
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = "atelier-image.png"
-        panel.allowedContentTypes = [.png]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        if let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {
-            try? png.write(to: url)
-        }
-    }
-}
-
-struct PreviewImageBox: Identifiable {
-    let id = UUID()
-    let image: NSImage
 }
 
 struct MainContentView: View {
     @EnvironmentObject var store: Store
-    var openImagePreview: (NSImage) -> Void
 
     var body: some View {
         VStack(spacing: 0) {
-            // DSH 式下划线双页签：对话 / 画廊
-            HStack(spacing: 24) {
-                ForEach(MainContentTab.allCases, id: \.self) { tab in
-                    Button {
-                        store.mainTab = tab
-                    } label: {
-                        VStack(spacing: 6) {
-                            Text(tab.rawValue)
-                                .font(.system(size: 13, weight: store.mainTab == tab ? .semibold : .regular))
-                                .foregroundStyle(store.mainTab == tab ? .primary : .secondary)
-                            Rectangle()
-                                .fill(store.mainTab == tab ? Color.accentColor : Color.clear)
-                                .frame(height: 2)
-                        }
-                        .frame(width: 64)
-                    }
-                    .buttonStyle(.plain)
-                }
-                Spacer()
-                if let card = store.currentCharacter {
-                    Button {
-                        store.openCardDetail(card)
-                    } label: {
-                        Label("人物卡", systemImage: "person.crop.square")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("在右栏打开 \(card.name) 的详情")
-                }
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 6)
-            .overlay(alignment: .bottom) { Divider() }
-
-            if store.mainTab == .chat {
-                chatPane
-                ComposerFooter()
-            } else {
-                galleryPane
-            }
-
+            chatPane
+            ComposerFooter()
             FooterView()
         }
     }
@@ -196,10 +69,6 @@ struct MainContentView: View {
                         .buttonStyle(.borderedProminent)
                         .help("把人物卡的默认开场白写入当前会话，然后就可以开始对话")
                     }
-                    Button("查看人物卡详情") {
-                        if let c = store.currentCharacter { store.openCardDetail(c) }
-                    }
-                    .buttonStyle(.bordered)
                 }
                 Spacer()
                 Spacer()
@@ -223,76 +92,6 @@ struct MainContentView: View {
         }
     }
 
-    private var galleryPane: some View {
-        ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 16)], spacing: 16) {
-                if let card = store.currentCharacter {
-                    GalleryTile(title: "角色立绘 · \(card.name)", subtitle: "来自当前人物卡", url: card.portraitURL, store: store, openPreview: openImagePreview)
-                    GalleryTile(title: "角色头像 · \(card.name)", subtitle: "头像原图", url: card.avatarURL, store: store, openPreview: openImagePreview)
-                    ForEach(otherPortraits(for: card)) { item in
-                        GalleryTile(title: item.title, subtitle: item.subtitle, url: item.url, store: store, openPreview: openImagePreview)
-                    }
-                }
-            }
-            .padding(20)
-        }
-        .background(Color(nsColor: .windowBackgroundColor))
-    }
-
-    private func otherPortraits(for current: CharacterCard) -> [PortraitRef] {
-        var refs: [PortraitRef] = []
-        for c in store.characters where c.id != current.id {
-            refs.append(PortraitRef(id: c.id, title: "角色立绘 · \(c.name)", subtitle: "人物卡立绘", url: c.portraitURL))
-        }
-        return refs
-    }
-}
-
-struct PortraitRef: Identifiable {
-    let id: String
-    let title: String
-    let subtitle: String
-    let url: URL?
-}
-
-struct GalleryTile: View {
-    let title: String
-    let subtitle: String
-    let url: URL?
-    let store: Store
-    let openPreview: (NSImage) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ZStack {
-                Color.secondary.opacity(0.08)
-                if let img = store.cachedImage(for: url, maxPixel: 800) {
-                    Image(nsImage: img)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    Text("暂无图片").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 260)
-            .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if let img = store.cachedImage(for: url, maxPixel: 800) {
-                    openPreview(img)
-                }
-            }
-
-            Text(title)
-                .font(.callout)
-                .lineLimit(1)
-            Text(subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
 }
 
 struct ComposerFooter: View {
@@ -333,7 +132,7 @@ struct ComposerFooter: View {
     private var noSessionNotice: some View {
         HStack(spacing: 8) {
             Image(systemName: "text.bubble").foregroundStyle(.secondary)
-            Text("当前角色没有会话，可在左栏选择其他会话或人物卡。")
+            Text("当前角色没有会话，请在左栏选择其他会话。")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             Spacer()
@@ -409,7 +208,9 @@ struct ComposerFooter: View {
 
     private var composerToolbar: some View {
         HStack(spacing: 6) {
-            quickMenuButton
+            if AppFeatureFlags.quickActionsMenu {
+                quickMenuButton
+            }
             modelMenu
             thinkingMenu
             streamToggleButton
@@ -459,19 +260,36 @@ struct ComposerFooter: View {
         .help("快捷短语与快捷指令（来自 library.json）")
     }
 
+    private var orderedProviders: [ProviderConfig] {
+        let active = store.providers.filter { $0.id == store.activeProviderId }
+        return active + store.providers.filter { $0.id != store.activeProviderId }
+    }
+
+    /// 当前会话模型置顶，其余按名称排序，减少长列表查找成本。
+    private func orderedModels(_ list: [String]) -> [String] {
+        let current = store.currentModelForSession
+        let rest = list.filter { $0 != current }.sorted {
+            $0.localizedStandardCompare($1) == .orderedAscending
+        }
+        if list.contains(current) { return [current] + rest }
+        return rest
+    }
+
     private var modelMenu: some View {
         Menu {
             if store.models.isEmpty {
                 Button("没有可用模型") {}
                     .disabled(true)
             } else {
-                Section("当前会话模型（只影响此会话）") {
-                    ForEach(store.models, id: \.self) { model in
-                        Button {
-                            store.setModelForCurrentSession(model)
-                            editorFocused = true
-                        } label: {
-                            Text(model == store.currentModelForSession ? "✓ \(model)" : model)
+                ForEach(orderedProviders) { p in
+                    Section(p.id == store.activeProviderId ? "\(p.name)（当前通道）" : p.name) {
+                        ForEach(orderedModels(p.models), id: \.self) { model in
+                            Button {
+                                store.selectModel(model, providerId: p.id)
+                                editorFocused = true
+                            } label: {
+                                Text(model == store.currentModelForSession ? "✓ \(model)" : model)
+                            }
                         }
                     }
                 }
