@@ -152,3 +152,26 @@ MVU 后台结算与事件回执、剧情罗盘/故事导演/AI 检定骰子联�
 - **遗留入口**：旧 Tauri 源码保留；`--target tauri`（以及 `atelier-mac/package.json` 的 `build` / `package:release` / `iterate` 脚本）继续指向遗留 Tauri 打包链路；钩子、`check_release_needed.py` 与 `watch_and_release.py` 均自动跟随新的默认原生目标。
 - **验证**：`python3 scripts/test_iterate_release.py` 8 项通过；`python3 scripts/check_release_needed.py` 返回 0；外层 `shasum -a 256 -c SHA256SUMS` 通过；顶层 `Atelier.app` Info.plist 显示 `Atelier` / `0.8.0`，`codesign --verify --deep --strict` 通过；zip 解压后 codesign 通过且主二进制哈希与顶层一致（`a60c163d...`）；顶层 `AtelierNative --self-test` 输出 `SELF-TEST PASSED (17/17)`。
 - **注意**：本版仍使用样品专属钥匙串 `com.atelier.native-sample`，首次使用需在「设置 → 模型与 API」填入 API Key；旧 Tauri v0.7.0 可从 `archive/Atelier-0.7.0-macos-arm64.zip` 解压回退。
+
+## 九、对话框模型/思考/流式控制与美化（v0.8.1，2026-12-28）
+
+用户要求在原生版输入区提供**真实的模型选择、思考等级、流式/非流式切换**，并**美化对话框**；保留会话数据兼容、真实用户数据与正式版钥匙串不被触碰。
+
+### 9.1 功能与交互
+
+- **模型选择**：`SessionItem.modelId` 改为可变；`Store.setModelForCurrentSession(_:)` 仅更新当前会话模型并原子写回 `sessions/<角色>.json` 的 `current.modelId`（失败回滚，未知字段保留）；`providerForModel` / `resolveAPIKey(for:)` 按所选模型匹配对应 provider 的 Base URL、协议与 API Key（环境变量 `ATELIER_API_KEY` 或样品钥匙串 `com.atelier.native-sample` 的 `provider:<id>`），不改写全局 `activeModel` 与真实数据。
+- **思考等级**：`Models.swift` 新增 `ThinkingLevel`（关闭/低/中/高；`apiEffort` 为 nil/low/medium/high，`thinkingBudget` 为 nil/1024/4096/8192）；`Store` 新增 `thinkingLevel` 并保存至 UserDefaults（`atelier.native.thinkingLevel`），首次加载从 `meta.json` 的 `settings.thinkingMode` / `deepThinking` / `thinkingEffort` 初始化。`beginGeneration` 按 provider 协议映射：OpenAI 兼容 `reasoning_effort` 或 `thinking:{type:enabled}`、Anthropic `thinking.budget_tokens`（且 `max_tokens >= budget + 1024`）、Ollama `think`；开启思考时 OpenAI 兼容请求省略 `temperature` / `top_p`。
+- **流式 / 非流式**：`Store.streamEnabled`（默认 true，UserDefaults key `atelier.native.streamEnabled`）。流式保持 OpenAI 兼容 SSE 节流追加；非流式新增 `ChatEngine.complete` 及 `completeOpenAI/completeOllama/completeAnthropic`、`parseOpenAICompletion/parseOllamaCompletion/parseAnthropicCompletion`，请求 `stream:false` 并等待完整 JSON 后一次性落盘；等待期间可点停止或 `⌘.`，保留用户消息与生成状态提示。`ChatStreamConfig` 扩充 `stream / reasoningMode / reasoningEffort / thinkingBudget`，三协议请求体抽为 `buildOpenAIBody / buildOllamaBody / buildAnthropicBody` 供流式与非流式共用。
+- **对话框美化（`MainContentView.swift` `ComposerFooter`）**：消息操作栏移到卡片上方；输入卡片使用 `.regularMaterial` 圆角 16、聚焦 accent 描边与阴影；输入框随内容动态增高（空 44pt，按行数增长，最多 6 行后内部滚动）；底部工具栏依次为 `+` 快捷菜单、模型胶囊菜单（cpu 图标 + 模型名 + ✓ 选中）、思考等级胶囊菜单（brain/brain.fill + `不思考` / `思考 · 中`）、流式切换胶囊（bolt.fill / bolt.slash + `流式` / `非流式`，激活 accent）、30pt 渐变圆形发送按钮 / 生成中红色停止按钮；保留 `⌘↵` 发送与 `⌘.` 停止；生成中禁用模型/思考/流式控件，并显示「正在回复…（流式 · 思考 中）」或「正在等待完整回复…（非流式 · 思考 中）」。
+- **状态同步**：`PromptSummary` 新增 `streamed`、`thinking`；右栏「上一轮提示词」新增「传输」「思考」行；`SettingsPanes.swift` 在「已配置模型」加说明文字，并新增只读「对话框当前设置与采样」区（当前会话模型、思考等级、传输方式、采样说明）；非流式时窗口副标题显示「正在等待完整回复…」，阅读区占位文案与光标按传输方式区分。
+
+### 9.2 自检与真机联调
+
+- 自检从 17 项扩到 **22 项**：`SELF-TEST PASSED (22/22)`。新增 5 项覆盖 OpenAI 流式+思考等级（`reasoning_effort` 且省略 temperature）、OpenAI 非流式请求体（`stream:false` 且带采样参数）、OpenAI 兼容 `thinking.type=enabled`、Anthropic 流式思考预算（`budget_tokens=4096`、`max_tokens>=5120`、`stream:true`）、OpenAI 非流式完整 JSON 解析。
+- 真机端到端在隔离数据副本 `/tmp/atelier_native_e2e/data*` + 本地 mock `127.0.0.1:8765` 验证：模型菜单选择后临时分片 `current.modelId` 写回；思考等级「中」写入 UserDefaults 并进入请求体；流式请求 `stream:true + reasoning_effort:medium`（不含 temperature/top_p），流式回复写入会话且不泄漏 `reasoning_content`；切换非流式后请求 `stream:false`，等待完整 JSON 解析并落盘；非流式等待期间点停止后显示「已停止生成。」且未追加 assistant；右栏「上一轮提示词」显示传输/思考摘要。
+- **阅读区自动滚动修复**：排查发现 AppKit `NSTextView` 在 `setAttributedString` 后会异步按全文重排并撑高，旧实现用同步 `usedRect` 算高并调用 `scrollToEndOfDocument` 会在流式期间把阅读区留在旧高度对应位置。`NativeReadingView` 改为只维护宽度、让 `NSTextView` 自行纵向撑高，监听 textView / scrollView 的 `frameDidChangeNotification` 与下一拍 runloop 贴底；真机验证初始加载、流式生成中与完成后均保持底部。
+
+### 9.3 发布与数据安全
+
+- 真实数据目录 `~/Library/Application Support/com.atelier.mac/{shards,media}` 11 个文件在全部测试前后 SHA-256 对比一致；正式版 `com.atelier.mac` 钥匙串未触碰；`com.atelier.native-sample` 测试偏好已清理后由用户首次启动自行选择。
+- 迭代发布：`native-macos/VERSION` 从 `0.8.0` 升至 `0.8.1`，经 `iterate_release.py` 完成 Swift release 编译、22 项自检、ad-hoc 签名、zip 集成校验与旧版清理；外层 `Atelier.app` / `Atelier-0.8.1-macos-arm64.zip` 更新，旧 `Atelier-0.8.0` 归档并裁掉过时回滚包。

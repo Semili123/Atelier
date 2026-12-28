@@ -97,8 +97,20 @@ struct ModelSettingsPane: View {
                         }
                     }
                 }
+                Text("每会话的模型、思考等级与流式/非流式在对话框左下角切换；切换模型只写回当前会话分片，不改动全局激活模型。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            Section("采样（来自当前会话预设）") {
+            Section("对话框当前设置与采样（来自当前会话预设）") {
+                LabeledContent("当前会话模型") {
+                    Text(store.currentModelForSession).foregroundStyle(.secondary)
+                }
+                LabeledContent("思考等级") {
+                    Text(store.thinkingLevel == .off ? "关闭" : "\(store.thinkingLevel.rawValue)（\(store.thinkingLevel.apiEffort ?? "-")）").foregroundStyle(.secondary)
+                }
+                LabeledContent("传输方式") {
+                    Text(store.streamEnabled ? "流式 SSE" : "非流式完整响应").foregroundStyle(.secondary)
+                }
                 LabeledContent("温度") {
                     Text(String(format: "%.2f", store.currentPreset?.temperature ?? 0.85)).foregroundStyle(.secondary)
                 }
@@ -110,6 +122,9 @@ struct ModelSettingsPane: View {
                         Text(preset.name).foregroundStyle(.secondary)
                     }
                 }
+                Text("开启思考时，OpenAI 兼容接口发送 reasoning_effort 且省略温度/top_p；Anthropic 发送 thinking.budget_tokens。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

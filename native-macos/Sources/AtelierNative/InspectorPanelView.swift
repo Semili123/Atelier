@@ -315,6 +315,12 @@ struct StatusContextForm: View {
                     LabeledContent("模型") {
                         Text(summary.model).foregroundStyle(.secondary)
                     }
+                    LabeledContent("传输") {
+                        Text(summary.streamed ? "流式 SSE" : "非流式完整响应").foregroundStyle(.secondary)
+                    }
+                    LabeledContent("思考") {
+                        Text(summary.thinking).foregroundStyle(.secondary)
+                    }
                     LabeledContent("送入消息") {
                         Text("\(summary.messageCount) 条（系统提示词 \(summary.systemPromptChars) 字）").foregroundStyle(.secondary)
                     }

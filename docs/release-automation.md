@@ -10,7 +10,7 @@
 
 | 层级 | 机制 | 覆盖对象 | 触发效果 |
 |---|---|---|---|
-| 统一入口 | `scripts/iterate_release.py`（默认 `--target native`） | 所有手动/Agent 调用 | 版本同步 → Swift release 编译与 17 项自检 → ad-hoc 签名 → zip 解压后 codesign/二进制哈希复验 → 清理旧版 |
+| 统一入口 | `scripts/iterate_release.py`（默认 `--target native`） | 所有手动/Agent 调用 | 版本同步 → Swift release 编译与 22 项自检 → ad-hoc 签名 → zip 解压后 codesign/二进制哈希复验 → 清理旧版 |
 | 规则文件 | `AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`.github/copilot-instructions.md`、`.cursor/rules/release.mdc`、`.windsurfrules` | 绝大多数主流编码 Agent | 在内外两层目录都能读到“结束前必须跑统一脚本”的项目约定 |
 | Git 钩子 | `.githooks/post-commit` 与 `pre-push`（`core.hooksPath=.githooks`） | **任何会执行 `git commit`/`git push` 的工具，与模型完全无关** | 代码已提交但未打包 → 钩子强制打包并生成独立 release 提交；未打包状态禁止 push |
 | Agent Stop 钩子 | `.claude/settings.json`（外层与 `source/` 各一份） | Claude Code | Agent 准备结束回复时自动检查并执行打包清理，完成后让其向用户汇报新版本号；连续失败有防死循环上限 |
@@ -21,7 +21,7 @@
 默认输出目录是外层主文件夹 `Atelier/`（可用 `--output-dir` 覆盖，测试时指向临时目录）：
 
 - 当前版本文件：`Atelier.app`、`Atelier-<version>-macos-<arch>.zip`、`README.md`、`SHA256SUMS`。
-- **先验证、后清理**：先运行 `native-macos/scripts/build_app.sh`（`swift build -c release`、17 项数据/提示词/SSE 自检、组装并用 ad-hoc 签名校验 `AtelierNative.app`），再对复制成 `Atelier.app` 的包跑 `codesign --verify --deep --strict`，再 zip 打包、解压、复验 zip 内 App 的 codesign 与主二进制 SHA-256 一致。任何一步失败都回滚 `native-macos/VERSION` 与 `RELEASE.json`，**顶层旧软件保持原样不动**。
+- **先验证、后清理**：先运行 `native-macos/scripts/build_app.sh`（`swift build -c release`、22 项数据/提示词/SSE 及流式/非流式请求体自检、组装并用 ad-hoc 签名校验 `AtelierNative.app`），再对复制成 `Atelier.app` 的包跑 `codesign --verify --deep --strict`，再 zip 打包、解压、复验 zip 内 App 的 codesign 与主二进制 SHA-256 一致。任何一步失败都回滚 `native-macos/VERSION` 与 `RELEASE.json`，**顶层旧软件保持原样不动**。
 - 验证全过后才替换顶层 `Atelier.app`，旧顶层 zip 移入 `archive/`，`archive/` 默认只保留最近 1 个 `Atelier-*.zip`（`--keep-archives 0` 表示不保留旧包，`--keep-archives 2` 可放宽），清理 `native-macos/build/` 开发副本与 `source/releases/Atelier-*` 旧中间目录。
 - 脚本绝不触碰 `~/Library/Application Support/com.atelier.mac`（聊天与配置数据）或钥匙串，也不删除 `archive/` 中非 `Atelier-*.zip` 的文件。
 

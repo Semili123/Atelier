@@ -98,6 +98,13 @@ final class Store: ObservableObject {
     @Published var isGenerating: Bool = false
     @Published var streamingText: String = ""
     @Published var promptSummary: PromptSummary? = nil
+    /// 对话框内的思考等级（关闭 / 低 / 中 / 高），默认可从 meta.json 的 deepThinking/thinkingEffort 初始化。
+    @Published var thinkingLevel: ThinkingLevel = .off
+    /// 对话框内的传输方式：true 为流式 SSE，false 为等待完整响应。
+    @Published var streamEnabled: Bool = true
+    private var thinkingMode: String = "effort"
+    private let thinkingLevelDefaultsKey = "atelier.native.thinkingLevel"
+    private let streamEnabledDefaultsKey = "atelier.native.streamEnabled"
 
     // 外观（仅内存）
     @Published var appearanceChoice: String = "跟随系统"
@@ -120,6 +127,13 @@ final class Store: ObservableObject {
         let custom = ProcessInfo.processInfo.environment["ATELIER_DATA_DIR"]
         self.dataDirectory = custom.map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/com.atelier.mac")
+        if let raw = UserDefaults.standard.string(forKey: thinkingLevelDefaultsKey),
+           let saved = ThinkingLevel(rawValue: raw) {
+            thinkingLevel = saved
+        }
+        if UserDefaults.standard.object(forKey: streamEnabledDefaultsKey) != nil {
+            streamEnabled = UserDefaults.standard.bool(forKey: streamEnabledDefaultsKey)
+        }
         loadFromDisk()
     }
 
@@ -169,6 +183,12 @@ final class Store: ObservableObject {
             if appearanceChoice == "跟随系统" {
                 if initialTheme == "dark" { appearanceChoice = "深色" }
                 else if initialTheme == "light" { appearanceChoice = "浅色" }
+            }
+            thinkingMode = JSONField.string(settings["thinkingMode"], default: "effort").lowercased() == "thinking" ? "thinking" : "effort"
+            if UserDefaults.standard.string(forKey: thinkingLevelDefaultsKey) == nil {
+                let deep = JSONField.bool(settings["deepThinking"])
+                let effort = JSONField.string(settings["thinkingEffort"], default: "medium")
+                thinkingLevel = deep ? ThinkingLevel.fromAPIEffort(effort) : .off
             }
 
             let libURL = shardsDirectory.appendingPathComponent("library.json")
@@ -437,9 +457,45 @@ final class Store: ObservableObject {
         providers.first(where: { $0.id == activeProviderId }) ?? providers.first
     }
 
+    func providerForModel(_ model: String) -> ProviderConfig? {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        return providers.first(where: { $0.models.contains(trimmed) }) ?? currentProvider
+    }
+
+    /// 当前会话实际请求所用接口（模型可能属于非激活接口）。
+    var selectedProvider: ProviderConfig? {
+        providerForModel(currentModelForSession)
+    }
+
     var currentModelForSession: String {
         if let s = currentSession, !s.modelId.isEmpty { return s.modelId }
         return activeModel
+    }
+
+    /// 只改变当前会话的模型并写回该会话分片；不影响其他会话与全局激活模型。
+    func setModelForCurrentSession(_ model: String) {
+        guard !isGenerating, let session = currentSession, !session.isArchived else { return }
+        let target = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty, target != session.modelId else { return }
+        let previous = session.modelId
+        mutateSession(key: session.key) { $0.modelId = target }
+        guard persistSession(key: session.key) else {
+            mutateSession(key: session.key) { $0.modelId = previous }
+            return
+        }
+        statusBanner = "当前会话模型已切换为 \(target)"
+    }
+
+    func setThinkingLevel(_ level: ThinkingLevel) {
+        guard !isGenerating, thinkingLevel != level else { return }
+        thinkingLevel = level
+        UserDefaults.standard.set(level.rawValue, forKey: thinkingLevelDefaultsKey)
+    }
+
+    func setStreamEnabled(_ enabled: Bool) {
+        guard !isGenerating, streamEnabled != enabled else { return }
+        streamEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: streamEnabledDefaultsKey)
     }
 
     var runnableQuickCommands: [QuickCommand] {
@@ -504,23 +560,22 @@ final class Store: ObservableObject {
         return NativeKeychain.save(account: "provider:\(pid)", secret: trimmed)
     }
 
-    private func resolveAPIKey() -> String {
+    private func resolveAPIKey(for provider: ProviderConfig) -> String {
         if let env = ProcessInfo.processInfo.environment["ATELIER_API_KEY"], !env.isEmpty { return env }
-        guard let pid = currentProvider?.id else { return "" }
-        return NativeKeychain.read(account: "provider:\(pid)") ?? ""
+        return NativeKeychain.read(account: "provider:\(provider.id)") ?? ""
     }
 
     private func validateProviderAndKey() -> (ProviderConfig, String, String)? {
-        guard let provider = currentProvider else {
-            statusBanner = "没有可用的模型接口，请检查 meta.json。"
-            return nil
-        }
         let model = currentModelForSession.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else {
             statusBanner = "当前没有可用模型。"
             return nil
         }
-        let key = resolveAPIKey()
+        guard let provider = providerForModel(model) else {
+            statusBanner = "没有可用的模型接口，请检查 meta.json。"
+            return nil
+        }
+        let key = resolveAPIKey(for: provider)
         let proto = provider.protocolName.lowercased()
         if proto != "ollama" && key.trimmingCharacters(in: .whitespaces).isEmpty && !isLocalBaseURL(provider.baseURL) {
             statusBanner = ChatEngineError.missingAPIKey.errorDescription
@@ -647,13 +702,41 @@ final class Store: ObservableObject {
         apiKey: String
     ) {
         let preset = currentPreset
+        let level = thinkingLevel
+        let streaming = streamEnabled
+        let proto = provider.protocolName.lowercased()
+        let reasoningMode: String?
+        let reasoningEffort: String?
+        let thinkingBudget: Int?
+        if level == .off {
+            reasoningMode = nil
+            reasoningEffort = nil
+            thinkingBudget = nil
+        } else if proto == "anthropic" {
+            reasoningMode = "anthropic"
+            reasoningEffort = level.apiEffort
+            thinkingBudget = level.thinkingBudget
+        } else if proto == "ollama" {
+            reasoningMode = "ollama"
+            reasoningEffort = level.apiEffort
+            thinkingBudget = nil
+        } else {
+            // OpenAI 兼容接口：沿用 meta.json 的 thinkingMode（effort / thinking）。
+            reasoningMode = thinkingMode
+            reasoningEffort = level.apiEffort
+            thinkingBudget = level.thinkingBudget
+        }
         let cfg = ChatStreamConfig(
             provider: provider,
             apiKey: apiKey,
             model: model,
             temperature: preset?.temperature ?? 0.85,
             topP: preset?.topP ?? 0.95,
-            maxTokens: nil
+            maxTokens: nil,
+            stream: streaming,
+            reasoningMode: reasoningMode,
+            reasoningEffort: reasoningEffort,
+            thinkingBudget: thinkingBudget
         )
         isGenerating = true
         streamingText = ""
@@ -666,24 +749,37 @@ final class Store: ObservableObject {
             matchedLoreTitles: prompt.matchedLoreTitles,
             droppedHistoryCount: prompt.droppedHistoryCount,
             model: model,
-            generatedAt: FormattingHelpers.nowISO()
+            generatedAt: FormattingHelpers.nowISO(),
+            streamed: streaming,
+            thinking: level == .off ? "关闭" : "\(level.rawValue)（\(reasoningMode ?? "-")）"
         )
 
         generationTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let stream = ChatEngine.stream(config: cfg, messages: prompt.messages)
-                for try await delta in stream {
+                if cfg.stream {
+                    let stream = ChatEngine.stream(config: cfg, messages: prompt.messages)
+                    for try await delta in stream {
+                        if Task.isCancelled { throw CancellationError() }
+                        self.absorbStreamDelta(delta)
+                    }
                     if Task.isCancelled { throw CancellationError() }
-                    self.absorbStreamDelta(delta)
+                    self.flushStreamText()
+                    let full = self.streamBuffer
+                    guard !full.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        throw ChatEngineError.emptyResponse
+                    }
+                    self.finishGeneration(sessionKey: sessionKey, target: target, text: full, stopped: false)
+                } else {
+                    let full = try await ChatEngine.complete(config: cfg, messages: prompt.messages)
+                    if Task.isCancelled { throw CancellationError() }
+                    self.streamBuffer = full
+                    self.flushStreamText()
+                    guard !full.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        throw ChatEngineError.emptyResponse
+                    }
+                    self.finishGeneration(sessionKey: sessionKey, target: target, text: full, stopped: false)
                 }
-                if Task.isCancelled { throw CancellationError() }
-                self.flushStreamText()
-                let full = self.streamBuffer
-                guard !full.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    throw ChatEngineError.emptyResponse
-                }
-                self.finishGeneration(sessionKey: sessionKey, target: target, text: full, stopped: false)
             } catch is CancellationError {
                 self.flushStreamText()
                 self.finishGeneration(sessionKey: sessionKey, target: target, text: self.streamBuffer, stopped: true)
@@ -853,6 +949,7 @@ final class Store: ObservableObject {
         current["messages"] = newMessages
         current["updatedAt"] = FormattingHelpers.nowISO()
         if !session.title.isEmpty { current["title"] = session.title }
+        if !session.modelId.isEmpty { current["modelId"] = session.modelId }
         fileDict["current"] = current
         do {
             let data = try JSONSerialization.data(withJSONObject: fileDict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
@@ -951,6 +1048,38 @@ enum SelfTest {
         check(noHit.isEmpty, "未命中关键词时不注入非世界书词条")
         check(ChatEngine.parseOpenAILine("data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}") == .delta("你好"), "OpenAI SSE delta 解析")
         check(ChatEngine.parseOpenAILine("data: [DONE]") == .done, "OpenAI SSE [DONE] 结束解析")
+
+        // 对话框模型选择 / 思考等级 / 流式与非流式请求体与解析自检
+        let fixtureProvider = ProviderConfig(id: "fixture-provider", name: "夹具接口", protocolName: "openai", baseURL: "https://example.com/v1", models: ["fixture-model"])
+        let fixtureMessages = [ChatTurnMessage(role: "user", content: "你好")]
+        let streamingCfg = ChatStreamConfig(
+            provider: fixtureProvider, apiKey: "k", model: "fixture-model", temperature: 0.7, topP: 0.9, maxTokens: 512,
+            stream: true, reasoningMode: "effort", reasoningEffort: "high", thinkingBudget: 8192
+        )
+        let streamingBody = ChatEngine.buildOpenAIBody(config: streamingCfg, messages: fixtureMessages)
+        check((streamingBody["stream"] as? Bool) == true && (streamingBody["model"] as? String) == "fixture-model" && (streamingBody["reasoning_effort"] as? String) == "high" && streamingBody["temperature"] == nil, "OpenAI 流式 + 思考等级请求体（reasoning_effort 且省略 temperature）")
+        let nonStreamingCfg = ChatStreamConfig(
+            provider: fixtureProvider, apiKey: "k", model: "fixture-model", temperature: 0.7, topP: 0.9, maxTokens: nil,
+            stream: false, reasoningMode: nil, reasoningEffort: nil, thinkingBudget: nil
+        )
+        let nonStreamingBody = ChatEngine.buildOpenAIBody(config: nonStreamingCfg, messages: fixtureMessages)
+        check((nonStreamingBody["stream"] as? Bool) == false && nonStreamingBody["reasoning_effort"] == nil && nonStreamingBody["temperature"] != nil, "OpenAI 非流式请求体（stream=false 且带采样参数）")
+        let thinkingModeCfg = ChatStreamConfig(
+            provider: fixtureProvider, apiKey: "k", model: "fixture-model", temperature: 0.7, topP: 0.9, maxTokens: nil,
+            stream: true, reasoningMode: "thinking", reasoningEffort: "medium", thinkingBudget: 4096
+        )
+        let thinkingModeBody = ChatEngine.buildOpenAIBody(config: thinkingModeCfg, messages: fixtureMessages)
+        check((thinkingModeBody["thinking"] as? [String: Any])?["type"] as? String == "enabled", "OpenAI 兼容 thinking 模式请求体（thinking.type=enabled）")
+        let anthropicProvider = ProviderConfig(id: "fixture-anthropic", name: "夹具 Anthropic", protocolName: "anthropic", baseURL: "https://example.com", models: ["claude-fixture"])
+        let anthropicCfg = ChatStreamConfig(
+            provider: anthropicProvider, apiKey: "k", model: "claude-fixture", temperature: 0.7, topP: 0.9, maxTokens: nil,
+            stream: true, reasoningMode: "anthropic", reasoningEffort: "medium", thinkingBudget: 4096
+        )
+        let anthropicBody = ChatEngine.buildAnthropicBody(config: anthropicCfg, messages: fixtureMessages)
+        let anthropicThinking = anthropicBody["thinking"] as? [String: Any]
+        check((anthropicThinking?["budget_tokens"] as? Int) == 4096 && ((anthropicBody["max_tokens"] as? Int) ?? 0) >= 5120 && (anthropicBody["stream"] as? Bool) == true, "Anthropic 流式思考预算请求体")
+        let completionData = "{\"choices\":[{\"message\":{\"content\":\"完整回复\"}}]}".data(using: .utf8) ?? Data()
+        check((try? ChatEngine.parseOpenAICompletion(completionData)) == "完整回复", "OpenAI 非流式完整 JSON 解析")
 
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1

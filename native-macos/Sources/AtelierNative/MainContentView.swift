@@ -9,7 +9,8 @@ struct RootSplitView: View {
     private var windowSubtitle: String {
         guard let session = store.currentSession else { return "选择会话" }
         if store.isGenerating {
-            return "\(session.messages.count) 条消息 · \(store.currentCharacter?.name ?? "角色") 正在回复…"
+            let phase = store.promptSummary?.streamed == false ? "正在等待完整回复…" : "正在回复…"
+            return "\(session.messages.count) 条消息 · \(store.currentCharacter?.name ?? "角色") \(phase)"
         }
         return "\(session.messages.count) 条消息 · \(session.isArchived ? "历史归档" : "进行中")"
     }
@@ -216,7 +217,8 @@ struct MainContentView: View {
                 useSerifFont: store.useSerifFont,
                 accentColor: NSColor.controlAccentColor,
                 isGenerating: store.isGenerating,
-                streamingText: store.streamingText
+                streamingText: store.streamingText,
+                isStreaming: store.promptSummary?.streamed ?? store.streamEnabled
             )
         }
     }
@@ -310,7 +312,7 @@ struct ComposerFooter: View {
             }
         }
         .padding(.horizontal, 22)
-        .padding(.top, 8)
+        .padding(.top, 6)
         .padding(.bottom, 12)
         .background(Color(nsColor: .windowBackgroundColor))
     }
@@ -341,93 +343,283 @@ struct ComposerFooter: View {
         .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
     }
 
+    // MARK: - 对话框
+
+    /// 输入区从单行高度起步，随文本行数增长，最多 6 行后内部滚动。
+    private var composerEditorHeight: CGFloat {
+        let text = store.draftText
+        if text.isEmpty { return 44 }
+        let explicitLines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        let estimated = explicitLines.reduce(0) { partial, line in
+            partial + max(1, Int(ceil(Double(line.count) / 44.0)))
+        }
+        let lines = min(max(estimated, 1), 6)
+        return CGFloat(22 + lines * 19)
+    }
+
     private func composerBox(_ session: SessionItem) -> some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 5) {
             messageActionBar
-            Divider().opacity(0.65)
-            ZStack(alignment: .topLeading) {
-                TextEditor(text: $store.draftText)
-                    .focused($editorFocused)
-                    .font(.system(size: 14))
-                    .scrollContentBackground(.hidden)
-                    .padding(.horizontal, 6)
-                    .padding(.top, 6)
-                    .disabled(store.isGenerating)
-                if store.draftText.isEmpty {
-                    Text("和 \(store.currentCharacter?.name ?? "角色") 说点什么，或写下下一步行动…")
-                        .font(.system(size: 14))
-                        .foregroundStyle(Color.secondary.opacity(0.75))
-                        .padding(.leading, 14)
-                        .padding(.top, 12)
-                        .allowsHitTesting(false)
+
+            VStack(spacing: 0) {
+                ZStack(alignment: .topLeading) {
+                    TextEditor(text: $store.draftText)
+                        .focused($editorFocused)
+                        .font(.system(size: 14.5))
+                        .lineSpacing(4)
+                        .scrollContentBackground(.hidden)
+                        .padding(.horizontal, 8)
+                        .padding(.top, 8)
+                        .padding(.bottom, 4)
+                        .disabled(store.isGenerating)
+                    if store.draftText.isEmpty {
+                        Text("和 \(store.currentCharacter?.name ?? "角色") 说点什么，或写下下一步行动…")
+                            .font(.system(size: 14.5))
+                            .foregroundStyle(Color.secondary.opacity(0.72))
+                            .padding(.leading, 15)
+                            .padding(.top, 11)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .frame(height: composerEditorHeight)
+
+                Rectangle()
+                    .fill(Color(nsColor: .separatorColor).opacity(0.45))
+                    .frame(height: 1)
+                    .padding(.horizontal, 12)
+
+                composerToolbar
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(.regularMaterial)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(
+                        editorFocused ? Color.accentColor.opacity(0.80) : Color(nsColor: .separatorColor).opacity(0.60),
+                        lineWidth: editorFocused ? 1.4 : 1
+                    )
+            )
+            .shadow(color: Color.black.opacity(0.10), radius: 10, x: 0, y: 4)
+        }
+    }
+
+    private var composerToolbar: some View {
+        HStack(spacing: 6) {
+            quickMenuButton
+            modelMenu
+            thinkingMenu
+            streamToggleButton
+            Spacer(minLength: 4)
+            sendOrStopButton
+        }
+    }
+
+    private var quickMenuButton: some View {
+        Menu {
+            if !store.quickPhrases.isEmpty {
+                Section("快捷短语") {
+                    ForEach(store.quickPhrases) { phrase in
+                        Button(phrase.name + "  " + phrase.text) {
+                            store.applyQuickPhrase(phrase)
+                            editorFocused = true
+                        }
+                    }
                 }
             }
-            .frame(minHeight: 44, maxHeight: 96)
-
-            HStack(spacing: 8) {
-                Menu {
-                    if !store.quickPhrases.isEmpty {
-                        Section("快捷短语") {
-                            ForEach(store.quickPhrases) { phrase in
-                                Button(phrase.name + "  " + phrase.text) {
-                                    store.applyQuickPhrase(phrase)
-                                    editorFocused = true
-                                }
-                            }
+            if !store.runnableQuickCommands.isEmpty {
+                Section("快捷指令") {
+                    ForEach(store.runnableQuickCommands) { cmd in
+                        Button(cmd.name + (cmd.rewrite ? "（重写上一条）" : "")) {
+                            store.applyQuickCommand(cmd)
+                            if !cmd.rewrite { editorFocused = true }
                         }
                     }
-                    if !store.runnableQuickCommands.isEmpty {
-                        Section("快捷指令") {
-                            ForEach(store.runnableQuickCommands) { cmd in
-                                Button(cmd.name + (cmd.rewrite ? "（重写上一条）" : "")) {
-                                    store.applyQuickCommand(cmd)
-                                    if !cmd.rewrite { editorFocused = true }
-                                }
-                            }
-                        }
-                    }
-                    Divider()
-                    Button("清空输入草稿") { store.draftText = "" }
-                        .disabled(store.draftText.isEmpty || store.isGenerating)
-                } label: {
-                    Image(systemName: "plus.circle")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .frame(width: 28)
-                .disabled(store.isGenerating)
-                .help("快捷短语与快捷指令（来自 library.json）")
+            }
+            Divider()
+            Button("清空输入草稿") { store.draftText = "" }
+                .disabled(store.draftText.isEmpty || store.isGenerating)
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 26, height: 26)
+                .background(Circle().fill(Color.primary.opacity(0.055)))
+                .overlay(Circle().stroke(Color(nsColor: .separatorColor).opacity(0.40), lineWidth: 0.75))
+                .contentShape(Circle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(store.isGenerating)
+        .help("快捷短语与快捷指令（来自 library.json）")
+    }
 
-                Spacer()
+    private var modelMenu: some View {
+        Menu {
+            if store.models.isEmpty {
+                Button("没有可用模型") {}
+                    .disabled(true)
+            } else {
+                Section("当前会话模型（只影响此会话）") {
+                    ForEach(store.models, id: \.self) { model in
+                        Button {
+                            store.setModelForCurrentSession(model)
+                            editorFocused = true
+                        } label: {
+                            Text(model == store.currentModelForSession ? "✓ \(model)" : model)
+                        }
+                    }
+                }
+            }
+        } label: {
+            pillLabel(icon: "cpu", text: store.currentModelForSession, active: true, chevron: true)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(store.isGenerating)
+        .help("选择本轮请求使用的模型（接口：\(store.selectedProvider?.name ?? store.providerName)）。切换会写回当前会话，不会改动其他会话。")
+    }
 
-                Text("⌘↵ 发送 · ⇧↵ 换行")
-                    .font(.caption2)
+    private var thinkingMenu: some View {
+        Menu {
+            Section("思考等级") {
+                ForEach(ThinkingLevel.allCases) { level in
+                    Button {
+                        store.setThinkingLevel(level)
+                        editorFocused = true
+                    } label: {
+                        Text(level == store.thinkingLevel ? "✓ \(level.rawValue)" : level.rawValue)
+                    }
+                }
+            }
+        } label: {
+            let active = store.thinkingLevel != .off
+            pillLabel(
+                icon: active ? "brain.fill" : "brain",
+                text: active ? "思考 · \(store.thinkingLevel.rawValue)" : "不思考",
+                active: active,
+                chevron: true
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(store.isGenerating)
+        .help(thinkingHelpText)
+    }
+
+    private var thinkingHelpText: String {
+        switch store.thinkingLevel {
+        case .off:
+            return "思考关闭：按预设温度与采样参数发送。"
+        case .low:
+            return "思考等级：低（OpenAI reasoning_effort=low；Anthropic 预算 1024 tokens；Ollama think=low）。"
+        case .medium:
+            return "思考等级：中（OpenAI reasoning_effort=medium；Anthropic 预算 4096 tokens；Ollama think=medium）。"
+        case .high:
+            return "思考等级：高（OpenAI reasoning_effort=high；Anthropic 预算 8192 tokens；Ollama think=high）。"
+        }
+    }
+
+    private var streamToggleButton: some View {
+        Button {
+            store.setStreamEnabled(!store.streamEnabled)
+            editorFocused = true
+        } label: {
+            pillLabel(
+                icon: store.streamEnabled ? "bolt.fill" : "bolt.slash",
+                text: store.streamEnabled ? "流式" : "非流式",
+                active: store.streamEnabled,
+                chevron: false
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(store.isGenerating)
+        .help(store.streamEnabled
+              ? "当前为流式 SSE，逐字显示回复。点击切换为非流式（等待完整 JSON 后一次显示）。"
+              : "当前为非流式，等待完整响应后一次显示。点击切换为流式 SSE（逐字显示）。")
+    }
+
+    private func pillLabel(icon: String, text: String, active: Bool, chevron: Bool) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(active ? Color.accentColor : Color.secondary)
+            Text(text)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(active ? Color.primary : Color.primary.opacity(0.86))
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if chevron {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7.5, weight: .semibold))
                     .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(
+            Capsule(style: .continuous)
+                .fill(active ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.055))
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .stroke(active ? Color.accentColor.opacity(0.38) : Color(nsColor: .separatorColor).opacity(0.40), lineWidth: 0.75)
+        )
+        .contentShape(Capsule())
+    }
 
+    private var sendOrStopButton: some View {
+        Group {
+            if store.isGenerating {
+                Button {
+                    store.stopGenerating()
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(
+                            Circle().fill(
+                                LinearGradient(colors: [Color.red.opacity(0.92), Color.red.opacity(0.76)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                            )
+                        )
+                        .shadow(color: Color.red.opacity(0.28), radius: 4, x: 0, y: 2)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(".", modifiers: .command)
+                .help("停止生成并保留已生成内容 (⌘.)")
+            } else {
                 Button {
                     store.sendCurrentDraft()
+                    editorFocused = true
                 } label: {
-                    Image(systemName: store.isGenerating ? "ellipsis" : "arrow.up")
+                    Image(systemName: "arrow.up")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(.white)
-                        .frame(width: 28, height: 28)
-                        .background(store.canSendDraft ? Color.accentColor : Color.secondary.opacity(0.35), in: Circle())
+                        .frame(width: 30, height: 30)
+                        .background(
+                            Circle().fill(
+                                store.canSendDraft
+                                ? AnyShapeStyle(LinearGradient(colors: [Color.accentColor, Color.accentColor.opacity(0.78)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                                : AnyShapeStyle(Color.secondary.opacity(0.30))
+                            )
+                        )
+                        .shadow(color: store.canSendDraft ? Color.accentColor.opacity(0.32) : .clear, radius: 4, x: 0, y: 2)
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(!store.canSendDraft)
-                .help(store.isGenerating ? "正在生成回复…" : (store.canSendDraft ? "发送并请求模型回复 (⌘↵)" : "输入内容后可发送 (⌘↵)"))
+                .help(store.canSendDraft ? "发送并请求模型回复 (⌘↵)" : "输入内容后可发送 (⌘↵)")
             }
-            .padding(.horizontal, 10)
-            .padding(.bottom, 8)
         }
-        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(editorFocused ? Color.accentColor.opacity(0.55) : Color(nsColor: .separatorColor), lineWidth: 1)
-        )
     }
 
     private var messageActionBar: some View {
@@ -435,17 +627,16 @@ struct ComposerFooter: View {
             if store.isGenerating {
                 ProgressView()
                     .controlSize(.small)
-                    .scaleEffect(0.72)
+                    .scaleEffect(0.70)
                     .frame(width: 14, height: 14)
-                Text("\(store.currentCharacter?.name ?? "角色") 正在回复…")
+                Text(generatingStatusText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Spacer()
-                Button("停止生成") { store.stopGenerating() }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .keyboardShortcut(".", modifiers: .command)
-                    .help("停止生成并保留已生成内容 (⌘.)")
+                Text("⌘. 停止")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             } else {
                 Button {
                     _ = store.copyLastAssistant()
@@ -453,6 +644,7 @@ struct ComposerFooter: View {
                     Label("复制", systemImage: "doc.on.doc")
                 }
                 .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
                 .disabled(store.lastAssistantMessage == nil)
                 .help("复制最后一条角色回复")
 
@@ -462,6 +654,7 @@ struct ComposerFooter: View {
                     Label("重新生成", systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
                 .disabled(!store.isLastMessageAssistant)
                 .help("按当前上下文重新生成最后一条角色回复（保留旧版本，可左右切换）")
 
@@ -492,17 +685,24 @@ struct ComposerFooter: View {
 
                 Spacer()
 
-                Text("\(store.providerName) · \(store.currentModelForSession)")
+                Text("⌘↵ 发送 · ⇧↵ 换行")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .help("回复使用的模型（来自 meta.json 与会话记录）")
             }
         }
         .font(.caption)
-        .padding(.horizontal, 12)
-        .padding(.top, 7)
-        .padding(.bottom, 6)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 1)
+    }
+
+    private var generatingStatusText: String {
+        let name = store.currentCharacter?.name ?? "角色"
+        guard let summary = store.promptSummary else { return "\(name) 正在回复…" }
+        let transport = summary.streamed ? "流式" : "非流式"
+        let thinkLevel = summary.thinking.split(separator: "（").first.map(String.init) ?? summary.thinking
+        let think = summary.thinking == "关闭" ? "" : " · 思考 \(thinkLevel)"
+        let phase = summary.streamed ? "正在回复" : "正在等待完整回复"
+        return "\(name) \(phase)…（\(transport)\(think)）"
     }
 }
 

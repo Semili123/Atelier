@@ -79,7 +79,7 @@ struct SessionItem: Identifiable, Hashable {
     var messages: [ChatMessage]
     let isArchived: Bool
     let mvuStatData: [String: Any]
-    let modelId: String
+    var modelId: String
     let presetId: String
 
     func hash(into hasher: inout Hasher) {
@@ -162,6 +162,50 @@ struct PromptSummary: Equatable {
     let droppedHistoryCount: Int
     let model: String
     let generatedAt: String
+    let streamed: Bool
+    let thinking: String
+}
+
+/// 对话框内的思考等级：关闭 / 低 / 中 / 高。
+/// OpenAI 兼容接口映射为 reasoning_effort（或 meta.json 的 thinking 兼容模式），
+/// Anthropic 映射为 thinking.budget_tokens，Ollama 映射为 think 字段。
+enum ThinkingLevel: String, CaseIterable, Identifiable {
+    case off = "关闭"
+    case low = "低"
+    case medium = "中"
+    case high = "高"
+
+    var id: String { rawValue }
+
+    var apiEffort: String? {
+        switch self {
+        case .off: return nil
+        case .low: return "low"
+        case .medium: return "medium"
+        case .high: return "high"
+        }
+    }
+
+    var thinkingBudget: Int? {
+        switch self {
+        case .off: return nil
+        case .low: return 1024
+        case .medium: return 4096
+        case .high: return 8192
+        }
+    }
+
+    static func fromAPIEffort(_ raw: String) -> ThinkingLevel {
+        switch raw.lowercased() {
+        case "low": return .low
+        case "high": return .high
+        default: return .medium
+        }
+    }
+
+    var summaryLabel: String {
+        self == .off ? "关闭" : "开启 · \(rawValue)"
+    }
 }
 
 enum FormattingHelpers {

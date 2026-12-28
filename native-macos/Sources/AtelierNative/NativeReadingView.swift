@@ -29,6 +29,7 @@ struct NativeReadingView: NSViewRepresentable {
     let accentColor: NSColor
     let isGenerating: Bool
     let streamingText: String
+    let isStreaming: Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -68,6 +69,7 @@ struct NativeReadingView: NSViewRepresentable {
         scrollView.documentView = textView
         ReaderTextViewRegistry.activeTextView = textView
         context.coordinator.textView = textView
+        context.coordinator.observe(textView: textView, scrollView: scrollView)
         context.coordinator.renderIfNeeded(textView: textView, self)
         return scrollView
     }
@@ -85,6 +87,37 @@ struct NativeReadingView: NSViewRepresentable {
         private var previousCount: Int = 0
         private var previousLastId: String = ""
         private var previousVersionIndex: Int = 0
+        private var stickToBottom: Bool = true
+        private var frameObserver: NSObjectProtocol?
+        private var scrollObserver: NSObjectProtocol?
+
+        deinit {
+            if let frameObserver { NotificationCenter.default.removeObserver(frameObserver) }
+            if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
+        }
+
+        func observe(textView tv: NSTextView, scrollView: NSScrollView) {
+            tv.postsFrameChangedNotifications = true
+            scrollView.postsFrameChangedNotifications = true
+            frameObserver = NotificationCenter.default.addObserver(
+                forName: NSView.frameDidChangeNotification,
+                object: tv,
+                queue: .main
+            ) { [weak self, weak tv, weak scrollView] _ in
+                guard let self, let tv, let scrollView else { return }
+                self.fitWidth(textView: tv, scrollView: scrollView)
+                self.scrollToBottomIfNeeded(textView: tv, scrollView: scrollView)
+            }
+            scrollObserver = NotificationCenter.default.addObserver(
+                forName: NSView.frameDidChangeNotification,
+                object: scrollView,
+                queue: .main
+            ) { [weak self, weak tv, weak scrollView] _ in
+                guard let self, let tv, let scrollView else { return }
+                self.fitWidth(textView: tv, scrollView: scrollView)
+                self.scrollToBottomIfNeeded(textView: tv, scrollView: scrollView)
+            }
+        }
 
         func renderIfNeeded(textView tv: NSTextView, _ view: NativeReadingView) {
             let last = view.messages.last
@@ -99,8 +132,9 @@ struct NativeReadingView: NSViewRepresentable {
             let partAccent = view.accentColor.description
             let partGen = view.isGenerating ? "g1" : "g0"
             let partStream = String(view.streamingText.hashValue)
+            let partTransport = view.isStreaming ? "transport1" : "transport0"
             let partBg = tv.backgroundColor == NSColor.textBackgroundColor ? "bg1" : "bg0"
-            let sig = [partSession, partCount, partLastId, partLastHash, partLastVersion, partFont, partSerif, partChar, partAccent, partGen, partStream, partBg].joined(separator: "|")
+            let sig = [partSession, partCount, partLastId, partLastHash, partLastVersion, partFont, partSerif, partChar, partAccent, partGen, partStream, partTransport, partBg].joined(separator: "|")
             guard sig != lastSignature else { return }
             let isSameSession = previousSessionKey == view.sessionKey && !previousSessionKey.isEmpty
             let wasGenerating = lastSignature.contains("|g1|")
@@ -111,6 +145,7 @@ struct NativeReadingView: NSViewRepresentable {
                 || view.messages.count > previousCount
                 || (last?.id ?? "") != previousLastId
                 || (last?.versionIndex ?? 0) != previousVersionIndex
+            stickToBottom = shouldStickBottom
             lastSignature = sig
             previousSessionKey = view.sessionKey
             previousCount = view.messages.count
@@ -193,7 +228,7 @@ struct NativeReadingView: NSViewRepresentable {
                         .font: speakerFont,
                         .foregroundColor: view.accentColor
                     ]))
-                    attr.append(NSAttributedString(string: "正在生成…\n", attributes: [
+                    attr.append(NSAttributedString(string: view.isStreaming ? "正在生成…\n" : "正在等待完整回复…\n", attributes: [
                         .font: metaFont,
                         .foregroundColor: tertiary
                     ]))
@@ -201,7 +236,12 @@ struct NativeReadingView: NSViewRepresentable {
                     style.lineSpacing = 5.5
                     style.paragraphSpacing = 12
                     style.lineBreakMode = .byWordWrapping
-                    let live = view.streamingText.isEmpty ? "…" : view.streamingText + "▍"
+                    let live: String
+                    if view.streamingText.isEmpty {
+                        live = "…"
+                    } else {
+                        live = view.isStreaming ? view.streamingText + "▍" : view.streamingText
+                    }
                     attr.append(NSAttributedString(string: live + "\n", attributes: [
                         .font: bodyFont,
                         .foregroundColor: NSColor.labelColor,
@@ -212,37 +252,48 @@ struct NativeReadingView: NSViewRepresentable {
 
             tv.textStorage?.setAttributedString(attr)
             tv.typingAttributes = [.font: bodyFont, .foregroundColor: NSColor.labelColor]
-            fitFrame(textView: tv)
-            tv.layoutManager?.ensureLayout(for: tv.textContainer!)
+            if let scroll = tv.enclosingScrollView { fitWidth(textView: tv, scrollView: scroll) }
 
-            DispatchQueue.main.async {
-                guard let scroll = tv.enclosingScrollView else { return }
-                self.fitFrame(textView: tv)
-                scroll.layoutSubtreeIfNeeded()
-                if shouldStickBottom && (!view.messages.isEmpty || view.isGenerating) {
-                    tv.scrollToEndOfDocument(nil)
+            let wantsBottom = shouldStickBottom && (!view.messages.isEmpty || view.isGenerating)
+            DispatchQueue.main.async { [weak self, weak tv] in
+                guard let self, let tv, let scroll = tv.enclosingScrollView else { return }
+                self.fitWidth(textView: tv, scrollView: scroll)
+                if wantsBottom {
+                    self.scrollToBottom(textView: tv, scrollView: scroll)
+                    // AppKit 会在本轮 runloop 后按完整文本重排并自动撑高 NSTextView，
+                    // 下一拍再贴底一次，避免停在旧高度对应的位置。
+                    DispatchQueue.main.async { [weak self, weak tv] in
+                        guard let self, let tv else { return }
+                        self.scrollToBottom(textView: tv, scrollView: scroll)
+                    }
                 } else if isSameSession {
                     scroll.contentView.scroll(to: NSPoint(x: 0, y: previousOffset))
+                    scroll.reflectScrolledClipView(scroll.contentView)
                 } else {
                     tv.scrollToBeginningOfDocument(nil)
+                    scroll.reflectScrolledClipView(scroll.contentView)
                 }
-                scroll.reflectScrolledClipView(scroll.contentView)
             }
         }
 
-        private func fitFrame(textView tv: NSTextView) {
-            guard let scroll = tv.enclosingScrollView, let lm = tv.layoutManager, let tc = tv.textContainer else { return }
+        private func scrollToBottomIfNeeded(textView tv: NSTextView, scrollView scroll: NSScrollView) {
+            guard stickToBottom else { return }
+            scrollToBottom(textView: tv, scrollView: scroll)
+        }
+
+        private func scrollToBottom(textView tv: NSTextView, scrollView scroll: NSScrollView? = nil) {
+            guard let scroll = scroll ?? tv.enclosingScrollView else { return }
+            let maxY = max(0, tv.frame.height - scroll.contentSize.height)
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: maxY))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+
+        private func fitWidth(textView tv: NSTextView, scrollView scroll: NSScrollView) {
             let w = scroll.contentSize.width
-            if abs(tc.size.width - w) > 0.5 {
-                tc.containerSize = NSSize(width: max(1, w), height: CGFloat.greatestFiniteMagnitude)
-            }
-            lm.ensureLayout(for: tc)
-            let used = lm.usedRect(for: tc)
-            let inset = tv.textContainerInset
-            let h = max(scroll.contentSize.height, ceil(used.height) + inset.height * 2)
-            let target = NSSize(width: w, height: h)
-            if tv.frame.size != target {
-                tv.setFrameSize(target)
+            guard w > 1 else { return }
+            let minH = scroll.contentSize.height
+            if abs(tv.frame.width - w) > 0.5 || tv.frame.height < minH {
+                tv.setFrameSize(NSSize(width: w, height: max(tv.frame.height, minH)))
             }
         }
     }

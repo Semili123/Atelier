@@ -203,6 +203,11 @@ struct ChatStreamConfig {
     let temperature: Double
     let topP: Double
     let maxTokens: Int?
+    let stream: Bool
+    /// OpenAI 兼容：effort / thinking；Anthropic：anthropic；Ollama：ollama；nil 表示关闭思考参数。
+    let reasoningMode: String?
+    let reasoningEffort: String?
+    let thinkingBudget: Int?
 }
 
 enum ChatEngine {
@@ -276,6 +281,126 @@ enum ChatEngine {
         return .ignore
     }
 
+    // MARK: - 请求体构造（流式 / 非流式共用，自检可直接断言）
+
+    static func buildOpenAIBody(config: ChatStreamConfig, messages: [ChatTurnMessage]) -> [String: Any] {
+        var body: [String: Any] = [
+            "model": config.model.trimmingCharacters(in: .whitespaces),
+            "messages": messages.map { ["role": $0.role, "content": $0.content] },
+            "stream": config.stream
+        ]
+        if config.stream {
+            body["stream_options"] = ["include_usage": true]
+        }
+        let reasoning = config.reasoningMode
+        if reasoning == "effort" {
+            if let effort = config.reasoningEffort { body["reasoning_effort"] = effort }
+        } else if reasoning == "thinking" {
+            body["thinking"] = ["type": "enabled"]
+        }
+        if reasoning == nil {
+            body["temperature"] = config.temperature
+            body["top_p"] = config.topP
+        }
+        if let maxTokens = config.maxTokens {
+            if reasoning == "effort" {
+                body["max_completion_tokens"] = maxTokens
+            } else {
+                body["max_tokens"] = maxTokens
+            }
+        }
+        return body
+    }
+
+    static func buildOllamaBody(config: ChatStreamConfig, messages: [ChatTurnMessage]) -> [String: Any] {
+        var options: [String: Any] = [
+            "temperature": config.temperature,
+            "top_p": config.topP
+        ]
+        if let maxTokens = config.maxTokens { options["num_predict"] = maxTokens }
+        var body: [String: Any] = [
+            "model": config.model.trimmingCharacters(in: .whitespaces),
+            "messages": messages.map { ["role": $0.role, "content": $0.content] },
+            "stream": config.stream,
+            "options": options
+        ]
+        if config.reasoningMode == "ollama", let effort = config.reasoningEffort {
+            body["think"] = effort
+        }
+        return body
+    }
+
+    static func buildAnthropicBody(config: ChatStreamConfig, messages: [ChatTurnMessage]) -> [String: Any] {
+        let system = messages.filter { $0.role == "system" }.map { $0.content }.joined(separator: "\n\n")
+        let chat = messages.filter { $0.role != "system" }.map { ["role": $0.role, "content": $0.content] }
+        var body: [String: Any] = [
+            "model": config.model.trimmingCharacters(in: .whitespaces),
+            "messages": chat,
+            "stream": config.stream
+        ]
+        if !system.isEmpty { body["system"] = system }
+        if config.reasoningMode == "anthropic" {
+            let budget = max(1024, config.thinkingBudget ?? 4096)
+            body["thinking"] = ["type": "enabled", "budget_tokens": budget]
+            body["max_tokens"] = max(config.maxTokens ?? 8192, budget + 1024)
+        } else {
+            body["max_tokens"] = config.maxTokens ?? 2048
+            body["temperature"] = min(max(config.temperature, 0.0), 1.0)
+            body["top_p"] = min(max(config.topP, 0.0), 1.0)
+        }
+        return body
+    }
+
+    private static func errorText(from obj: [String: Any]) -> String? {
+        guard let err = obj["error"] else { return nil }
+        if let e = err as? [String: Any], let m = e["message"] as? String { return m }
+        if let s = err as? String { return s }
+        return "上游返回错误"
+    }
+
+    static func parseOpenAICompletion(_ data: Data) throws -> String {
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw ChatEngineError.server("上游返回了无法解析的 JSON")
+        }
+        if let message = errorText(from: obj) { throw ChatEngineError.server(message) }
+        guard let choices = obj["choices"] as? [[String: Any]], let first = choices.first,
+              let message = first["message"] as? [String: Any] else {
+            throw ChatEngineError.server("上游响应缺少 choices[0].message")
+        }
+        if let content = message["content"] as? String, !content.isEmpty { return content }
+        if let reasoning = message["reasoning_content"] as? String, !reasoning.isEmpty {
+            throw ChatEngineError.server("模型只返回了思考过程而没有正文，请降低思考等级或切换模型。")
+        }
+        if let reasoning = message["reasoning"] as? String, !reasoning.isEmpty {
+            throw ChatEngineError.server("模型只返回了思考过程而没有正文，请降低思考等级或切换模型。")
+        }
+        throw ChatEngineError.emptyResponse
+    }
+
+    static func parseOllamaCompletion(_ data: Data) throws -> String {
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw ChatEngineError.server("上游返回了无法解析的 JSON")
+        }
+        if let message = errorText(from: obj) { throw ChatEngineError.server(message) }
+        if let message = obj["message"] as? [String: Any], let content = message["content"] as? String, !content.isEmpty {
+            return content
+        }
+        throw ChatEngineError.emptyResponse
+    }
+
+    static func parseAnthropicCompletion(_ data: Data) throws -> String {
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw ChatEngineError.server("上游返回了无法解析的 JSON")
+        }
+        if let message = errorText(from: obj) { throw ChatEngineError.server(message) }
+        let content = (obj["content"] as? [[String: Any]])?.compactMap { block -> String? in
+            guard JSONField.string(block["type"], default: "text") == "text" else { return nil }
+            return block["text"] as? String
+        }.joined() ?? ""
+        guard !content.isEmpty else { throw ChatEngineError.emptyResponse }
+        return content
+    }
+
     static func stream(config: ChatStreamConfig, messages: [ChatTurnMessage]) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -337,15 +462,7 @@ enum ChatEngine {
         let base = try normalizedBase(config.provider.baseURL)
         guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
         guard let url = URL(string: base + "/chat/completions") else { throw ChatEngineError.invalidURL(base) }
-        var body: [String: Any] = [
-            "model": config.model.trimmingCharacters(in: .whitespaces),
-            "messages": messages.map { ["role": $0.role, "content": $0.content] },
-            "stream": true,
-            "stream_options": ["include_usage": true],
-            "temperature": config.temperature,
-            "top_p": config.topP
-        ]
-        if let maxTokens = config.maxTokens { body["max_tokens"] = maxTokens }
+        let body = buildOpenAIBody(config: config, messages: messages)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -376,12 +493,7 @@ enum ChatEngine {
         let base = try normalizedBase(config.provider.baseURL)
         guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
         guard let url = URL(string: base + "/api/chat") else { throw ChatEngineError.invalidURL(base) }
-        let body: [String: Any] = [
-            "model": config.model.trimmingCharacters(in: .whitespaces),
-            "messages": messages.map { ["role": $0.role, "content": $0.content] },
-            "stream": true,
-            "options": ["temperature": config.temperature, "top_p": config.topP]
-        ]
+        let body = buildOllamaBody(config: config, messages: messages)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -411,16 +523,7 @@ enum ChatEngine {
         let base = try normalizedBase(config.provider.baseURL)
         guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
         guard let url = URL(string: base + "/messages") else { throw ChatEngineError.invalidURL(base) }
-        let system = messages.filter { $0.role == "system" }.map { $0.content }.joined(separator: "\n\n")
-        let chat = messages.filter { $0.role != "system" }.map { ["role": $0.role, "content": $0.content] }
-        let body: [String: Any] = [
-            "model": config.model.trimmingCharacters(in: .whitespaces),
-            "max_tokens": config.maxTokens ?? 2048,
-            "system": system,
-            "messages": chat,
-            "temperature": config.temperature,
-            "stream": true
-        ]
+        let body = buildAnthropicBody(config: config, messages: messages)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -445,5 +548,77 @@ enum ChatEngine {
             case .ignore: continue
             }
         }
+    }
+    // MARK: - 非流式完整响应
+
+    static func complete(config: ChatStreamConfig, messages: [ChatTurnMessage]) async throws -> String {
+        let proto = config.provider.protocolName.lowercased()
+        switch proto {
+        case "openai", "":
+            return try await completeOpenAI(config: config, messages: messages)
+        case "ollama":
+            return try await completeOllama(config: config, messages: messages)
+        case "anthropic":
+            return try await completeAnthropic(config: config, messages: messages)
+        default:
+            throw ChatEngineError.unsupportedProtocol(config.provider.protocolName)
+        }
+    }
+
+    private static func completionData(for request: URLRequest) async throws -> Data {
+        let session = makeSession()
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw ChatEngineError.server("上游响应格式异常") }
+        guard (200...299).contains(http.statusCode) else {
+            let text = String(data: data, encoding: .utf8) ?? ""
+            throw ChatEngineError.http(status: http.statusCode, body: text)
+        }
+        try Task.checkCancellation()
+        return data
+    }
+
+    private static func completeOpenAI(config: ChatStreamConfig, messages: [ChatTurnMessage]) async throws -> String {
+        let base = try normalizedBase(config.provider.baseURL)
+        guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
+        guard let url = URL(string: base + "/chat/completions") else { throw ChatEngineError.invalidURL(base) }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let key = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        req.httpBody = try JSONSerialization.data(withJSONObject: buildOpenAIBody(config: config, messages: messages))
+        let data = try await completionData(for: req)
+        return try parseOpenAICompletion(data)
+    }
+
+    private static func completeOllama(config: ChatStreamConfig, messages: [ChatTurnMessage]) async throws -> String {
+        let base = try normalizedBase(config.provider.baseURL)
+        guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
+        guard let url = URL(string: base + "/api/chat") else { throw ChatEngineError.invalidURL(base) }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let key = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        req.httpBody = try JSONSerialization.data(withJSONObject: buildOllamaBody(config: config, messages: messages))
+        let data = try await completionData(for: req)
+        return try parseOllamaCompletion(data)
+    }
+
+    private static func completeAnthropic(config: ChatStreamConfig, messages: [ChatTurnMessage]) async throws -> String {
+        let base = try normalizedBase(config.provider.baseURL)
+        guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
+        guard let url = URL(string: base + "/messages") else { throw ChatEngineError.invalidURL(base) }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        let key = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !key.isEmpty { req.setValue(key, forHTTPHeaderField: "x-api-key") }
+        req.httpBody = try JSONSerialization.data(withJSONObject: buildAnthropicBody(config: config, messages: messages))
+        let data = try await completionData(for: req)
+        return try parseAnthropicCompletion(data)
     }
 }
