@@ -210,7 +210,9 @@ struct LoreSettingsPane: View {
             VStack(alignment: .leading, spacing: 14) {
                 header
                 if let notice { SettingsNotice(text: notice, isError: noticeIsError) }
-                scanSettingsCard
+                SettingsCard("匹配与扫描", subtitle: "对齐酒馆：按最近 N 条消息扫描、世界书独立 Token 预算、单轮条目上限；触发类型支持普通/继续/扮演/滑动/重生成。", icon: "scope") {
+                    LoreScanSettingsBody()
+                }
                 entriesCard
                 bindingCard
                 SettingsCard("记忆增强与 RAG 向量检索", subtitle: "与原「扩展与语音」重复的设置已合并到这里；扩展页只保留语音、群聊、正则与本地扩展。", icon: "brain.head.profile") {
@@ -252,46 +254,6 @@ struct LoreSettingsPane: View {
             }
             .lmButton(.primary, size: .small)
             .disabled(sourceKind == "worldbook" && effectiveWorldBookId.isEmpty)
-        }
-    }
-
-    private var scanSettingsCard: some View {
-        SettingsCard("匹配与扫描", subtitle: "对齐酒馆：按最近 N 条消息扫描、世界书独立 Token 预算、单轮条目上限；触发类型支持普通/继续/扮演/滑动/重生成。", icon: "scope") {
-            VStack(alignment: .leading, spacing: 11) {
-                HStack(spacing: 12) {
-                    Text("扫描深度")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 76, alignment: .leading)
-                    Slider(value: Binding(get: { Double(store.loreScanDepth) }, set: { store.loreScanDepth = Int($0) }), in: 2...30, step: 1)
-                    Text("最近 \(store.loreScanDepth) 条")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 68, alignment: .trailing)
-                }
-                HStack(spacing: 12) {
-                    Text("预算占比")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 76, alignment: .leading)
-                    Slider(value: $store.loreBudgetRatio, in: 0.05...0.50, step: 0.05)
-                    Text("\(Int(store.loreBudgetRatio * 100))% 上下文")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 84, alignment: .trailing)
-                }
-                HStack(spacing: 12) {
-                    Text("条目上限")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 76, alignment: .leading)
-                    Stepper(value: $store.loreMaxEntries, in: 1...64) {
-                        Text("单轮最多 \(store.loreMaxEntries) 条")
-                            .font(.callout.monospacedDigit())
-                    }
-                    Spacer()
-                }
-            }
         }
     }
 
@@ -356,7 +318,7 @@ struct LoreSettingsPane: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 24)
                 } else {
-                    VStack(spacing: 5) {
+                    LazyVStack(spacing: 5) {
                         ForEach(filteredEntries) { entry in
                             entryRow(entry)
                         }
@@ -959,6 +921,80 @@ struct LoreEntryEditorSheet: View {
     }
 }
 
+// MARK: - 扫描参数（本地草稿 + 防抖提交，拖动时不重算整页）
+
+struct LoreScanSettingsBody: View {
+    @EnvironmentObject var store: Store
+    @State private var depthDraft: Double = 12
+    @State private var budgetDraft: Double = 0.25
+    @State private var maxEntriesDraft: Int = 24
+    @State private var didLoad = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 12) {
+                Text("扫描深度")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 76, alignment: .leading)
+                Slider(value: $depthDraft, in: 2...30, step: 1)
+                Text("最近 \(Int(depthDraft)) 条")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 68, alignment: .trailing)
+            }
+            HStack(spacing: 12) {
+                Text("预算占比")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 76, alignment: .leading)
+                Slider(value: $budgetDraft, in: 0.05...0.50, step: 0.05)
+                Text("\(Int((budgetDraft * 100).rounded()))% 上下文")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 84, alignment: .trailing)
+            }
+            HStack(spacing: 12) {
+                Text("条目上限")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 76, alignment: .leading)
+                Stepper(value: $maxEntriesDraft, in: 1...64) {
+                    Text("单轮最多 \(maxEntriesDraft) 条")
+                        .font(.callout.monospacedDigit())
+                }
+                Spacer()
+            }
+            Text("参数会在停止拖动约 0.35 秒后自动保存，避免拖动时整页重绘造成卡顿。")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+        .onAppear {
+            guard !didLoad else { return }
+            didLoad = true
+            depthDraft = Double(store.loreScanDepth)
+            budgetDraft = store.loreBudgetRatio
+            maxEntriesDraft = store.loreMaxEntries
+        }
+        .task(id: "\(Int(depthDraft))|\(Int((budgetDraft * 100).rounded()))|\(maxEntriesDraft)") {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
+            commit()
+        }
+    }
+
+    private func commit() {
+        let depth = max(2, min(30, Int(depthDraft)))
+        let budget = max(0.05, min(0.50, (budgetDraft * 100).rounded() / 100))
+        let maxEntries = max(1, min(64, maxEntriesDraft))
+        var changed = false
+        if store.loreScanDepth != depth { store.loreScanDepth = depth; changed = true }
+        if abs(store.loreBudgetRatio - budget) > 0.001 { store.loreBudgetRatio = budget; changed = true }
+        if store.loreMaxEntries != maxEntries { store.loreMaxEntries = maxEntries; changed = true }
+        if changed { _ = store.persistMetaSettings() }
+    }
+}
+
 // MARK: - 记忆增强与 RAG（从扩展与语音页迁移而来）
 
 struct MemoryRAGSettingsBody: View {
@@ -986,8 +1022,9 @@ struct MemoryRAGSettingsBody: View {
                 Button(store.isMemoryBusy ? "处理中…" : "提取记忆事实") { store.startExtractMemoryFacts() }
                     .lmButton(.secondary, size: .small)
                     .disabled(store.isMemoryBusy || store.currentSession == nil)
-                Button("重建向量索引") { _ = store.rebuildVectorIndices() }
+                Button(store.isVectorIndexing ? "索引更新中…" : "重建向量索引") { store.scheduleVectorRebuild(silent: false) }
                     .lmButton(.secondary, size: .small)
+                    .disabled(store.isVectorIndexing)
                 Spacer()
                 Button("清空记忆总结") { store.clearMemorySummary() }
                     .lmButton(.ghost, size: .small)
@@ -1012,6 +1049,7 @@ struct MemoryRAGSettingsBody: View {
             if let s = store.currentSession, !s.memoryBook.isEmpty {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("记忆簿（\(s.memoryBook.count) 条）").font(.caption.bold())
+                    LazyVStack(alignment: .leading, spacing: 5) {
                     ForEach(s.memoryBook) { fact in
                         HStack(alignment: .top, spacing: 6) {
                             Toggle("", isOn: Binding(
@@ -1027,6 +1065,7 @@ struct MemoryRAGSettingsBody: View {
                                 .font(.caption2)
                                 .buttonStyle(.borderless)
                         }
+                    }
                     }
                 }
             }
@@ -1046,6 +1085,7 @@ struct MemoryRAGSettingsBody: View {
             if store.ragDocuments.isEmpty {
                 Text("还没有 RAG 文档，可在下方添加。").font(.caption).foregroundStyle(.tertiary)
             }
+            LazyVStack(alignment: .leading, spacing: 6) {
             ForEach(store.ragDocuments) { doc in
                 HStack(alignment: .top, spacing: 6) {
                     Toggle("", isOn: Binding(
@@ -1062,6 +1102,7 @@ struct MemoryRAGSettingsBody: View {
                         .buttonStyle(.borderless)
                 }
             }
+            }
             VStack(alignment: .leading, spacing: 6) {
                 TextField("文档标题", text: $ragTitle)
                     .textFieldStyle(.plain).settingsFieldBackground()
@@ -1074,7 +1115,7 @@ struct MemoryRAGSettingsBody: View {
                     .frame(minHeight: 60)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor)))
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: .separatorColor).opacity(0.75), lineWidth: 1))
-                Button("添加 RAG 文档并重建索引") {
+                Button("添加 RAG 文档（后台更新索引）") {
                     store.addRagDocument(title: ragTitle, content: ragContent, tags: ragTags)
                     ragTitle = ""; ragTags = ""; ragContent = ""
                 }

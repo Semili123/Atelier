@@ -210,51 +210,91 @@ extension Store {
         )
         ragDocuments.append(doc)
         _ = persistLibrary()
-        _ = rebuildVectorIndices(silent: true)
-        memoryNotice = "已添加 RAG 文档「\(doc.title)」并重建向量索引。"
+        scheduleVectorRebuild(silent: true)
+        memoryNotice = "已添加 RAG 文档「\(doc.title)」，正在后台更新向量索引。"
     }
 
     func deleteRagDocument(_ id: String) {
         ragDocuments.removeAll { $0.id == id }
         _ = persistLibrary()
-        _ = rebuildVectorIndices(silent: true)
-        memoryNotice = "已删除 RAG 文档。"
+        scheduleVectorRebuild(silent: true)
+        memoryNotice = "已删除 RAG 文档，正在后台更新向量索引。"
     }
 
     func toggleRagDocument(_ id: String) {
         if let i = ragDocuments.firstIndex(where: { $0.id == id }) {
             ragDocuments[i].enabled.toggle()
             _ = persistLibrary()
-            memoryNotice = ragDocuments[i].enabled ? "已启用文档。" : "已停用文档。"
+            scheduleVectorRebuild(silent: true)
+            memoryNotice = ragDocuments[i].enabled ? "已启用文档，正在后台更新向量索引。" : "已停用文档，正在后台更新向量索引。"
+        }
+    }
+
+    /// 收集当前需要写入向量索引的世界书条目与 RAG 文档（纯数据快照，可安全传给后台线程）。
+    func vectorIndexPayload() -> (world: [(String, String)], rag: [(String, String)]) {
+        var worldItems: [(String, String)] = []
+        for wb in worldBooks {
+            for e in wb.entries where e.enabled && e.vectorized {
+                worldItems.append((e.id, e.title + "\n" + e.content))
+            }
+        }
+        for c in characters {
+            for e in c.loreEntries where e.enabled && e.vectorized {
+                worldItems.append((e.id, e.title + "\n" + e.content))
+            }
+        }
+        let ragItems = ragDocuments.filter { $0.enabled }.map { ($0.id, $0.title + "\n" + $0.tags.joined(separator: " ") + "\n" + $0.content) }
+        return (worldItems, ragItems)
+    }
+
+    /// 后台异步入队重建向量索引：RAG 增删切换与手动重建都不再阻塞主线程；
+    /// 连续操作会以最新 generation 合并，只落盘最后一次结果。
+    func scheduleVectorRebuild(silent: Bool = false) {
+        vectorRebuildGeneration += 1
+        let gen = vectorRebuildGeneration
+        let payload = vectorIndexPayload()
+        let dir = dataDirectory
+        isVectorIndexing = true
+        if !silent { memoryNotice = "正在后台重建本地向量索引…" }
+        DispatchQueue.global(qos: .userInitiated).async {
+            var errorMessage: String?
+            do {
+                if !payload.world.isEmpty {
+                    _ = try VectorIndexStore.save(namespace: "worldbook", items: payload.world, dataDirectory: dir)
+                }
+                if !payload.rag.isEmpty {
+                    _ = try VectorIndexStore.save(namespace: "rag", items: payload.rag, dataDirectory: dir)
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.vectorRebuildGeneration == gen else { return }
+                self.isVectorIndexing = false
+                if let errorMessage {
+                    self.memoryNotice = "重建向量索引失败：\(errorMessage)"
+                } else if !silent {
+                    self.memoryNotice = "已重建本地向量索引：\(payload.world.count) 条向量世界书、\(payload.rag.count) 条 RAG 文档。"
+                }
+            }
         }
     }
 
     @discardableResult
     func rebuildVectorIndices(silent: Bool = false) -> Int {
-        var count = 0
+        let payload = vectorIndexPayload()
         do {
-            var worldItems: [(String, String)] = []
-            for wb in worldBooks {
-                for e in wb.entries where e.enabled && e.vectorized {
-                    worldItems.append((e.id, e.title + "\n" + e.content))
-                }
+            if !payload.world.isEmpty {
+                _ = try VectorIndexStore.save(namespace: "worldbook", items: payload.world, dataDirectory: dataDirectory)
             }
-            let cardEntryItems: [(String, String)] = characters.flatMap { c in
-                c.loreEntries.filter { $0.enabled && $0.vectorized }.map { ($0.id, $0.title + "\n" + $0.content) }
+            if !payload.rag.isEmpty {
+                _ = try VectorIndexStore.save(namespace: "rag", items: payload.rag, dataDirectory: dataDirectory)
             }
-            let allWorld = worldItems + cardEntryItems
-            if !allWorld.isEmpty {
-                _ = try VectorIndexStore.save(namespace: "worldbook", items: allWorld, dataDirectory: dataDirectory)
-            }
-            let ragItems = ragDocuments.filter { $0.enabled }.map { ($0.id, $0.title + "\n" + $0.tags.joined(separator: " ") + "\n" + $0.content) }
-            if !ragItems.isEmpty {
-                _ = try VectorIndexStore.save(namespace: "rag", items: ragItems, dataDirectory: dataDirectory)
-            }
-            count = allWorld.count + ragItems.count
-            if !silent { memoryNotice = "已重建本地向量索引：\(allWorld.count) 条向量世界书、\(ragItems.count) 条 RAG 文档。" }
+            if !silent { memoryNotice = "已重建本地向量索引：\(payload.world.count) 条向量世界书、\(payload.rag.count) 条 RAG 文档。" }
+            return payload.world.count + payload.rag.count
         } catch {
             memoryNotice = "重建向量索引失败：\(error.localizedDescription)"
+            return 0
         }
-        return count
     }
 }

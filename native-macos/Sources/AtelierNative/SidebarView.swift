@@ -7,6 +7,7 @@ import SwiftUI
 struct SidebarView: View {
     @EnvironmentObject var store: Store
     @State private var collapsedCards: Set<String> = []
+    @State private var pendingDeleteCard: CharacterCard? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -62,6 +63,16 @@ struct SidebarView: View {
             unifiedList
         }
         .searchable(text: $store.sidebarQuery, placement: .sidebar, prompt: "搜索角色或游玩记录")
+        .alert("删除人物卡", isPresented: Binding(get: { pendingDeleteCard != nil }, set: { if !$0 { pendingDeleteCard = nil } }), presenting: pendingDeleteCard) { card in
+            Button("删除", role: .destructive) {
+                store.deleteCharacterCard(card)
+                pendingDeleteCard = nil
+            }
+            Button("取消", role: .cancel) { pendingDeleteCard = nil }
+        } message: { card in
+            let count = store.sessions.filter { $0.characterId == card.id }.count
+            Text("将永久删除人物卡「\(card.name)」\(count > 0 ? "及其 \(count) 条游玩会话" : "")，并从群聊成员中移除。头像与本地图片原文件会保留不删。此操作不可撤销。")
+        }
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 0) {
                 Divider()
@@ -167,6 +178,8 @@ struct SidebarView: View {
                     Button("导入人物卡（PNG/JSON）…") { importCardFromSidebar() }
                     Button("导出该角色卡 JSON…") { store.exportCardJSON(card) }
                     Button("导出该角色卡 PNG（内嵌角色卡）…") { exportCardPNGFromSidebar(card) }
+                    Divider()
+                    Button("删除人物卡…", role: .destructive) { pendingDeleteCard = card }
                 }
 
                 if !isCollapsed {
@@ -197,6 +210,8 @@ struct SidebarView: View {
                                 Button("编辑人物卡…") { store.cardEditorId = card.id; store.showCardEditor = true }
                                 Button("导出该角色卡 JSON…") { store.exportCardJSON(card) }
                                 Button("导出该角色卡 PNG…") { exportCardPNGFromSidebar(card) }
+                                Divider()
+                                Button("删除人物卡…", role: .destructive) { pendingDeleteCard = card }
                             }
                     }
                 }

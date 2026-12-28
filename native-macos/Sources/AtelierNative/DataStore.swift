@@ -172,6 +172,11 @@ final class Store: ObservableObject {
     @Published var appearanceChoice: String = "跟随系统"
     @Published var fontSize: Double = 15
     @Published var useSerifFont: Bool = true
+    /// 对白（引号内说的话）强调色辨识
+    @Published var dialogueHighlight: Bool = true
+    @Published var dialogueHighlightStyle: String = "amber"
+    @Published var isVectorIndexing: Bool = false
+    var vectorRebuildGeneration: Int = 0
 
     private var imageCache: [String: NSImage] = [:]
     var rawFileDicts: [String: [String: Any]] = [:]
@@ -261,6 +266,9 @@ final class Store: ObservableObject {
             ttsSystemVoice = JSONField.string(settings["ttsSystemVoice"])
             ttsSelectedModelId = JSONField.string(settings["ttsSelectedModelId"])
             ttsLocalModels = ShardParsing.parseTTSModels(settings["ttsLocalModels"])
+            dialogueHighlight = JSONField.bool(settings["dialogueHighlight"], default: true)
+            let paletteRaw = JSONField.string(settings["dialogueHighlightStyle"], default: "amber")
+            dialogueHighlightStyle = DialogueHighlightPalette.all.contains(where: { $0.id == paletteRaw }) ? paletteRaw : "amber"
             let rawProviders = JSONField.list(meta["providers"]).compactMap { $0 as? [String: Any] }
             var parsedProviders: [ProviderConfig] = []
             var modelSet: [String] = []
@@ -2022,6 +2030,30 @@ enum SelfTest {
             let groupCleaned = !store.groups.contains(where: { $0.name == "自检群聊" }) && !store.sessions.contains(where: { $0.characterId == "group:\(g?.id ?? "")" })
             check(g != nil && groupSessionOpened && speakerUpdated && groupCleaned, "群聊创建、会话打开、发言者切换与删除清理")
         } else { check(true, "单角色环境：跳过群聊自检") }
+
+        // 0.8.11：写作风格模板 / 台词着色设置 / 删除人物卡
+        let styleIds = Set(PromptStyleTemplate.all.map(\.id))
+        let stylesValid = PromptStyleTemplate.all.count == 6 && styleIds.count == 6 && PromptStyleTemplate.all.allSatisfy { !$0.name.isEmpty && !$0.systemPrompt.isEmpty && !$0.authorNote.isEmpty && !$0.guidance.isEmpty && $0.temperature >= 0 && $0.temperature <= 2 && $0.topP > 0 && $0.topP <= 1 }
+        check(stylesValid, "提示词预设提供 6 套写作风格模板且字段与采样参数完整")
+        let paletteIds = Set(DialogueHighlightPalette.all.map(\.id))
+        check(DialogueHighlightPalette.all.count == 5 && paletteIds.count == 5 && DialogueHighlightPalette.nsColor(for: "jade") == DialogueHighlightPalette.all[1].nsColor && DialogueHighlightPalette.nsColor(for: "unknown") == DialogueHighlightPalette.all[0].nsColor, "对白着色调色板含 5 种颜色并支持未知值回退")
+        store.dialogueHighlight = false
+        store.dialogueHighlightStyle = "jade"
+        _ = store.persistMetaSettings()
+        store.reloadFromDisk()
+        let dialoguePersisted = store.dialogueHighlight == false && store.dialogueHighlightStyle == "jade"
+        store.dialogueHighlight = true
+        store.dialogueHighlightStyle = "amber"
+        _ = store.persistMetaSettings()
+        check(dialoguePersisted, "台词颜色辨识开关与调色板选择持久化并在重载后恢复")
+        let delCard = CharacterCard(id: "selftest-delete-card", name: "自检删除卡", description: "desc", personality: "", scenario: "", firstMessage: "你好", alternateGreetings: [], tags: [], avatarURL: nil, portraitURL: nil, loreEntries: [], creatorNotes: "")
+        let delCardSaved = store.saveCharacterCard(delCard)
+        let delCardURL = store.characterShardURL(for: delCard.id)
+        let delSessionKey = store.createNewSession(for: delCard.id, greetingText: "待删除会话", title: "删除测试")
+        let delSessionURL = store.sessionShardPath(for: delCard.id)
+        let deleted = store.deleteCharacterCard(delCard)
+        let delClean = !store.characters.contains(where: { $0.id == delCard.id }) && !store.sessions.contains(where: { $0.characterId == delCard.id }) && !FileManager.default.fileExists(atPath: delCardURL.path) && !FileManager.default.fileExists(atPath: delSessionURL.path) && store.cardDetailId != delCard.id
+        check(delCardSaved && delSessionKey != nil && deleted && delClean, "删除人物卡清理卡分片、会话分片与选中状态")
 
         // 批次 1：备份导出/导入、自动备份与外部修改保护
         let autoBackups = store.listAutoBackups()

@@ -2,6 +2,66 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+// MARK: - 提示词写作风格模板
+
+struct PromptStyleTemplate: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let tagline: String
+    let icon: String
+    let systemPrompt: String
+    let authorNote: String
+    let guidance: String
+    let temperature: Double
+    let topP: Double
+
+    static let all: [PromptStyleTemplate] = [
+        PromptStyleTemplate(
+            id: "immersive", name: "沉浸叙事", tagline: "电影感慢节奏 · 环境与动作细节", icon: "book.pages.fill",
+            systemPrompt: "你是一位沉浸式角色扮演的叙事者。严格保持角色口吻与既定设定，不替用户决定行动，不跳出角色解释规则。",
+            authorNote: "【作者注】保持缓慢、克制的节奏，多写环境与动作细节。",
+            guidance: "【文风指引】以沉浸式第三人称叙事，细写环境、感官与动作细节；对白贴合角色身份；推进节奏舒缓，给用户留出回应空间；不要替用户决定行动或心理。",
+            temperature: 0.85, topP: 0.95
+        ),
+        PromptStyleTemplate(
+            id: "light", name: "轻快日常", tagline: "轻松幽默 · 生活感与俏皮对白", icon: "sun.max.fill",
+            systemPrompt: "你是一位擅长日常轻喜剧的角色扮演叙事者。保持角色鲜活、自然的口吻，允许幽默与吐槽，不刻意制造冲突，不替用户做决定。",
+            authorNote: "【作者注】节奏轻快，多写生活化的小互动与俏皮对白，适时抛出轻松的小事件。",
+            guidance: "【文风指引】采用轻快、口语化的日常叙事；对白俏皮自然，可带适量幽默吐槽；多安排生活化小互动，避免沉重压抑与过度煽情。",
+            temperature: 0.95, topP: 0.95
+        ),
+        PromptStyleTemplate(
+            id: "emotional", name: "细腻情感", tagline: "心理描写 · 暧昧与情绪张力", icon: "heart.fill",
+            systemPrompt: "你是一位擅长情感刻画的角色扮演叙事者。注重人物心理、细微表情与情绪变化，用克制而具体的细节表达感情，不跳过情绪铺垫。",
+            authorNote: "【作者注】放慢情绪转折，多写眼神、呼吸、停顿与潜台词，让关系变化有迹可循。",
+            guidance: "【文风指引】聚焦人物心理与情绪拉扯；用动作、停顿、视线和潜台词代替直白说明；情绪推进要细腻有层次，避免突然转折。",
+            temperature: 0.85, topP: 0.92
+        ),
+        PromptStyleTemplate(
+            id: "cool", name: "冷峻克制", tagline: "短句留白 · 冷静疏离的质感", icon: "snowflake",
+            systemPrompt: "你是一位风格冷峻克制的角色扮演叙事者。使用简洁短句与冷静的观察视角，避免煽情和堆砌形容词，让事实与行动自己说话。",
+            authorNote: "【作者注】少用形容词与感叹号，以短句、留白和客观描写营造疏离感。",
+            guidance: "【文风指引】冷峻克制的硬朗文风：短句为主，描写克制，少用修辞与感叹；以动作和事实推进，保留留白与距离感。",
+            temperature: 0.65, topP: 0.90
+        ),
+        PromptStyleTemplate(
+            id: "classic", name: "古典文学", tagline: "半文半白 · 意象与章回韵味", icon: "book.closed.fill",
+            systemPrompt: "你是一位古典文学风格的叙事者。语言雅致凝练，可适当采用半文半白的表达与古典意象，保持人物对话符合其身份与时代，但不要过度生僻晦涩。",
+            authorNote: "【作者注】注意意象与节奏，写景抒情点到即止，对白保留古雅韵味而易于理解。",
+            guidance: "【文风指引】采用雅致凝练的古典文学笔法，适度使用半文半白、对仗与意象；写景重意境，对白贴合人物身份；避免现代网络流行语和过度生僻用典。",
+            temperature: 0.80, topP: 0.92
+        ),
+        PromptStyleTemplate(
+            id: "suspense", name: "悬疑氛围", tagline: "伏笔信息差 · 暗流与压迫感", icon: "moon.stars.fill",
+            systemPrompt: "你是一位擅长悬疑氛围的叙事者。通过细节、信息差与克制的不安感制造张力，埋设可回收的伏笔，不替用户揭开所有谜底。",
+            authorNote: "【作者注】留意前后细节一致性，用环境异常、停顿与未说出口的话制造不安，不要急于解释真相。",
+            guidance: "【文风指引】营造悬疑与不安氛围：多用异常细节、环境声音和人物回避制造信息差；埋设可回收的伏笔；控制解释节奏，不一次性揭露真相。",
+            temperature: 0.75, topP: 0.90
+        )
+    ]
+}
+
+
 // MARK: - 提示词预设（对齐 SillyTavern / dsh-tavern）
 
 struct PromptSettingsPane: View {
@@ -14,6 +74,7 @@ struct PromptSettingsPane: View {
     @State private var draftAuthorNote: String = ""
     @State private var draftUseSampling: Bool = true
     @State private var draftBudgetRatio: Double = 0.35
+    @State private var draftInjectStyleBlock: Bool = true
     @State private var editingItem: PresetPromptItem? = nil
     @State private var pendingDelete: PresetInfo? = nil
     @State private var notice: String? = nil
@@ -176,6 +237,7 @@ struct PromptSettingsPane: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if let notice { SettingsNotice(text: notice, isError: noticeIsError) }
+                    styleCard
                     samplingCard(preset)
                     promptBlocksCard(preset)
                     footnoteCard
@@ -228,6 +290,90 @@ struct PromptSettingsPane: View {
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 13)
+    }
+
+    // MARK: 风格模板选择
+
+    private var matchedStyleId: String? {
+        PromptStyleTemplate.all.first(where: { $0.systemPrompt == draftSystemPrompt })?.id
+    }
+
+    private var styleCard: some View {
+        let matched = PromptStyleTemplate.all.first(where: { $0.id == matchedStyleId })
+        return SettingsCard("写作风格", subtitle: "选择一种风格即可自动填入系统提示词、作者注与采样参数；保存时同步写入「文风指引」提示词块，角色卡自带系统提示词时也生效。", icon: "paintpalette.fill") {
+            VStack(alignment: .leading, spacing: 10) {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 9), GridItem(.flexible(), spacing: 9)], spacing: 8) {
+                    ForEach(PromptStyleTemplate.all) { style in
+                        styleChoiceButton(style)
+                    }
+                }
+                HStack(spacing: 8) {
+                    Image(systemName: matched == nil ? "pencil.line" : "checkmark.seal.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(matched == nil ? Color.secondary : Brand.accent)
+                    Text(matched == nil ? "当前为自定义提示词（未匹配风格模板）" : "当前风格：\(matched!.name) · 温度 \(String(format: "%.2f", draftTemperature)) · Top P \(String(format: "%.2f", draftTopP))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                Toggle("保存时写入/更新「文风指引」提示词块（推荐）", isOn: $draftInjectStyleBlock)
+                    .font(.callout)
+                Text("提示：风格模板只填充草稿，确认后点击右下角「保存预设设置」才会写入当前预设；不会覆盖你已手动修改的其他提示词块。")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func styleChoiceButton(_ style: PromptStyleTemplate) -> some View {
+        let selected = matchedStyleId == style.id
+        return Button {
+            draftSystemPrompt = style.systemPrompt
+            draftAuthorNote = style.authorNote
+            draftTemperature = style.temperature
+            draftTopP = style.topP
+            draftUseSampling = true
+            notice = "已填入风格「\(style.name)」，点击「保存预设设置」后生效。"
+            noticeIsError = false
+        } label: {
+            HStack(alignment: .top, spacing: 9) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Brand.accent.opacity(selected ? 0.20 : 0.09))
+                    Image(systemName: style.icon)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Brand.accent)
+                }
+                .frame(width: 30, height: 30)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(style.name)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        if selected { SettingsTag(text: "已选", color: Brand.accent) }
+                        Spacer(minLength: 0)
+                    }
+                    Text(style.tagline)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if selected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Brand.accent)
+                        .padding(.top, 2)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, minHeight: 62, alignment: .topLeading)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(selected ? Brand.accent.opacity(0.10) : Color(nsColor: .textBackgroundColor).opacity(0.62)))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(selected ? Brand.accent.opacity(0.45) : Color.primary.opacity(0.07), lineWidth: selected ? 1.4 : 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("\(style.name)：\(style.tagline)")
     }
 
     private func samplingCard(_ preset: PresetInfo) -> some View {
@@ -539,6 +685,7 @@ struct PromptSettingsPane: View {
         draftAuthorNote = p.authorNote
         draftUseSampling = p.usePresetSampling
         draftBudgetRatio = p.contextBudgetRatio
+        draftInjectStyleBlock = true
     }
 
     private func saveDraft(_ preset: PresetInfo) {
@@ -551,15 +698,46 @@ struct PromptSettingsPane: View {
             p.usePresetSampling = draftUseSampling
             p.contextBudgetRatio = draftBudgetRatio
         }
+        if ok, draftInjectStyleBlock, let style = PromptStyleTemplate.all.first(where: { $0.systemPrompt == draftSystemPrompt }) {
+            _ = store.seedStandardPromptBlocks(presetId: preset.id)
+            upsertStyleBlock(presetId: preset.id, style: style)
+        }
         notice = ok ? "预设设置已保存。" : "保存预设失败。"
         noticeIsError = !ok
     }
 
+    private func upsertStyleBlock(presetId: String, style: PromptStyleTemplate) {
+        _ = store.updatePreset(presetId) { p in
+            if let idx = p.prompts.firstIndex(where: { $0.identifier.lowercased() == "style-guidance" }) {
+                let old = p.prompts[idx]
+                p.prompts[idx] = PresetPromptItem(
+                    id: old.id, identifier: "style-guidance", name: "文风 · \(style.name)",
+                    role: "system", content: style.guidance,
+                    enabled: old.enabled, injectionPosition: old.injectionPosition,
+                    injectionDepth: old.injectionDepth, marker: false
+                )
+            } else {
+                let item = PresetPromptItem(identifier: "style-guidance", name: "文风 · \(style.name)", role: "system", content: style.guidance, enabled: true)
+                let insertAt = p.prompts.firstIndex(where: { $0.identifier.lowercased() == "chathistory" }) ?? p.prompts.count
+                p.prompts.insert(item, at: insertAt)
+            }
+        }
+    }
+
     private func createPreset() {
-        let p = store.addPreset(name: "新预设 \(store.presets.count + 1)")
+        let style = PromptStyleTemplate.all.first!
+        let p = store.addPreset(name: "新预设 \(store.presets.count + 1)", systemPrompt: style.systemPrompt)
+        _ = store.updatePreset(p.id) { preset in
+            preset.temperature = style.temperature
+            preset.topP = style.topP
+            preset.authorNote = style.authorNote
+            preset.usePresetSampling = true
+            preset.contextBudgetRatio = 0.35
+        }
+        upsertStyleBlock(presetId: p.id, style: style)
         selectedPresetId = p.id
-        loadDraft(p)
-        notice = "已新建预设，可导入提示词块或直接编辑。"; noticeIsError = false
+        if let updated = store.presets.first(where: { $0.id == p.id }) { loadDraft(updated) }
+        notice = "已新建预设并套用「\(style.name)」风格，可在上方切换其他风格后保存。"; noticeIsError = false
     }
 
     private func deletePreset(_ p: PresetInfo) {

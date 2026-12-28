@@ -550,30 +550,33 @@ struct ModelSettingsPane: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-                // 模型行
-                VStack(spacing: 0) {
-                    if filteredModels.isEmpty {
-                        VStack(spacing: 7) {
-                            Image(systemName: draftModels.isEmpty ? "arrow.down.circle" : "line.3.horizontal.decrease.circle")
-                                .font(.system(size: 22))
-                                .foregroundStyle(.tertiary)
-                            Text(draftModels.isEmpty ? "还没有模型。可手动添加，或点击下方「获取模型」自动填充。" : "没有符合当前搜索与筛选条件的模型")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 26)
-                    } else {
-                        ForEach(Array(filteredModels.enumerated()), id: \.element) { idx, model in
-                            modelRow(model)
-                            if idx < filteredModels.count - 1 { Divider().padding(.leading, 34) }
+                // 模型行：固定高度内部滚动，避免长列表溢出覆盖工具栏与底部栏
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        if filteredModels.isEmpty {
+                            VStack(spacing: 7) {
+                                Image(systemName: draftModels.isEmpty ? "arrow.down.circle" : "line.3.horizontal.decrease.circle")
+                                    .font(.system(size: 22))
+                                    .foregroundStyle(.tertiary)
+                                Text(draftModels.isEmpty ? "还没有模型。可手动添加，或点击下方「获取模型」自动填充。" : "没有符合当前搜索与筛选条件的模型")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 26)
+                        } else {
+                            ForEach(Array(filteredModels.enumerated()), id: \.element) { idx, model in
+                                modelRow(model)
+                                if idx < filteredModels.count - 1 { Divider().padding(.leading, 34) }
+                            }
                         }
                     }
                 }
+                .frame(height: 268)
+                .clipped()
                 .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color(nsColor: .textBackgroundColor).opacity(0.8)))
                 .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 1))
-                .frame(maxHeight: 270)
 
                 HStack(spacing: 8) {
                     TextField("手动添加模型名称，回车添加…", text: $newModelName)
@@ -970,6 +973,42 @@ struct AppearanceSettingsPane: View {
                 }
             }
 
+            SettingsCard("对白辨识", subtitle: "为正文里引号内说的话添加强调色，方便在长段落中快速区分叙述与台词；立即生效并随设置保存。", icon: "quote.bubble.fill") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("启用台词着色（支持「」『』“”与英文双引号）", isOn: $store.dialogueHighlight)
+                        .font(.callout)
+                        .onChange(of: store.dialogueHighlight) { _, _ in _ = store.persistMetaSettings() }
+                    HStack(spacing: 8) {
+                        ForEach(DialogueHighlightPalette.all) { palette in
+                            let selected = store.dialogueHighlightStyle == palette.id
+                            Button {
+                                store.dialogueHighlightStyle = palette.id
+                                _ = store.persistMetaSettings()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Circle().fill(palette.color).frame(width: 10, height: 10)
+                                    Text(palette.name)
+                                        .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+                                        .foregroundStyle(.primary)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(selected ? palette.color.opacity(0.16) : Color.primary.opacity(0.05)))
+                                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(selected ? palette.color.opacity(0.7) : Color.primary.opacity(0.08), lineWidth: selected ? 1.3 : 1))
+                            }
+                            .buttonStyle(.plain)
+                            .help("台词强调色：\(palette.name)")
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .disabled(!store.dialogueHighlight)
+                    .opacity(store.dialogueHighlight ? 1 : 0.45)
+                    Text("着色仅影响阅读视图中的显示，不会修改消息原文；关闭后恢复为正文默认文字颜色。")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
             SettingsCard("排版实时预览", subtitle: "以当前角色名、字号与字体渲染一段示例正文。", icon: "eye.fill") {
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 6) {
@@ -980,7 +1019,10 @@ struct AppearanceSettingsPane: View {
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(Brand.accent)
                     }
-                    Text("来到异国的第一个月，风从街角吹过来，带着陌生的语言与气息。你抬起头，看见故事才刚刚翻开第一页。")
+                    let previewColor = DialogueHighlightPalette.color(for: store.dialogueHighlightStyle)
+                    (Text("来到异国的第一个月，风从街角吹过来，带着陌生的语言与气息。她轻声说：")
+                        + Text("「今晚的风，像从故乡吹来的。」").foregroundColor(store.dialogueHighlight ? previewColor : Color.primary)
+                        + Text("你抬起头，看见故事才刚刚翻开第一页。"))
                         .font(.system(size: store.fontSize, design: store.useSerifFont ? .serif : .default))
                         .lineSpacing(5)
                         .fixedSize(horizontal: false, vertical: true)

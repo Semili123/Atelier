@@ -102,6 +102,8 @@ extension Store {
         settings["ttsSystemVoice"] = ttsSystemVoice
         settings["ttsSelectedModelId"] = ttsSelectedModelId
         settings["ttsLocalModels"] = ttsLocalModels.map { ShardParsing.ttsModelDict($0) }
+        settings["dialogueHighlight"] = dialogueHighlight
+        settings["dialogueHighlightStyle"] = dialogueHighlightStyle
         meta["settings"] = settings
         meta["activePresetId"] = activePresetId
         meta["globalMacroVariables"] = globalMacroVariables

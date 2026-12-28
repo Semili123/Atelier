@@ -319,3 +319,70 @@ extension Store {
         return try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
     }
 }
+
+// MARK: - 删除人物卡
+
+extension Store {
+    /// 删除人物卡：移除 characters 与对应分片 JSON，同时清理该角色的游玩会话分片、
+    /// 群聊成员引用与当前选中状态。媒体原图/头像文件保守保留，不删除用户图片。
+    @discardableResult
+    func deleteCharacterCard(_ card: CharacterCard) -> Bool {
+        guard characters.contains(where: { $0.id == card.id }) else { return false }
+        if selectedCharacterId == card.id || cardDetailId == card.id || cardEditorId == card.id {
+            if isGenerating { stopGenerating() }
+        }
+        let relatedSessions = sessions.filter { $0.characterId == card.id }
+        let selectedWasRelated = selectedSessionKey.map { key in relatedSessions.contains(where: { $0.key == key }) } ?? false
+
+        ShardIO.lock.lock()
+        let sessionURL = sessionShardPath(for: card.id)
+        let cardURL = characterShardURL(for: card.id)
+        if FileManager.default.fileExists(atPath: sessionURL.path) {
+            try? FileManager.default.removeItem(at: sessionURL)
+        }
+        if let files = try? FileManager.default.contentsOfDirectory(at: characterShardURL(for: card.id).deletingLastPathComponent(), includingPropertiesForKeys: nil) {
+            for url in files where url.pathExtension == "json" && url.standardizedFileURL == cardURL.standardizedFileURL {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        if FileManager.default.fileExists(atPath: cardURL.path) {
+            try? FileManager.default.removeItem(at: cardURL)
+        }
+        rawFileDicts.removeValue(forKey: sessionURL.path)
+        sessionFileMtimes.removeValue(forKey: sessionURL.path)
+        let keysToDrop = sessionFilePathByKey.filter { $0.key.hasPrefix(card.id + ":") }.map { $0.key }
+        for k in keysToDrop { sessionFilePathByKey.removeValue(forKey: k) }
+        ShardIO.lock.unlock()
+
+        characters.removeAll { $0.id == card.id }
+        sessions.removeAll { $0.characterId == card.id }
+        // 群聊成员移除；失去最后一名成员的群聊一并移除。
+        var groupChanged = false
+        var keptGroups: [GroupInfo] = []
+        for var g in groups {
+            if g.memberIds.contains(card.id) {
+                g.memberIds.removeAll { $0 == card.id }
+                groupChanged = true
+                if g.memberIds.isEmpty { continue }
+                if g.currentSpeakerId == card.id { g.currentSpeakerId = g.memberIds.first ?? "" }
+            }
+            if !g.memberIds.isEmpty || !groups.contains(where: { $0.id == g.id && $0.memberIds.isEmpty }) {
+                keptGroups.append(g)
+            }
+        }
+        if groupChanged { groups = keptGroups }
+        if cardDetailId == card.id { cardDetailId = nil }
+        if cardEditorId == card.id { cardEditorId = nil }
+        if selectedCharacterId == card.id { selectedCharacterId = nil }
+        if selectedWasRelated {
+            selectedSessionKey = nil
+            sidebarSelection = nil
+        }
+        if groupChanged { _ = persistMetaSettings() }
+        if selectedWasRelated || currentSession == nil {
+            reloadKeepingSelection(nil)
+        }
+        statusBanner = "已删除人物卡「\(card.name)」\(relatedSessions.isEmpty ? "" : "及 \(relatedSessions.count) 条游玩会话")（图片原文件已保留）。"
+        return true
+    }
+}

@@ -389,6 +389,8 @@ struct MainContentView: View {
                 fontSize: store.fontSize,
                 useSerifFont: store.useSerifFont,
                 accentColor: NSColor.controlAccentColor,
+                dialogueHighlight: store.dialogueHighlight,
+                dialogueHighlightColor: DialogueHighlightPalette.nsColor(for: store.dialogueHighlightStyle),
                 isGenerating: store.isGenerating,
                 streamingText: store.streamingText,
                 isStreaming: store.promptSummary?.streamed ?? store.streamEnabled

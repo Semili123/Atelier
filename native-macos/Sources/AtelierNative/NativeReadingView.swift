@@ -2,6 +2,32 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
+
+// MARK: - 对白颜色辨识
+
+struct DialogueHighlightPalette: Identifiable {
+    let id: String
+    let name: String
+    let color: Color
+    let nsColor: NSColor
+
+    static let all: [DialogueHighlightPalette] = [
+        DialogueHighlightPalette(id: "amber", name: "琥珀", color: Color(red: 0.84, green: 0.48, blue: 0.18), nsColor: NSColor(calibratedRed: 0.84, green: 0.48, blue: 0.18, alpha: 1)),
+        DialogueHighlightPalette(id: "jade", name: "黛青", color: Color(red: 0.15, green: 0.58, blue: 0.50), nsColor: NSColor(calibratedRed: 0.15, green: 0.58, blue: 0.50, alpha: 1)),
+        DialogueHighlightPalette(id: "indigo", name: "靛蓝", color: Color(red: 0.36, green: 0.50, blue: 0.86), nsColor: NSColor(calibratedRed: 0.36, green: 0.50, blue: 0.86, alpha: 1)),
+        DialogueHighlightPalette(id: "rose", name: "玫红", color: Color(red: 0.82, green: 0.34, blue: 0.52), nsColor: NSColor(calibratedRed: 0.82, green: 0.34, blue: 0.52, alpha: 1)),
+        DialogueHighlightPalette(id: "violet", name: "紫藤", color: Color(red: 0.60, green: 0.42, blue: 0.80), nsColor: NSColor(calibratedRed: 0.60, green: 0.42, blue: 0.80, alpha: 1))
+    ]
+
+    static func color(for id: String) -> Color {
+        (all.first(where: { $0.id == id }) ?? all[0]).color
+    }
+
+    static func nsColor(for id: String) -> NSColor {
+        (all.first(where: { $0.id == id }) ?? all[0]).nsColor
+    }
+}
+
 enum ReaderTextViewRegistry {
     static weak var activeTextView: NSTextView?
 
@@ -31,6 +57,8 @@ struct NativeReadingView: NSViewRepresentable {
     let fontSize: Double
     let useSerifFont: Bool
     let accentColor: NSColor
+    let dialogueHighlight: Bool
+    let dialogueHighlightColor: NSColor
     let isGenerating: Bool
     let streamingText: String
     let isStreaming: Bool
@@ -124,6 +152,69 @@ struct NativeReadingView: NSViewRepresentable {
             }
         }
 
+        /// 将引号内说的话按所选强调色渲染（支持「」『』“”与英文双引号，中文嵌套引号成对处理）。
+        func dialogueStyledString(_ text: String, font: NSFont, color: NSColor, paragraphStyle: NSParagraphStyle, dialogueColor: NSColor?) -> NSAttributedString {
+            guard let dialogueColor, !text.isEmpty else {
+                return NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: paragraphStyle])
+            }
+            func attrs(_ c: NSColor) -> [NSAttributedString.Key: Any] {
+                [.font: font, .foregroundColor: c, .paragraphStyle: paragraphStyle]
+            }
+            let result = NSMutableAttributedString()
+            var buffer = ""
+            var colored = false
+            var stack: [Character] = []
+            func flush() {
+                guard !buffer.isEmpty else { return }
+                result.append(NSAttributedString(string: buffer, attributes: attrs(colored ? dialogueColor : color)))
+                buffer = ""
+            }
+            func opener(for ch: Character) -> Character? {
+                switch ch {
+                case "「": return "」"
+                case "『": return "』"
+                case "“": return "”"
+                case "\"": return "\""
+                default: return nil
+                }
+            }
+            for ch in text {
+                if ch == "\n" {
+                    if colored && stack.last == "\"" {
+                        stack.removeAll()
+                        colored = false
+                        flush()
+                    }
+                    if !colored { flush() }
+                    buffer.append(ch)
+                    continue
+                }
+                if stack.isEmpty {
+                    if let close = opener(for: ch) {
+                        flush()
+                        colored = true
+                        stack.append(close)
+                        buffer.append(ch)
+                        continue
+                    }
+                    if !colored { buffer.append(ch); continue }
+                    flush()
+                    buffer.append(ch)
+                } else if ch == stack.last {
+                    buffer.append(ch)
+                    stack.removeLast()
+                    if stack.isEmpty {
+                        flush()
+                        colored = false
+                    }
+                } else {
+                    buffer.append(ch)
+                }
+            }
+            flush()
+            return result
+        }
+
         func renderIfNeeded(textView tv: NSTextView, _ view: NativeReadingView) {
             let last = view.messages.last
             let partSession = view.sessionKey
@@ -136,11 +227,12 @@ struct NativeReadingView: NSViewRepresentable {
             let partChar = (view.character?.name ?? "") + "|" + (view.groupName ?? "") + "|" + (view.pendingSpeakerName ?? "")
             let partRules = String(view.displayRules.hashValue)
             let partAccent = view.accentColor.description
+            let partDialogue = (view.dialogueHighlight ? "d1" : "d0") + view.dialogueHighlightColor.description
             let partGen = view.isGenerating ? "g1" : "g0"
             let partStream = String(view.streamingText.hashValue)
             let partTransport = view.isStreaming ? "transport1" : "transport0"
             let partBg = tv.backgroundColor == NSColor.textBackgroundColor ? "bg1" : "bg0"
-            let sig = [partSession, partCount, partLastId, partLastHash, partLastVersion, partFont, partSerif, partChar, partAccent, partGen, partStream, partTransport, partBg, partRules].joined(separator: "|")
+            let sig = [partSession, partCount, partLastId, partLastHash, partLastVersion, partFont, partSerif, partChar, partAccent, partDialogue, partGen, partStream, partTransport, partBg, partRules].joined(separator: "|")
             guard sig != lastSignature else { return }
             let isSameSession = previousSessionKey == view.sessionKey && !previousSessionKey.isEmpty
             let wasGenerating = lastSignature.contains("|g1|")
@@ -166,6 +258,7 @@ struct NativeReadingView: NSViewRepresentable {
             let speakerFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
             let secondary = NSColor.secondaryLabelColor
             let tertiary = NSColor.tertiaryLabelColor
+            let dialogueColor: NSColor? = view.dialogueHighlight ? view.dialogueHighlightColor : nil
 
             if view.messages.isEmpty && !view.isGenerating {
                 let emptyStyle = NSMutableParagraphStyle()
@@ -213,11 +306,7 @@ struct NativeReadingView: NSViewRepresentable {
                     style.lineBreakMode = .byWordWrapping
                     let sanitized = MessageTextSanitizer.displayText(msg.content)
                     let text = RegexTextEngine.applyDisplay(sanitized, rules: view.displayRules, role: msg.role, depth: view.messages.count - 1 - idx)
-                    attr.append(NSAttributedString(string: text + "\n", attributes: [
-                        .font: bodyFont,
-                        .foregroundColor: NSColor.labelColor,
-                        .paragraphStyle: style
-                    ]))
+                    attr.append(self.dialogueStyledString(text + "\n", font: bodyFont, color: NSColor.labelColor, paragraphStyle: style, dialogueColor: dialogueColor))
 
                     for url in msg.imageURLs {
                         if let image = NSImage(contentsOf: url) {
@@ -269,11 +358,7 @@ struct NativeReadingView: NSViewRepresentable {
                     } else {
                         live = view.isStreaming ? cleanedStream + "▍" : cleanedStream
                     }
-                    attr.append(NSAttributedString(string: live + "\n", attributes: [
-                        .font: bodyFont,
-                        .foregroundColor: NSColor.labelColor,
-                        .paragraphStyle: style
-                    ]))
+                    attr.append(self.dialogueStyledString(live + "\n", font: bodyFont, color: NSColor.labelColor, paragraphStyle: style, dialogueColor: dialogueColor))
                 }
             }
 
