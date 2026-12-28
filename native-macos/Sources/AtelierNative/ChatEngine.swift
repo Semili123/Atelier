@@ -133,17 +133,17 @@ enum PromptBuilder {
 
         // 近似上下文预算：中文约 1–2 字/token，按每 token 2 字符估算；优先保留最近消息。
         let historyBudget = max(600, totalBudget - system.count)
-        var keptReversed: [ChatMessage] = []
+        var keptReversed: [(role: String, content: String)] = []
         var used = 0
         for msg in history.reversed() {
             if msg.excludeFromContext { continue }
             let role = msg.role.lowercased()
             guard role == "user" || role == "assistant" else { continue }
-            let content = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            let content = MessageTextSanitizer.displayText(msg.content)
             guard !content.isEmpty else { continue }
             let cost = content.count + 16
             if !keptReversed.isEmpty && used + cost > historyBudget { break }
-            keptReversed.append(msg)
+            keptReversed.append((role: role, content: content))
             used += cost
         }
         let kept = keptReversed.reversed()
@@ -151,7 +151,7 @@ enum PromptBuilder {
 
         var turns: [ChatTurnMessage] = [ChatTurnMessage(role: "system", content: system)]
         for msg in kept {
-            turns.append(ChatTurnMessage(role: msg.role.lowercased(), content: msg.content))
+            turns.append(ChatTurnMessage(role: msg.role, content: msg.content))
         }
         return Result(
             messages: turns,

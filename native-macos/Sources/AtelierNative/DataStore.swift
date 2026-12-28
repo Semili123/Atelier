@@ -1124,10 +1124,12 @@ final class Store: ObservableObject {
     }
 
     func copyLastAssistant() -> Bool {
-        guard let msg = lastAssistantMessage, !msg.content.isEmpty else { return false }
+        guard let msg = lastAssistantMessage else { return false }
+        let shown = MessageTextSanitizer.displayText(msg.content)
+        guard !shown.isEmpty else { return false }
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(msg.content, forType: .string)
+        pb.setString(shown, forType: .string)
         statusBanner = "已复制最后一条角色回复。"
         return true
     }
@@ -1618,6 +1620,29 @@ enum SelfTest {
         let allPromptText = promptAfterArt.messages.map(\.content).joined(separator: "\n")
         check(!allPromptText.contains("🎨 雨夜霓虹") && !allPromptText.contains("media://demo.png"),
               "AI 配图独立展示消息（excludeFromContext）不进入模型上下文")
+
+        // v0.8.7：开场白/回复中的 MVU 控制标签、状态占位符只在展示与上下文外清理，不改磁盘原文
+        let rawGreeting = "距离高考还有一百三十七天。\r\n\r\n<UpdateVariable>\n<Analysis>\n...\n</Analysis>\n<JSONPatch>\n[\n  { \"op\": \"replace\", \"path\": \"/时间/日期\", \"value\": \"2024年11月15日\" }\n]\n</JSONPatch>\n</UpdateVariable>\n<StatusPlaceHolderImpl/>"
+        let cleanedGreeting = MessageTextSanitizer.displayText(rawGreeting)
+        check(cleanedGreeting == "距离高考还有一百三十七天。",
+              "开场白 MVU 变量块与状态占位符已从显示正文清除（保留剧情正文）")
+        let malformedGreeting = "第一段\n<StatusPlaceHolderImpl/>\n\n\n<updatevariable>\r\n<JSONPatch>\r\n[{\"op\":\"replace\"}]\r\n"
+        check(MessageTextSanitizer.displayText(malformedGreeting) == "第一段",
+              "未闭合/小写变量控制块与多余空行清理后不泄漏到正文")
+        let rawGreetingMsg = ChatMessage(id: "greet-1", role: "assistant", content: rawGreeting, createdAt: FormattingHelpers.nowISO())
+        let promptWithGreeting = PromptBuilder.build(card: fixtureCard, preset: fixturePreset, userName: "龙飞",
+                                                     history: history + [rawGreetingMsg], contextLength: 4096)
+        let promptWithGreetingText = promptWithGreeting.messages.map(\.content).joined(separator: "\n")
+        check(promptWithGreetingText.contains("距离高考还有一百三十七天")
+              && !promptWithGreetingText.contains("UpdateVariable") && !promptWithGreetingText.contains("JSONPatch")
+              && !promptWithGreetingText.contains("StatusPlaceHolderImpl"),
+              "历史开场白清理 MVU 控制块后再进入模型上下文")
+        let realGreetingsClean = store.characters.flatMap { $0.allGreetings }.allSatisfy { g in
+            let shown = MessageTextSanitizer.displayText(g)
+            return !shown.contains("UpdateVariable") && !shown.contains("JSONPatch")
+                && !shown.contains("StatusPlaceHolderImpl") && !shown.contains("<Analysis>")
+        }
+        check(realGreetingsClean, "全部真实人物卡开场白清理后无控制标签残留")
         let silentModel = store.currentModelForSession
         if let otherModel = store.models.first(where: { $0 != silentModel }) {
             // 模拟对话栏残留的旧横幅，换模型后应被清除且不产生新提示。

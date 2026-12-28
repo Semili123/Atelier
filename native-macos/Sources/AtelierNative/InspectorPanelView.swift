@@ -224,7 +224,8 @@ struct CardDetailPanel: View {
                                                 .help("把这段开场白写入该角色的空会话，然后开始对话")
                                             }
                                         }
-                                        Text(String(g.prefix(140)) + (g.count > 140 ? "…" : ""))
+                                        let shownGreeting = MessageTextSanitizer.displayText(g)
+                                        Text(String(shownGreeting.prefix(140)) + (shownGreeting.count > 140 ? "…" : ""))
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(4)

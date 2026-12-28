@@ -119,8 +119,10 @@ struct SessionItem: Identifiable, Hashable {
     }
 
     var previewLine: String {
-        for msg in messages.reversed() where !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let flat = msg.content.replacingOccurrences(of: "\n", with: " ")
+        for msg in messages.reversed() {
+            let shown = MessageTextSanitizer.displayText(msg.content)
+            guard !shown.isEmpty else { continue }
+            let flat = shown.replacingOccurrences(of: "\n", with: " ")
             return String(flat.prefix(46))
         }
         return "尚未开始"

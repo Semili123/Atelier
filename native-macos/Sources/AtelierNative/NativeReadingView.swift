@@ -199,7 +199,7 @@ struct NativeReadingView: NSViewRepresentable {
                     style.lineSpacing = 5.5
                     style.paragraphSpacing = 12
                     style.lineBreakMode = .byWordWrapping
-                    let text = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let text = MessageTextSanitizer.displayText(msg.content)
                     attr.append(NSAttributedString(string: text + "\n", attributes: [
                         .font: bodyFont,
                         .foregroundColor: NSColor.labelColor,
@@ -245,10 +245,11 @@ struct NativeReadingView: NSViewRepresentable {
                     style.paragraphSpacing = 12
                     style.lineBreakMode = .byWordWrapping
                     let live: String
-                    if view.streamingText.isEmpty {
-                        live = "…"
+                    let cleanedStream = MessageTextSanitizer.displayText(view.streamingText)
+                    if cleanedStream.isEmpty {
+                        live = view.isStreaming && !view.streamingText.isEmpty ? "…" : (view.streamingText.isEmpty ? "…" : "")
                     } else {
-                        live = view.isStreaming ? view.streamingText + "▍" : view.streamingText
+                        live = view.isStreaming ? cleanedStream + "▍" : cleanedStream
                     }
                     attr.append(NSAttributedString(string: live + "\n", attributes: [
                         .font: bodyFont,
