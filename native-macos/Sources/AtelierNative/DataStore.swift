@@ -122,6 +122,7 @@ final class Store: ObservableObject {
     @Published var isMemoryBusy: Bool = false
     @Published var memoryNotice: String? = nil
     @Published var extensionRuntimeNotice: String? = nil
+    @Published var extensionErrors: [String: String] = [:]
 
     // 对话状态
     @Published var draftText: String = ""
@@ -215,6 +216,7 @@ final class Store: ObservableObject {
         galleryNegativePrompt = UserDefaults.standard.string(forKey: Store.galleryNegativeDefaultsKey) ?? ""
         galleryAutoIllustrate = UserDefaults.standard.bool(forKey: Store.galleryAutoDefaultsKey)
         loadFromDisk()
+        installBuiltInPresetsIfNeeded()
     }
 
     func reloadFromDisk() {
@@ -262,10 +264,16 @@ final class Store: ObservableObject {
             vectorSearchEnabled = JSONField.bool(settings["vectorSearchEnabled"], default: true)
             ttsAutoRead = JSONField.bool(settings["ttsAutoRead"])
             ttsSpeed = max(0.5, min(2.0, JSONField.double(settings["ttsSpeed"], default: 1.0)))
-            ttsEngineKind = JSONField.string(settings["ttsEngineKind"], default: "system")
             ttsSystemVoice = JSONField.string(settings["ttsSystemVoice"])
             ttsSelectedModelId = JSONField.string(settings["ttsSelectedModelId"])
-            ttsLocalModels = ShardParsing.parseTTSModels(settings["ttsLocalModels"])
+            let loadedTTSModels = ShardParsing.parseTTSModels(settings["ttsLocalModels"])
+            ttsLocalModels = loadedTTSModels
+            let loadedTTSKind = JSONField.string(settings["ttsEngineKind"], default: "system")
+            // 引擎状态归一：只有确实存在本地模型时才处于本地模型模式，避免出现“系统语音选中却提示未导入模型”的错位。
+            let normalizedTTS = TTSEngine.normalizedLoadedSelection(engineKind: loadedTTSKind, modelIds: loadedTTSModels.map(\.id), selectedId: ttsSelectedModelId)
+            ttsEngineKind = normalizedTTS.engineKind
+            ttsSelectedModelId = normalizedTTS.selectedId
+            ttsNotice = nil
             dialogueHighlight = JSONField.bool(settings["dialogueHighlight"], default: true)
             let paletteRaw = JSONField.string(settings["dialogueHighlightStyle"], default: "amber")
             dialogueHighlightStyle = DialogueHighlightPalette.all.contains(where: { $0.id == paletteRaw }) ? paletteRaw : "amber"
@@ -363,6 +371,8 @@ final class Store: ObservableObject {
                 guard let e = raw as? [String: Any] else { return nil }
                 let eid = JSONField.string(e["id"])
                 guard !eid.isEmpty else { return nil }
+                var hooks: [String: String] = [:]
+                for (k, v) in JSONField.dict(e["manifestHooks"]) { hooks[k] = JSONField.string(v) }
                 return ExtensionInfo(
                     id: eid,
                     name: JSONField.string(e["name"], default: "扩展"),
@@ -371,7 +381,19 @@ final class Store: ObservableObject {
                     script: JSONField.string(e["script"]),
                     permissions: JSONField.list(e["permissions"]).map { JSONField.string($0) },
                     worldEntries: ShardParsing.parseLoreEntries(from: e["worldInfo"], prefix: "ext-\(eid)"),
-                    enabled: JSONField.bool(e["enabled"], default: true)
+                    enabled: JSONField.bool(e["enabled"], default: true),
+                    source: JSONField.string(e["source"], default: "atelier"),
+                    version: JSONField.string(e["version"]),
+                    author: JSONField.string(e["author"]),
+                    homePage: JSONField.string(e["homePage"]),
+                    installFolder: JSONField.string(e["installFolder"]),
+                    entryJS: JSONField.string(e["entryJS"]),
+                    entryCSS: JSONField.string(e["entryCSS"]),
+                    loadingOrder: JSONField.int(e["loadingOrder"], default: 100),
+                    manifestHooks: hooks,
+                    stRequires: JSONField.list(e["stRequires"]).map { JSONField.string($0) },
+                    stOptional: JSONField.list(e["stOptional"]).map { JSONField.string($0) },
+                    stDependencies: JSONField.list(e["stDependencies"]).map { JSONField.string($0) }
                 )
             }
             textRules = JSONField.list(lib["textRules"]).compactMap { raw in
@@ -2071,6 +2093,105 @@ enum SelfTest {
             check(!conflicted && (store.statusBanner ?? "").contains("外部修改"), "分片被外部修改时写前 mtime 检查拒绝覆盖并提示")
             store.reloadFromDisk()
         } else { check(false, "分片被外部修改时写前 mtime 检查拒绝覆盖并提示") }
+
+
+        // ===== v0.8.12：内置酒馆预设 / TTS 状态归一 / SillyTavern 扩展兼容 =====
+        let builtIns = BuiltInPromptPreset.all
+        let builtInIds = Set(builtIns.map(\.id))
+        let builtInsValid = builtIns.count == 6 && builtInIds.count == 6 && builtIns.allSatisfy { p in
+            let made = p.makePreset()
+            let ident = Set(made.prompts.map(\.identifier))
+            let required = ["main", "worldInfoBefore", "charDescription", "charPersonality", "scenario", "personaDescription", "style-guidance", "worldInfoAfter", "dialogueExamples", "chatHistory", "authorNote"]
+            return !p.systemPrompt.isEmpty && !p.authorNote.isEmpty && !p.guidance.isEmpty
+                && required.allSatisfy { ident.contains($0) }
+                && made.prompts.contains(where: { $0.identifier == "style-guidance" && $0.content == p.guidance && !$0.marker && $0.enabled })
+                && made.prompts.contains(where: { $0.identifier == "main" && $0.marker && $0.enabled })
+                && made.usePresetSampling && made.temperature >= 0 && made.temperature <= 2 && made.topP > 0 && made.topP <= 1
+                && made.contextBudgetRatio >= 0.15 && made.contextBudgetRatio <= 0.85
+        }
+        check(builtInsValid, "内置提示词预设 6 套字段完整且含标准标记块与文风指引块")
+        let seededAll = builtIns.allSatisfy { t in store.presets.contains(where: { $0.id == t.id && $0.name == t.name && $0.prompts.count == t.makePreset().prompts.count }) }
+        check(seededAll, "首次启动已把 6 套内置预设写入预设库（\(store.presets.filter { BuiltInPromptPreset.isBuiltIn($0.id) }.count) 套）")
+        let dupBuiltIn = store.duplicatePresetAsCustom("builtin-st-immersive")
+        let dupOK = dupBuiltIn != nil && !BuiltInPromptPreset.isBuiltIn(dupBuiltIn!.id) && dupBuiltIn!.name.contains("副本") && dupBuiltIn!.prompts.count == builtIns[1].makePreset().prompts.count && dupBuiltIn!.systemPrompt == builtIns[1].systemPrompt
+        let customNew = store.createCustomPromptPreset()
+        let customOK = !BuiltInPromptPreset.isBuiltIn(customNew.id) && customNew.name.contains("自定义预设") && customNew.prompts.contains(where: { $0.identifier == "main" && $0.marker }) && !customNew.prompts.contains(where: { $0.identifier == "style-guidance" }) && customNew.systemPrompt.contains("{{user}}")
+        let restoredDefault = store.restoreBuiltInPreset("builtin-st-default")
+        check(dupOK && customOK && restoredDefault, "复制内置预设为自定义、自主设定预设不套用风格且保留恢复默认")
+
+        let normNoModel = TTSEngine.normalizedLoadedSelection(engineKind: "localModel", modelIds: [], selectedId: "stale")
+        let normBadId = TTSEngine.normalizedLoadedSelection(engineKind: "localModel", modelIds: ["m1", "m2"], selectedId: "missing")
+        let normSystem = TTSEngine.normalizedLoadedSelection(engineKind: "system", modelIds: ["m1"], selectedId: "m1")
+        check(normNoModel.engineKind == "system" && normNoModel.selectedId.isEmpty && normBadId.engineKind == "localModel" && normBadId.selectedId == "m1" && normSystem.engineKind == "system" && normSystem.selectedId == "m1", "TTS 载入状态归一：无模型回退系统语音、失效模型回退首个模型")
+
+        let manifestDict: [String: Any] = ["display_name": "测试酒馆扩展", "js": "index.js", "css": "style.css", "author": "tester", "version": "1.2.3", "loading_order": 42, "requires": ["chat"], "optional": ["tts"], "hooks": ["activate": "init"]]
+        let parsedManifest = STExtensionManifest.parse(manifestDict)
+        let manifestOK = parsedManifest?.displayName == "测试酒馆扩展" && parsedManifest?.js == "index.js" && parsedManifest?.author == "tester" && parsedManifest?.version == "1.2.3" && parsedManifest?.loadingOrder == 42 && parsedManifest?.hooks["activate"] == "init" && parsedManifest?.requiresList == ["chat"] && parsedManifest?.optionalList == ["tts"]
+        let rawSTJS = """
+        import { eventSource, event_types, extension_settings } from '../../../../script.js';
+        import * as st from '../../../../script.js';
+        export function activate() { extension_settings.demo = { enabled: true }; }
+        export default { ok: true };
+        """
+        let transformedST = STExtensionJSRuntime.preprocess(source: rawSTJS)
+        let preprocessOK = transformedST.contains("globalThis.__stImport") && transformedST.contains("const eventSource") && transformedST.contains("__stExports[\"activate\"]") && transformedST.contains("__stExports[\"default\"]") && !transformedST.contains("import {") && !transformedST.contains("export function")
+        check(manifestOK && preprocessOK, "SillyTavern manifest 解析与 ESM import/export 预处理")
+
+        let stFixtureDir = tmpRoot.appendingPathComponent("st-ext-fixture", isDirectory: true)
+        let stFixtureData = tmpRoot.appendingPathComponent("st-ext-data", isDirectory: true)
+        try? FileManager.default.createDirectory(at: stFixtureDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: stFixtureData, withIntermediateDirectories: true)
+        let manifestJSON: [String: Any] = ["display_name": "测试酒馆扩展", "js": "index.js", "css": "", "author": "tester", "version": "1.2.3", "loading_order": 7, "hooks": ["activate": "activate"], "requires": [], "optional": []]
+        if let data = try? JSONSerialization.data(withJSONObject: manifestJSON) {
+            try? data.write(to: stFixtureDir.appendingPathComponent("manifest.json"))
+        }
+        let fixtureJS = """
+        import { eventSource, event_types, extension_settings, setExtensionPrompt } from '../../../../script.js';
+        export function activate() { extension_settings.demo = { on: true }; }
+        eventSource.on(event_types.GENERATION_STARTED, function() {
+          setExtensionPrompt('demo', '扩展注入：{{user}} 正在与 {{char}} 对话 ' + JSON.stringify(extension_settings.demo));
+        });
+        eventSource.on(event_types.MESSAGE_RECEIVED, function(messageId, type) {
+          const ctx = SillyTavern.getContext();
+          const msg = ctx.chat[messageId];
+          if (msg && !msg.mes.includes('[ST]')) msg.mes = msg.mes + ' [ST]';
+        });
+        """
+        try? fixtureJS.write(to: stFixtureDir.appendingPathComponent("index.js"), atomically: true, encoding: .utf8)
+
+        var stInstallOK = false
+        var stBeforeOK = false
+        var stAfterOK = false
+        var stDetail = ""
+        do {
+            let installed = try STExtensionInstaller.install(from: stFixtureDir, dataDirectory: stFixtureData)
+            let copied = FileManager.default.fileExists(atPath: stFixtureData.appendingPathComponent("extensions/\(installed.installFolder)/index.js").path)
+            stInstallOK = installed.isSillyTavern && installed.id.hasPrefix("st-") && installed.entryJS == "index.js" && installed.loadingOrder == 7 && installed.manifestHooks["activate"] == "activate" && installed.author == "tester" && copied
+            let loadErr = STExtensionRuntime.shared.reload(ext: installed, dataDirectory: stFixtureData)
+            let before = STExtensionRuntime.shared.dispatch(installed, dataDirectory: stFixtureData, event: "generation_started", payload: [
+                "text": "base", "chat": [["name": "龙飞", "is_user": true, "mes": "你好"]], "characters": [],
+                "characterName": "阿雨", "userName": "龙飞", "characterId": 0, "maxContext": 4096
+            ])
+            stBeforeOK = loadErr == nil && before.error == nil && before.prompts.contains(where: { $0.contains("扩展注入：龙飞 正在与 阿雨 对话") && $0.contains("\"on\":true") })
+            let chatAfter: [[String: Any]] = [
+                ["name": "龙飞", "is_user": true, "mes": "你好"],
+                ["name": "阿雨", "is_user": false, "mes": "原始回复"]
+            ]
+            let after = STExtensionRuntime.shared.dispatch(installed, dataDirectory: stFixtureData, event: "message_received", payload: [
+                "text": "原始回复", "originalLastMessage": "原始回复", "chat": chatAfter, "characters": [],
+                "characterName": "阿雨", "userName": "龙飞", "characterId": 0, "maxContext": 4096
+            ])
+            stAfterOK = after.error == nil && after.text == "原始回复 [ST]"
+            stDetail = [loadErr, before.error, after.error].compactMap { $0 }.joined(separator: " | ")
+            if !(stInstallOK && stBeforeOK && stAfterOK) {
+                stDetail += " install=\(stInstallOK) before=\(stBeforeOK) after=\(stAfterOK) prompts=\(before.prompts) afterText=\(after.text ?? "nil")"
+            }
+            STExtensionRuntime.shared.unload(installed.id)
+        } catch {
+            stDetail = error.localizedDescription
+        }
+        let stAllOK = stInstallOK && stBeforeOK && stAfterOK
+        check(stAllOK, "酒馆扩展目录导入、activate/file 钩子、setExtensionPrompt 注入与 MESSAGE_RECEIVED 改写回复\(stAllOK || stDetail.isEmpty ? "" : "（\(stDetail)）")")
 
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1

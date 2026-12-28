@@ -55,6 +55,18 @@ extension Store {
         lib["extensions"] = extensions.map { e -> [String: Any] in
             var d: [String: Any] = ["version": 1, "id": e.id, "name": e.name, "description": e.description, "prompt": e.prompt, "permissions": e.permissions, "worldInfo": e.worldEntries.map { loreToDict($0) }, "enabled": e.enabled]
             if !e.script.isEmpty { d["script"] = e.script }
+            if e.source != "atelier" { d["source"] = e.source }
+            if !e.version.isEmpty { d["version"] = e.version }
+            if !e.author.isEmpty { d["author"] = e.author }
+            if !e.homePage.isEmpty { d["homePage"] = e.homePage }
+            if !e.installFolder.isEmpty { d["installFolder"] = e.installFolder }
+            if !e.entryJS.isEmpty { d["entryJS"] = e.entryJS }
+            if !e.entryCSS.isEmpty { d["entryCSS"] = e.entryCSS }
+            if e.loadingOrder != 100 { d["loadingOrder"] = e.loadingOrder }
+            if !e.manifestHooks.isEmpty { d["manifestHooks"] = e.manifestHooks }
+            if !e.stRequires.isEmpty { d["stRequires"] = e.stRequires }
+            if !e.stOptional.isEmpty { d["stOptional"] = e.stOptional }
+            if !e.stDependencies.isEmpty { d["stDependencies"] = e.stDependencies }
             return d
         }
         lib["textRules"] = textRules.map { r -> [String: Any] in

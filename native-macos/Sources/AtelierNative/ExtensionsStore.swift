@@ -1,9 +1,34 @@
 import Foundation
 
 extension Store {
+    private func stChatEntries(appendAssistantText: String?, speakerName: String, userName: String) -> [[String: Any]] {
+        let charName = speakerName.isEmpty ? (currentCharacter?.name ?? currentGroup?.name ?? "角色") : speakerName
+        var entries: [[String: Any]] = (currentSession?.messages ?? []).map { msg in
+            let isUser = msg.role == "user"
+            let name: String
+            if isUser { name = userName } else if msg.role == "assistant" { name = msg.speakerName.isEmpty ? charName : msg.speakerName } else { name = "System" }
+            return ["name": name, "is_user": isUser, "mes": MessageTextSanitizer.displayText(msg.content), "is_system": msg.role == "system"]
+        }
+        if let assistant = appendAssistantText {
+            entries.append(["name": charName, "is_user": false, "mes": assistant, "is_system": false])
+        }
+        return entries
+    }
+
+    private func stCharactersPayload(characterName: String, userName: String) -> [[String: Any]] {
+        var list: [[String: Any]] = []
+        for c in characters.prefix(64) {
+            list.append(["name": c.name, "avatar": c.avatarURL?.lastPathComponent ?? "none", "description": c.description, "personality": c.personality, "scenario": c.scenario])
+        }
+        if list.isEmpty { list.append(["name": characterName, "avatar": "none", "description": "", "personality": "", "scenario": ""]) }
+        _ = userName
+        return list
+    }
+
     func applyExtensionBeforePrompt(_ result: PromptBuilder.Result, characterName: String, userName: String) -> PromptBuilder.Result {
-        let scripts = extensions.filter { $0.enabled && !$0.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard !scripts.isEmpty, var first = result.messages.first, first.role == "system" else { return result }
+        let scripts = extensions.filter { $0.enabled && $0.source != "sillytavern" && !$0.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let stExts = extensions.filter { $0.enabled && $0.isSillyTavern && !$0.entryJS.isEmpty }
+        guard (!scripts.isEmpty || !stExts.isEmpty), var first = result.messages.first, first.role == "system" else { return result }
         let chatMessages = (currentSession?.messages ?? []).map { ["role": $0.role, "content": MessageTextSanitizer.displayText($0.content)] }
         let world = extensions.filter { $0.enabled }.flatMap { $0.worldEntries }.map { loreToDict($0) }
         var logs: [String] = []
@@ -11,6 +36,45 @@ extension Store {
             let hook = ExtensionRuntime.execute(script: ext.script, hook: "beforePrompt", text: first.content, messages: chatMessages, worldEntries: world, characterName: characterName, userName: userName)
             if let err = hook.error { logs.append("\(ext.name)[beforePrompt]：\(err)") }
             else if let t = hook.text, !t.isEmpty { first = ChatTurnMessage(role: "system", content: t) }
+        }
+        if !stExts.isEmpty {
+            let stChat = stChatEntries(appendAssistantText: nil, speakerName: characterName, userName: userName)
+            let stChars = stCharactersPayload(characterName: characterName, userName: userName)
+            for ext in stExts {
+                var payload: [String: Any] = [
+                    "text": first.content,
+                    "chat": stChat,
+                    "characters": stChars,
+                    "characterName": characterName,
+                    "userName": userName,
+                    "characterId": 0,
+                    "chatId": currentSession?.id ?? "atelier",
+                    "maxContext": contextLength
+                ]
+                var prompts: [String] = []
+                var failed: String?
+                for ev in ["generation_started", "generate_before_combine_prompts", "chat_completion_prompt_ready"] {
+                    let r = STExtensionRuntime.shared.dispatch(ext, dataDirectory: dataDirectory, event: ev, payload: payload)
+                    if let err = r.error { failed = err; break }
+                    prompts.append(contentsOf: r.prompts)
+                    if let t = r.text, !t.isEmpty { payload["text"] = t }
+                }
+                if let failed {
+                    extensionErrors[ext.id] = failed
+                    logs.append("\(ext.name)[ST]：\(failed)")
+                    continue
+                }
+                extensionErrors.removeValue(forKey: ext.id)
+                let uniquePrompts = Array(NSOrderedSet(array: prompts)) as? [String] ?? prompts
+                let nonEmpty = uniquePrompts.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                if !nonEmpty.isEmpty {
+                    let injected = "【扩展：\(ext.name)】\n" + nonEmpty.joined(separator: "\n")
+                    let base = (payload["text"] as? String) ?? first.content
+                    first = ChatTurnMessage(role: "system", content: base + "\n\n" + injected)
+                } else if let t = payload["text"] as? String, t != first.content {
+                    first = ChatTurnMessage(role: "system", content: t)
+                }
+            }
         }
         extensionRuntimeNotice = logs.isEmpty ? nil : logs.joined(separator: "；")
         guard first.content != result.messages.first?.content else { return result }
@@ -20,16 +84,50 @@ extension Store {
     }
 
     func applyExtensionAfterResponse(_ text: String, speakerName: String) -> String {
-        let scripts = extensions.filter { $0.enabled && !$0.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard !text.isEmpty, !scripts.isEmpty else { return text }
+        let scripts = extensions.filter { $0.enabled && $0.source != "sillytavern" && !$0.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let stExts = extensions.filter { $0.enabled && $0.isSillyTavern && !$0.entryJS.isEmpty }
+        guard !text.isEmpty, (!scripts.isEmpty || !stExts.isEmpty) else { return text }
+        let charName = speakerName.isEmpty ? (currentCharacter?.name ?? currentGroup?.name ?? "角色") : speakerName
         let messages = (currentSession?.messages ?? []).map { ["role": $0.role, "content": MessageTextSanitizer.displayText($0.content)] }
         let world = extensions.filter { $0.enabled }.flatMap { $0.worldEntries }.map { loreToDict($0) }
         var out = text
         var logs: [String] = []
         for ext in scripts {
-            let hook = ExtensionRuntime.execute(script: ext.script, hook: "afterResponse", text: out, messages: messages, worldEntries: world, characterName: speakerName.isEmpty ? (currentCharacter?.name ?? currentGroup?.name ?? "角色") : speakerName, userName: personaName)
+            let hook = ExtensionRuntime.execute(script: ext.script, hook: "afterResponse", text: out, messages: messages, worldEntries: world, characterName: charName, userName: personaName)
             if let err = hook.error { logs.append("\(ext.name)[afterResponse]：\(err)") }
             else if let t = hook.text, !t.isEmpty { out = t }
+        }
+        if !stExts.isEmpty {
+            let original = out
+            let stChat = stChatEntries(appendAssistantText: out, speakerName: charName, userName: personaName)
+            let stChars = stCharactersPayload(characterName: charName, userName: personaName)
+            for ext in stExts {
+                let payload: [String: Any] = [
+                    "text": out,
+                    "originalLastMessage": original,
+                    "chat": stChat,
+                    "characters": stChars,
+                    "characterName": charName,
+                    "userName": personaName,
+                    "characterId": 0,
+                    "chatId": currentSession?.id ?? "atelier",
+                    "maxContext": contextLength
+                ]
+                var failed: String?
+                var updated: String?
+                for ev in ["message_received", "character_message_rendered", "generation_ended"] {
+                    let r = STExtensionRuntime.shared.dispatch(ext, dataDirectory: dataDirectory, event: ev, payload: payload)
+                    if let err = r.error { failed = err; break }
+                    if let t = r.text, !t.isEmpty { updated = t }
+                }
+                if let failed {
+                    extensionErrors[ext.id] = failed
+                    logs.append("\(ext.name)[ST]：\(failed)")
+                    continue
+                }
+                extensionErrors.removeValue(forKey: ext.id)
+                if let updated, !updated.isEmpty { out = updated }
+            }
         }
         if !logs.isEmpty { extensionRuntimeNotice = logs.joined(separator: "；") }
         return out
@@ -71,12 +169,36 @@ extension Store {
     func toggleExtension(_ id: String) {
         if let i = extensions.firstIndex(where: { $0.id == id }) {
             extensions[i].enabled.toggle()
+            if extensions[i].isSillyTavern {
+                if extensions[i].enabled {
+                    if let err = STExtensionRuntime.shared.reload(ext: extensions[i], dataDirectory: dataDirectory) {
+                        extensionErrors[id] = err
+                        extensionRuntimeNotice = "已启用扩展「\(extensions[i].name)」，但脚本加载失败：\(err)"
+                    } else {
+                        extensionErrors.removeValue(forKey: id)
+                        extensionRuntimeNotice = "已启用扩展「\(extensions[i].name)」，酒馆兼容脚本已加载。"
+                    }
+                } else {
+                    STExtensionRuntime.shared.unload(id)
+                    extensionRuntimeNotice = "已停用扩展「\(extensions[i].name)」。"
+                }
+            } else {
+                extensionRuntimeNotice = extensions[i].enabled ? "已启用扩展「\(extensions[i].name)」。" : "已停用扩展「\(extensions[i].name)」。"
+            }
             _ = persistLibrary()
-            extensionRuntimeNotice = extensions[i].enabled ? "已启用扩展「\(extensions[i].name)」。" : "已停用扩展「\(extensions[i].name)」。"
         }
     }
 
     func deleteExtension(_ id: String) {
+        if let ext = extensions.first(where: { $0.id == id }), ext.isSillyTavern, !ext.installFolder.isEmpty {
+            STExtensionRuntime.shared.unload(id)
+            let folder = stExtensionsDirectory().appendingPathComponent(ext.installFolder, isDirectory: true)
+            let standardRoot = stExtensionsDirectory().standardizedFileURL.path
+            if folder.standardizedFileURL.path.hasPrefix(standardRoot + "/") {
+                try? FileManager.default.removeItem(at: folder)
+            }
+        }
+        extensionErrors.removeValue(forKey: id)
         extensions.removeAll { $0.id == id }
         _ = persistLibrary()
         extensionRuntimeNotice = "已删除扩展。"
@@ -112,7 +234,18 @@ extension Store {
     }
 
     func reloadExtensionsFromDisk() {
+        STExtensionRuntime.shared.unloadAll()
         loadFromDisk()
-        extensionRuntimeNotice = "已重新读取磁盘：当前 \(extensions.count) 个扩展、\(textRules.count) 条正则规则。"
+        let scanned = scanSillyTavernExtensionsOnDisk()
+        var errors = 0
+        for ext in extensions where ext.isSillyTavern && ext.enabled && !ext.entryJS.isEmpty {
+            if let err = STExtensionRuntime.shared.reload(ext: ext, dataDirectory: dataDirectory) {
+                extensionErrors[ext.id] = err
+                errors += 1
+            } else {
+                extensionErrors.removeValue(forKey: ext.id)
+            }
+        }
+        extensionRuntimeNotice = "已重新读取磁盘：当前 \(extensions.count) 个扩展（新发现 \(scanned) 个酒馆扩展）\(errors > 0 ? "，\(errors) 个脚本加载失败" : "")、\(textRules.count) 条正则规则。"
     }
 }

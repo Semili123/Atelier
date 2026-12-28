@@ -192,6 +192,16 @@ enum TTSEngineError: LocalizedError {
 
 /// 本地 TTS：macOS 系统语音 + 导入的本地模型（Piper ONNX / GPT-SoVITS / 本地 OpenAI 兼容）。
 enum TTSEngine {
+    /// 载入持久化设置时归一 TTS 引擎与模型选择：没有本地模型就回退系统语音；选中模型失效则回退第一个模型。
+    static func normalizedLoadedSelection(engineKind: String, modelIds: [String], selectedId: String) -> (engineKind: String, selectedId: String) {
+        guard !modelIds.isEmpty else {
+            return ("system", "")
+        }
+        let engine = engineKind == "localModel" ? "localModel" : "system"
+        if modelIds.contains(selectedId) { return (engine, selectedId) }
+        return (engine, modelIds[0])
+    }
+
     static func splitSegments(_ text: String, maxChars: Int = 380) -> [String] {
         let cleaned = MessageTextSanitizer.displayText(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return [] }
@@ -500,17 +510,27 @@ final class TTSPlayerBox: NSObject, AVSpeechSynthesizerDelegate {
     var onFinish: (() -> Void)?
     var utteranceTotal = 0
     var utteranceDone = 0
+    var queueURLs: [URL] = []
 
-    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+    private func finishOneUtterance(from synthesizer: AVSpeechSynthesizer) {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.synthesizer === synthesizer else { return }
             self.utteranceDone += 1
             if self.utteranceDone >= self.utteranceTotal {
                 let cb = self.onFinish
                 self.onFinish = nil
+                self.synthesizer = nil
                 cb?()
             }
         }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        finishOneUtterance(from: synthesizer)
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        finishOneUtterance(from: synthesizer)
     }
 }
 
@@ -525,8 +545,46 @@ extension Store {
         TTSPlayerBox.shared.utteranceDone = 0
         TTSPlayerBox.shared.player?.stop()
         TTSPlayerBox.shared.player = nil
+        let leftovers = TTSPlayerBox.shared.queueURLs
+        TTSPlayerBox.shared.queueURLs = []
+        for url in leftovers where url.lastPathComponent.hasPrefix("speech-") {
+            try? FileManager.default.removeItem(at: url)
+        }
         isSpeaking = false
         if announce { ttsNotice = "已停止朗读。" }
+    }
+
+    /// 切换朗读引擎（系统语音 / 本地模型），并保持提示文案与当前引擎一致。
+    func selectTTSEngine(_ kind: String) {
+        if kind == "localModel" {
+            guard !ttsLocalModels.isEmpty else {
+                ttsNotice = "还没有本地 TTS 模型，请先在下方「本地模型库」导入模型目录或添加本地服务。"
+                return
+            }
+            if ttsSelectedModelId.isEmpty || !ttsLocalModels.contains(where: { $0.id == ttsSelectedModelId }) {
+                ttsSelectedModelId = ttsLocalModels.first?.id ?? ""
+            }
+            ttsEngineKind = "localModel"
+            ttsNotice = "已切换到本地 TTS 模型：\(selectedLocalTTSModel?.name ?? "未命名模型")。"
+        } else {
+            ttsEngineKind = "system"
+            ttsNotice = nil
+        }
+        _ = persistMetaSettings()
+    }
+
+    /// 在模型库中选择并启用某个本地模型。
+    func selectLocalTTSModel(_ id: String) {
+        guard let model = ttsLocalModels.first(where: { $0.id == id }) else { return }
+        ttsSelectedModelId = id
+        ttsEngineKind = "localModel"
+        ttsNotice = "已选择本地 TTS 模型「\(model.name)」。"
+        _ = persistMetaSettings()
+    }
+
+    /// 使用一段固定文本试听当前语音，不依赖最后一条回复。
+    func previewTTS() {
+        speakText("灯下语音测试成功。这是一段本地合成的试听文本。")
     }
 
     private func ttsDirectories() -> (audio: URL, speech: URL) {
@@ -568,9 +626,17 @@ extension Store {
     }
 
     func removeLocalTTSModel(_ id: String) {
+        let removed = ttsLocalModels.first(where: { $0.id == id })
         ttsLocalModels.removeAll { $0.id == id }
         if ttsSelectedModelId == id { ttsSelectedModelId = ttsLocalModels.first?.id ?? "" }
-        if ttsLocalModels.isEmpty && ttsEngineKind == "localModel" { ttsEngineKind = "system" }
+        if ttsLocalModels.isEmpty {
+            ttsEngineKind = "system"
+            ttsNotice = "已删除本地模型\(removed.map { "「\($0.name)」" } ?? "")，当前使用本机系统语音。"
+        } else if ttsEngineKind == "localModel" {
+            ttsNotice = "已删除本地模型\(removed.map { "「\($0.name)」" } ?? "")，当前模型切换为「\(selectedLocalTTSModel?.name ?? "")」。"
+        } else {
+            ttsNotice = "已删除本地模型\(removed.map { "「\($0.name)」" } ?? "")。"
+        }
         _ = persistMetaSettings()
     }
 
@@ -580,15 +646,13 @@ extension Store {
 
     /// 朗读一段文本（分段合成并顺序播放）。系统语音与导入的本地模型都完全离线。
     func speakText(_ rawText: String, characterName: String = "", voice overrideVoice: String? = nil) {
+        stopSpeaking(announce: false)
         let segments = TTSEngine.splitSegments(rawText)
         guard !segments.isEmpty else { ttsNotice = "没有可朗读的文本。"; return }
-        stopSpeaking(announce: false)
 
-        if ttsEngineKind == "localModel" {
-            guard let model = selectedLocalTTSModel else {
-                ttsNotice = "尚未导入本地 TTS 模型，请先在设置 → 扩展与语音中导入。"
-                return
-            }
+        let selectedModel = selectedLocalTTSModel
+        let usesLocalModel = ttsEngineKind == "localModel"
+        if usesLocalModel, let model = selectedModel {
             let speed = ttsSpeed
             let dirs = ttsDirectories()
             isSpeaking = true
@@ -606,11 +670,15 @@ extension Store {
                     }
                     await MainActor.run {
                         guard let self else { return }
+                        guard self.isSpeaking else {
+                            for url in urls { try? FileManager.default.removeItem(at: url) }
+                            return
+                        }
                         self.ttsNotice = "正在播放（\(urls.count) 段）…"
                         self.playTTSQueue(urls)
                     }
                 } catch is CancellationError {
-                    await MainActor.run { self?.isSpeaking = false; self?.ttsNotice = "已取消朗读。" }
+                    await MainActor.run { self?.isSpeaking = false }
                 } catch {
                     await MainActor.run { self?.isSpeaking = false; self?.ttsNotice = "本地模型朗读失败：\(error.localizedDescription)" }
                 }
@@ -618,7 +686,9 @@ extension Store {
             return
         }
 
-        // 系统本地语音：AVSpeechSynthesizer 直接离线朗读，无需任何模型文件。
+        // 本机系统语音：AVSpeechSynthesizer 直接离线朗读，无需任何模型文件。
+        // 若数据异常处于 localModel 但找不到模型，则温和回退到系统语音而不是卡在错误提示。
+        let fallbackNote = (usesLocalModel && selectedModel == nil) ? "未找到可用的本地模型，已改用本机系统语音。" : nil
         let voices = TTSEngine.systemVoices()
         let chosen = voices.first(where: { $0.identifier == ttsSystemVoice })
             ?? voices.first(where: { $0.language.lowercased().hasPrefix("zh") })
@@ -626,6 +696,7 @@ extension Store {
         let synth = AVSpeechSynthesizer()
         TTSPlayerBox.shared.synthesizer?.stopSpeaking(at: .immediate)
         TTSPlayerBox.shared.synthesizer = synth
+        synth.delegate = TTSPlayerBox.shared
         TTSPlayerBox.shared.utteranceTotal = segments.count
         TTSPlayerBox.shared.utteranceDone = 0
         TTSPlayerBox.shared.onFinish = { [weak self] in
@@ -633,8 +704,9 @@ extension Store {
             self?.ttsNotice = "朗读完成。"
         }
         isSpeaking = true
-        ttsNotice = "正在使用本地系统语音朗读（\(segments.count) 段）…"
-        let rate = min(max(AVSpeechUtteranceDefaultSpeechRate * Float(max(0.5, min(2.0, ttsSpeed))), AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
+        ttsNotice = fallbackNote ?? "正在使用本机系统语音朗读（\(segments.count) 段）…"
+        let speed = max(0.5, min(2.0, ttsSpeed))
+        let rate = min(max(AVSpeechUtteranceDefaultSpeechRate * Float(speed), AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
         for seg in segments {
             let utterance = AVSpeechUtterance(string: seg)
             utterance.voice = chosen
@@ -645,6 +717,7 @@ extension Store {
 
     private func playTTSQueue(_ urls: [URL]) {
         guard let first = urls.first else { isSpeaking = false; return }
+        TTSPlayerBox.shared.queueURLs = urls
         do {
             let player = try AVAudioPlayer(contentsOf: first)
             TTSPlayerBox.shared.player = player
@@ -653,8 +726,12 @@ extension Store {
                     while player.isPlaying { Thread.sleep(forTimeInterval: 0.08) }
                     Task { @MainActor [weak self] in
                         guard let self, self.isSpeaking else { return }
+                        if let used = TTSPlayerBox.shared.queueURLs.first {
+                            try? FileManager.default.removeItem(at: used)
+                        }
                         let rest = Array(urls.dropFirst())
                         if rest.isEmpty {
+                            TTSPlayerBox.shared.queueURLs = []
                             self.isSpeaking = false
                             self.ttsNotice = "朗读完成。"
                         } else {
@@ -662,9 +739,14 @@ extension Store {
                         }
                     }
                 }
+            } else {
+                isSpeaking = false
+                ttsNotice = "播放失败：系统音频播放器未能开始播放。"
             }
         } catch {
             isSpeaking = false
+            for url in urls { try? FileManager.default.removeItem(at: url) }
+            TTSPlayerBox.shared.queueURLs = []
             ttsNotice = "播放失败：\(error.localizedDescription)"
         }
     }

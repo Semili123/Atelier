@@ -498,6 +498,65 @@ struct ExtensionInfo: Identifiable, Hashable {
     var permissions: [String]
     var worldEntries: [LoreEntry]
     var enabled: Bool
+    // SillyTavern 扩展兼容字段（本地 Atelier JSON 扩展保持默认值）
+    var source: String
+    var version: String
+    var author: String
+    var homePage: String
+    var installFolder: String
+    var entryJS: String
+    var entryCSS: String
+    var loadingOrder: Int
+    var manifestHooks: [String: String]
+    var stRequires: [String]
+    var stOptional: [String]
+    var stDependencies: [String]
+
+    init(
+        id: String,
+        name: String,
+        description: String,
+        prompt: String,
+        script: String,
+        permissions: [String],
+        worldEntries: [LoreEntry],
+        enabled: Bool,
+        source: String = "atelier",
+        version: String = "",
+        author: String = "",
+        homePage: String = "",
+        installFolder: String = "",
+        entryJS: String = "",
+        entryCSS: String = "",
+        loadingOrder: Int = 100,
+        manifestHooks: [String: String] = [:],
+        stRequires: [String] = [],
+        stOptional: [String] = [],
+        stDependencies: [String] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.description = description
+        self.prompt = prompt
+        self.script = script
+        self.permissions = permissions
+        self.worldEntries = worldEntries
+        self.enabled = enabled
+        self.source = source
+        self.version = version
+        self.author = author
+        self.homePage = homePage
+        self.installFolder = installFolder
+        self.entryJS = entryJS
+        self.entryCSS = entryCSS
+        self.loadingOrder = loadingOrder
+        self.manifestHooks = manifestHooks
+        self.stRequires = stRequires
+        self.stOptional = stOptional
+        self.stDependencies = stDependencies
+    }
+
+    var isSillyTavern: Bool { source == "sillytavern" }
 }
 
 struct SessionContextBinding: Hashable {

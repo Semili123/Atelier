@@ -1,0 +1,955 @@
+import Foundation
+import JavaScriptCore
+
+// MARK: - SillyTavern manifest 解析
+
+struct STExtensionManifest: Hashable {
+    var displayName: String
+    var js: String
+    var css: String
+    var author: String
+    var version: String
+    var homePage: String
+    var loadingOrder: Int
+    var requiresList: [String]
+    var optionalList: [String]
+    var dependencies: [String]
+    var hooks: [String: String]
+    var minimumClientVersion: String
+
+    static func parse(_ dict: [String: Any]) -> STExtensionManifest? {
+        let display = JSONField.string(dict["display_name"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let js = JSONField.string(dict["js"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let css = JSONField.string(dict["css"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !display.isEmpty || !js.isEmpty || !css.isEmpty else { return nil }
+        var hooks: [String: String] = [:]
+        for (k, v) in JSONField.dict(dict["hooks"]) { hooks[k] = JSONField.string(v) }
+        return STExtensionManifest(
+            displayName: display,
+            js: js,
+            css: css,
+            author: JSONField.string(dict["author"]),
+            version: JSONField.string(dict["version"]),
+            homePage: JSONField.string(dict["homePage"]).isEmpty ? JSONField.string(dict["homepage"]) : JSONField.string(dict["homePage"]),
+            loadingOrder: JSONField.int(dict["loading_order"], default: 100),
+            requiresList: JSONField.list(dict["requires"]).map { JSONField.string($0) }.filter { !$0.isEmpty },
+            optionalList: JSONField.list(dict["optional"]).map { JSONField.string($0) }.filter { !$0.isEmpty },
+            dependencies: JSONField.list(dict["dependencies"]).map { JSONField.string($0) }.filter { !$0.isEmpty },
+            hooks: hooks,
+            minimumClientVersion: JSONField.string(dict["minimum_client_version"])
+        )
+    }
+}
+
+enum STExtensionInstallerError: LocalizedError {
+    case notFound(String)
+    case invalidManifest(String)
+    case badArchive(String)
+    case tooLarge(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notFound(let m): return m
+        case .invalidManifest(let m): return "manifest.json 无效：\(m)"
+        case .badArchive(let m): return "扩展压缩包无法导入：\(m)"
+        case .tooLarge(let m): return m
+        }
+    }
+}
+
+enum STExtensionInstaller {
+    static func sanitizeFolderName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scalars = trimmed.unicodeScalars.map { scalar -> Character in
+            let ok = CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_" || scalar == "."
+            return ok ? Character(scalar) : "-"
+        }
+        var s = String(scalars).trimmingCharacters(in: CharacterSet(charactersIn: ".-"))
+        if s.isEmpty { s = "st-extension-\(UUID().uuidString.lowercased().prefix(6))" }
+        return s
+    }
+
+    static func locateManifestRoot(in directory: URL) -> URL? {
+        let fm = FileManager.default
+        var queue: [(URL, Int)] = [(directory, 0)]
+        while !queue.isEmpty {
+            let (dir, depth) = queue.removeFirst()
+            if fm.fileExists(atPath: dir.appendingPathComponent("manifest.json").path) { return dir }
+            guard depth < 3 else { continue }
+            let children = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+            for child in children {
+                let name = child.lastPathComponent
+                if ["__MACOSX", "node_modules", ".git"].contains(name) { continue }
+                let isDir = (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                if isDir { queue.append((child, depth + 1)) }
+            }
+        }
+        return nil
+    }
+
+    private static func zipEntryNames(_ zip: URL) throws -> [String] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        p.arguments = ["-Z1", zip.path]
+        let out = Pipe(); let err = Pipe()
+        p.standardOutput = out; p.standardError = err
+        try p.run()
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        _ = err.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { throw STExtensionInstallerError.badArchive("unzip 无法读取压缩包") }
+        let text = String(data: data, encoding: .utf8) ?? ""
+        return text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }).map(String.init).filter { !$0.isEmpty }
+    }
+
+    private static func extractZip(_ zip: URL, to destination: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        p.arguments = ["-q", "-o", zip.path, "-d", destination.path]
+        let err = Pipe()
+        p.standardError = err
+        try p.run()
+        _ = err.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { throw STExtensionInstallerError.badArchive("解压失败") }
+    }
+
+    static func readManifest(root: URL) throws -> STExtensionManifest {
+        let manifestURL = root.appendingPathComponent("manifest.json")
+        guard let data = try? Data(contentsOf: manifestURL),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw STExtensionInstallerError.invalidManifest("无法读取 manifest.json")
+        }
+        guard let manifest = STExtensionManifest.parse(dict) else {
+            throw STExtensionInstallerError.invalidManifest("缺少 display_name / js / css 字段")
+        }
+        return manifest
+    }
+
+    /// 从目录或 zip 导入 SillyTavern 扩展：校验 manifest、复制文件到 data/extensions/<folder>、返回扩展记录。
+    static func install(from url: URL, dataDirectory: URL) throws -> ExtensionInfo {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else {
+            throw STExtensionInstallerError.notFound("找不到扩展目录或压缩包：\(url.path)")
+        }
+
+        let staging = fm.temporaryDirectory.appendingPathComponent("fablewick-st-\(UUID().uuidString)")
+        try? fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: staging) }
+
+        var sourceRoot: URL
+        if isDir.boolValue {
+            guard let root = locateManifestRoot(in: url) else {
+                throw STExtensionInstallerError.notFound("所选目录中找不到 manifest.json（SillyTavern 扩展目录需要包含 manifest.json）。")
+            }
+            sourceRoot = root
+        } else {
+            guard url.pathExtension.lowercased() == "zip" else {
+                throw STExtensionInstallerError.notFound("请选择 SillyTavern 扩展目录或 .zip 压缩包。")
+            }
+            let entries = try zipEntryNames(url)
+            for entry in entries {
+                if entry.hasPrefix("/") || entry.split(separator: "/").contains("..") {
+                    throw STExtensionInstallerError.badArchive("压缩包包含不安全路径：\(entry)")
+                }
+            }
+            let extracted = staging.appendingPathComponent("extracted")
+            try extractZip(url, to: extracted)
+            guard let root = locateManifestRoot(in: extracted) else {
+                throw STExtensionInstallerError.notFound("压缩包内找不到 manifest.json。")
+            }
+            sourceRoot = root
+        }
+
+        let manifest = try readManifest(root: sourceRoot)
+        if !manifest.js.isEmpty {
+            let jsURL = sourceRoot.appendingPathComponent(manifest.js)
+            guard fm.fileExists(atPath: jsURL.path) else {
+                throw STExtensionInstallerError.invalidManifest("manifest.js 指向的脚本不存在：\(manifest.js)")
+            }
+            let size = (try? fm.attributesOfItem(atPath: jsURL.path)[.size] as? NSNumber)?.intValue ?? 0
+            if size > 2_500_000 { throw STExtensionInstallerError.tooLarge("扩展脚本超过 2.5 MB，暂不支持在兼容层加载。") }
+        }
+
+        let extensionsDir = dataDirectory.appendingPathComponent("extensions", isDirectory: true)
+        try fm.createDirectory(at: extensionsDir, withIntermediateDirectories: true)
+        let rawFolder = sourceRoot.lastPathComponent
+        let folderName = sanitizeFolderName(rawFolder == "." || rawFolder.isEmpty ? manifest.displayName : rawFolder)
+        let target = extensionsDir.appendingPathComponent(folderName, isDirectory: true)
+
+        if sourceRoot.standardizedFileURL != target.standardizedFileURL {
+            if fm.fileExists(atPath: target.path) { try? fm.removeItem(at: target) }
+            try fm.copyItem(at: sourceRoot, to: target)
+        }
+
+        let id = "st-\(folderName.lowercased())"
+        let descParts = [manifest.author.isEmpty ? "" : "作者 \(manifest.author)", manifest.version.isEmpty ? "" : "v\(manifest.version)", manifest.homePage].filter { !$0.isEmpty }
+        let info = ExtensionInfo(
+            id: id,
+            name: manifest.displayName.isEmpty ? folderName : manifest.displayName,
+            description: descParts.isEmpty ? "SillyTavern 扩展（manifest.json）" : "SillyTavern 扩展 · " + descParts.joined(separator: " · "),
+            prompt: "",
+            script: "",
+            permissions: ["sillytavern-compat"],
+            worldEntries: [],
+            enabled: true,
+            source: "sillytavern",
+            version: manifest.version,
+            author: manifest.author,
+            homePage: manifest.homePage,
+            installFolder: folderName,
+            entryJS: manifest.js,
+            entryCSS: manifest.css,
+            loadingOrder: manifest.loadingOrder,
+            manifestHooks: manifest.hooks,
+            stRequires: manifest.requiresList,
+            stOptional: manifest.optionalList,
+            stDependencies: manifest.dependencies
+        )
+        return info
+    }
+}
+
+// MARK: - SillyTavern 扩展兼容运行时（JavaScriptCore）
+
+struct STExtensionDispatchResult {
+    var text: String?
+    var prompts: [String] = []
+    var logs: [String] = []
+    var error: String?
+}
+
+final class STExtensionInstance {
+    let extensionId: String
+    let folderURL: URL
+    let entryJS: String
+    let hooks: [String: String]
+    private var context: JSContext?
+    private var loadError: String?
+    private var loaded = false
+
+    init(extensionId: String, folderURL: URL, entryJS: String, hooks: [String: String]) {
+        self.extensionId = extensionId
+        self.folderURL = folderURL
+        self.entryJS = entryJS
+        self.hooks = hooks
+        if !entryJS.isEmpty {
+            load()
+        } else {
+            loaded = true
+        }
+    }
+
+    var errorMessage: String? { loadError }
+
+    private func makeContext() -> JSContext? {
+        guard let js = JSContext() else { return nil }
+        var exceptionText: String?
+        js.exceptionHandler = { _, value in
+            exceptionText = value?.toString() ?? "JavaScript 异常"
+        }
+        _ = js.evaluateScript(STExtensionJSRuntime.bootstrap)
+        if let err = exceptionText { loadError = "兼容层初始化失败：\(err)"; return nil }
+        if let eventsData = try? JSONSerialization.data(withJSONObject: STExtensionJSRuntime.eventTypes),
+           let eventsJSON = String(data: eventsData, encoding: .utf8) {
+            let eventsLiteral = jsLiteral(eventsJSON)
+            _ = js.evaluateScript("__stSetEvents(\(eventsLiteral));")
+        }
+        return js
+    }
+
+    private func load() {
+        guard let js = makeContext() else { return }
+        context = js
+        let scriptURL = folderURL.appendingPathComponent(entryJS)
+        guard let raw = try? String(contentsOf: scriptURL, encoding: .utf8) else {
+            loadError = "无法读取脚本文件：\(entryJS)"
+            return
+        }
+        let transformed = STExtensionJSRuntime.preprocess(source: raw)
+        var exceptionText: String?
+        js.exceptionHandler = { _, value in exceptionText = value?.toString() ?? "JavaScript 异常" }
+        _ = js.evaluateScript(transformed)
+        if let err = exceptionText {
+            loadError = "脚本加载失败：\(err)"
+            return
+        }
+        if let activate = hooks["activate"], !activate.isEmpty {
+            if let result = js.evaluateScript("__stRunHook(\(jsLiteral(activate)))"),
+               let json = result.toString(),
+               let data = json.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let err = obj["error"] as? String, !err.isEmpty {
+                    loadError = "activate 钩子失败：\(err)"
+                    return
+                }
+            }
+        }
+        loaded = true
+    }
+
+    private func jsLiteral(_ s: String) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: [s]),
+           let str = String(data: data, encoding: .utf8) {
+            return String(str.dropFirst().dropLast())
+        }
+        return "\"\""
+    }
+
+    private func payloadLiteral(_ payload: [String: Any]) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.fragmentsAllowed]),
+           let str = String(data: data, encoding: .utf8) {
+            return jsLiteral(str)
+        }
+        return jsLiteral("{}")
+    }
+
+    func dispatch(event: String, payload: [String: Any]) -> STExtensionDispatchResult {
+        if let err = loadError { return STExtensionDispatchResult(error: err) }
+        guard loaded, let js = context else {
+            return STExtensionDispatchResult(error: "扩展脚本尚未加载")
+        }
+        var exceptionText: String?
+        js.exceptionHandler = { _, value in exceptionText = value?.toString() ?? "JavaScript 异常" }
+        let pLit = payloadLiteral(payload)
+        guard let result = js.evaluateScript("__stDispatch(\(jsLiteral(event)), \(pLit))"),
+              let json = result.toString(),
+              let data = json.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return STExtensionDispatchResult(error: exceptionText ?? "扩展调度返回格式无效")
+        }
+        if let err = exceptionText, !err.isEmpty {
+            return STExtensionDispatchResult(error: err)
+        }
+        var out = STExtensionDispatchResult()
+        out.text = obj["text"] as? String
+        out.prompts = (obj["prompts"] as? [String]) ?? []
+        out.logs = (obj["logs"] as? [String]) ?? []
+        return out
+    }
+}
+
+final class STExtensionRuntime {
+    static let shared = STExtensionRuntime()
+    private var instances: [String: STExtensionInstance] = [:]
+
+    func instance(for ext: ExtensionInfo, dataDirectory: URL) -> STExtensionInstance {
+        if let existing = instances[ext.id] { return existing }
+        let folder = dataDirectory.appendingPathComponent("extensions", isDirectory: true).appendingPathComponent(ext.installFolder, isDirectory: true)
+        let inst = STExtensionInstance(extensionId: ext.id, folderURL: folder, entryJS: ext.entryJS, hooks: ext.manifestHooks)
+        instances[ext.id] = inst
+        return inst
+    }
+
+    func reload(ext: ExtensionInfo, dataDirectory: URL) -> String? {
+        instances.removeValue(forKey: ext.id)
+        let inst = instance(for: ext, dataDirectory: dataDirectory)
+        return inst.errorMessage
+    }
+
+    func unload(_ id: String) { instances.removeValue(forKey: id) }
+    func unloadAll() { instances.removeAll() }
+
+    func dispatch(_ ext: ExtensionInfo, dataDirectory: URL, event: String, payload: [String: Any]) -> STExtensionDispatchResult {
+        let inst = instance(for: ext, dataDirectory: dataDirectory)
+        return inst.dispatch(event: event, payload: payload)
+    }
+}
+
+// MARK: - JS 兼容层与 ESM 预处理
+
+enum STExtensionJSRuntime {
+    /// SillyTavern 的 event_types 常量表（与 public/scripts/events.js 对齐）。
+    static let eventTypes: [String: String] = [
+        "CUSTOM_PROVIDER_REGISTRY_CHANGED": "custom_provider_registry_changed",
+        "CUSTOM_CONNECTION_CHANGED": "custom_connection_changed",
+        "APP_INITIALIZED": "app_initialized",
+        "APP_READY": "app_ready",
+        "EXTRAS_CONNECTED": "extras_connected",
+        "MESSAGE_SWIPED": "message_swiped",
+        "MESSAGE_SENT": "message_sent",
+        "MESSAGE_RECEIVED": "message_received",
+        "MESSAGE_EDITED": "message_edited",
+        "MESSAGE_DELETED": "message_deleted",
+        "MESSAGE_UPDATED": "message_updated",
+        "MESSAGE_FILE_EMBEDDED": "message_file_embedded",
+        "MESSAGE_REASONING_EDITED": "message_reasoning_edited",
+        "MESSAGE_REASONING_DELETED": "message_reasoning_deleted",
+        "MESSAGE_SWIPE_DELETED": "message_swipe_deleted",
+        "MORE_MESSAGES_LOADED": "more_messages_loaded",
+        "IMPERSONATE_READY": "impersonate_ready",
+        "CHAT_CHANGED": "chat_id_changed",
+        "CHAT_LOADED": "chatLoaded",
+        "GENERATION_AFTER_COMMANDS": "GENERATION_AFTER_COMMANDS",
+        "GENERATION_STARTED": "generation_started",
+        "GENERATION_STOPPED": "generation_stopped",
+        "GENERATION_ENDED": "generation_ended",
+        "SD_PROMPT_PROCESSING": "sd_prompt_processing",
+        "EXTENSIONS_FIRST_LOAD": "extensions_first_load",
+        "EXTENSION_SETTINGS_LOADED": "extension_settings_loaded",
+        "SETTINGS_LOADED": "settings_loaded",
+        "SETTINGS_UPDATED": "settings_updated",
+        "THEME_UPDATED": "theme_updated",
+        "GROUP_UPDATED": "group_updated",
+        "SETTINGS_LOADED_BEFORE": "settings_loaded_before",
+        "SETTINGS_LOADED_AFTER": "settings_loaded_after",
+        "CHATCOMPLETION_SOURCE_CHANGED": "chatcompletion_source_changed",
+        "CHATCOMPLETION_MODEL_CHANGED": "chatcompletion_model_changed",
+        "OAI_PRESET_CHANGED_BEFORE": "oai_preset_changed_before",
+        "OAI_PRESET_CHANGED_AFTER": "oai_preset_changed_after",
+        "OAI_PRESET_EXPORT_READY": "oai_preset_export_ready",
+        "OAI_PRESET_IMPORT_READY": "oai_preset_import_ready",
+        "OAI_PRESET_SAVED": "oai_preset_saved",
+        "WORLDINFO_SETTINGS_UPDATED": "worldinfo_settings_updated",
+        "WORLDINFO_UPDATED": "worldinfo_updated",
+        "CHARACTER_EDITOR_OPENED": "character_editor_opened",
+        "CHARACTER_EDITED": "character_edited",
+        "CHARACTER_PAGE_LOADED": "character_page_loaded",
+        "USER_MESSAGE_RENDERED": "user_message_rendered",
+        "CHARACTER_MESSAGE_RENDERED": "character_message_rendered",
+        "CHAT_DELETED": "chat_deleted",
+        "CHAT_CREATED": "chat_created",
+        "CHAT_RENAMED": "chat_renamed",
+        "GROUP_CHAT_DELETED": "group_chat_deleted",
+        "GROUP_CHAT_CREATED": "group_chat_created",
+        "GENERATE_BEFORE_COMBINE_PROMPTS": "generate_before_combine_prompts",
+        "GENERATE_AFTER_COMBINE_PROMPTS": "generate_after_combine_prompts",
+        "GENERATE_AFTER_DATA": "generate_after_data",
+        "GROUP_MEMBER_DRAFTED": "group_member_drafted",
+        "GROUP_WRAPPER_STARTED": "group_wrapper_started",
+        "GROUP_WRAPPER_FINISHED": "group_wrapper_finished",
+        "WORLD_INFO_ACTIVATED": "world_info_activated",
+        "TEXT_COMPLETION_SETTINGS_READY": "text_completion_settings_ready",
+        "CHAT_COMPLETION_SETTINGS_READY": "chat_completion_settings_ready",
+        "CHAT_COMPLETION_PROMPT_READY": "chat_completion_prompt_ready",
+        "CHARACTER_FIRST_MESSAGE_SELECTED": "character_first_message_selected",
+        "CHARACTER_DELETED": "characterDeleted",
+        "CHARACTER_DUPLICATED": "character_duplicated",
+        "CHARACTER_RENAMED": "character_renamed",
+        "CHARACTER_RENAMED_IN_PAST_CHAT": "character_renamed_in_past_chat",
+        "SMOOTH_STREAM_TOKEN_RECEIVED": "stream_token_received",
+        "STREAM_TOKEN_RECEIVED": "stream_token_received",
+        "STREAM_REASONING_DONE": "stream_reasoning_done",
+        "FILE_ATTACHMENT_DELETED": "file_attachment_deleted",
+        "WORLDINFO_FORCE_ACTIVATE": "worldinfo_force_activate",
+        "OPEN_CHARACTER_LIBRARY": "open_character_library",
+        "ONLINE_STATUS_CHANGED": "online_status_changed",
+        "IMAGE_SWIPED": "image_swiped",
+        "CONNECTION_PROFILE_LOADED": "connection_profile_loaded",
+        "CONNECTION_PROFILE_CREATED": "connection_profile_created",
+        "CONNECTION_PROFILE_DELETED": "connection_profile_deleted",
+        "CONNECTION_PROFILE_UPDATED": "connection_profile_updated",
+        "TOOL_CALLS_PERFORMED": "tool_calls_performed",
+        "TOOL_CALLS_RENDERED": "tool_calls_rendered",
+        "PRESET_CHANGED": "preset_changed",
+        "PRESET_DELETED": "preset_deleted",
+        "PRESET_RENAMED": "preset_renamed",
+        "PRESET_RENAMED_BEFORE": "preset_renamed_before",
+        "MAIN_API_CHANGED": "main_api_changed",
+        "WORLDINFO_ENTRIES_LOADED": "worldinfo_entries_loaded",
+        "WORLDINFO_SCAN_DONE": "worldinfo_scan_done",
+        "MEDIA_ATTACHMENT_DELETED": "media_attachment_deleted",
+        "PERSONA_CHANGED": "persona_changed",
+        "PERSONA_CREATED": "persona_created",
+        "PERSONA_UPDATED": "persona_updated",
+        "PERSONA_RENAMED": "persona_renamed",
+        "PERSONA_DELETED": "persona_deleted",
+        "TTS_JOB_STARTED": "tts_job_started",
+        "TTS_AUDIO_READY": "tts_audio_ready",
+        "TTS_JOB_COMPLETE": "tts_job_complete",
+        "EXPRESSION_UPDATED": "expression_updated",
+        "ITEMIZED_PROMPTS_LOADED": "itemized_prompts_loaded",
+        "ITEMIZED_PROMPTS_SAVED": "itemized_prompts_saved",
+        "ITEMIZED_PROMPTS_DELETED": "itemized_prompts_deleted",
+        "POPUP_OPENED": "popup_opened",
+        "POPUP_CLOSED": "popup_closed"
+    ]
+
+    /// 把 SillyTavern 常见的 ESM import/export 语法转换为可在单文件 JSCore 中执行的脚本。
+    static func preprocess(source: String) -> String {
+        let lines = source.components(separatedBy: .newlines)
+        var out: [String] = []
+        var exportNames: [String] = []
+        var pendingImport: String? = nil
+        let sideEffectRe = try? NSRegularExpression(pattern: #"^\s*import\s*['"][^'"]+['"]\s*;?\s*$"#)
+        let importRe = try? NSRegularExpression(pattern: #"^\s*import\s+(?:([A-Za-z_$][\w$]*)\s*,?\s*)?(?:\{([^}]*)\}|\*\s+as\s+([A-Za-z_$][\w$]*))?\s*from\s*['"]([^'"]+)['"]\s*;?\s*$"#)
+        let funcExportRe = try? NSRegularExpression(pattern: #"^(\s*)export\s+((?:async\s+)?function\s+([A-Za-z_$][\w$]*)[^\n]*)"#)
+        let classExportRe = try? NSRegularExpression(pattern: #"^(\s*)export\s+(class\s+([A-Za-z_$][\w$]*)[^\n]*)"#)
+        let varExportRe = try? NSRegularExpression(pattern: #"^(\s*)export\s+((?:const|let|var)\s+([A-Za-z_$][\w$]*)[^\n]*)"#)
+        let listExportRe = try? NSRegularExpression(pattern: #"^\s*export\s*\{([^}]*)\}\s*;?\s*$"#)
+
+        func nsRange(_ s: String) -> NSRange { NSRange(s.startIndex..<s.endIndex, in: s) }
+        func jsString(_ s: String) -> String {
+            if let data = try? JSONSerialization.data(withJSONObject: [s]), let str = String(data: data, encoding: .utf8) {
+                return String(str.dropFirst().dropLast())
+            }
+            return "\"\""
+        }
+        func emitImport(_ stmt: String) -> [String] {
+            if let re = sideEffectRe, re.firstMatch(in: stmt, range: nsRange(stmt)) != nil { return [] }
+            guard let re = importRe, let m = re.firstMatch(in: stmt, range: nsRange(stmt)) else { return [] }
+            let srcRange = Range(m.range(at: 4), in: stmt)
+            let src = srcRange.map { jsString(String(stmt[$0])) } ?? "\"\""
+            var result: [String] = []
+            if m.range(at: 1).location != NSNotFound, let r = Range(m.range(at: 1), in: stmt) {
+                let alias = String(stmt[r])
+                result.append("const \(alias) = globalThis.__stImport(\(src), \"default\");")
+            }
+            if m.range(at: 3).location != NSNotFound, let r = Range(m.range(at: 3), in: stmt) {
+                let alias = String(stmt[r])
+                result.append("const \(alias) = globalThis.__stModule(\(src));")
+            }
+            if m.range(at: 2).location != NSNotFound, let r = Range(m.range(at: 2), in: stmt) {
+                let named = String(stmt[r])
+                for part in named.split(separator: ",") {
+                    let pieces = part.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\n" }).map(String.init)
+                    guard let orig = pieces.first, !orig.isEmpty else { continue }
+                    let alias = (pieces.count >= 3 && pieces[1] == "as") ? pieces[2] : orig
+                    result.append("const \(alias) = globalThis.__stImport(\(src), \(jsString(orig)));")
+                }
+            }
+            return result
+        }
+
+        for raw in lines {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if let pending = pendingImport {
+                let combined = pending + " " + trimmed
+                if combined.contains("}") && combined.contains(" from ") || (importRe?.firstMatch(in: combined, range: nsRange(combined)) != nil) || (sideEffectRe?.firstMatch(in: combined, range: nsRange(combined)) != nil) {
+                    out.append(contentsOf: emitImport(combined))
+                    pendingImport = nil
+                } else {
+                    pendingImport = combined
+                }
+                continue
+            }
+            if trimmed.hasPrefix("import ") || trimmed.hasPrefix("import{") || trimmed.hasPrefix("import\"") || trimmed.hasPrefix("import'") {
+                let isSideEffect = (sideEffectRe?.firstMatch(in: trimmed, range: nsRange(trimmed)) != nil)
+                let isComplete = (importRe?.firstMatch(in: trimmed, range: nsRange(trimmed)) != nil)
+                if isSideEffect { continue }
+                if isComplete {
+                    out.append(contentsOf: emitImport(trimmed))
+                } else {
+                    pendingImport = trimmed
+                }
+                continue
+            }
+            if let re = funcExportRe, let m = re.firstMatch(in: raw, range: nsRange(raw)),
+               let indentR = Range(m.range(at: 1), in: raw), let bodyR = Range(m.range(at: 2), in: raw),
+               let nameR = Range(m.range(at: 3), in: raw) {
+                exportNames.append(String(raw[nameR]))
+                out.append(String(raw[indentR]) + String(raw[bodyR]))
+                continue
+            }
+            if let re = classExportRe, let m = re.firstMatch(in: raw, range: nsRange(raw)),
+               let indentR = Range(m.range(at: 1), in: raw), let bodyR = Range(m.range(at: 2), in: raw),
+               let nameR = Range(m.range(at: 3), in: raw) {
+                exportNames.append(String(raw[nameR]))
+                out.append(String(raw[indentR]) + String(raw[bodyR]))
+                continue
+            }
+            if let re = varExportRe, let m = re.firstMatch(in: raw, range: nsRange(raw)),
+               let indentR = Range(m.range(at: 1), in: raw), let bodyR = Range(m.range(at: 2), in: raw),
+               let nameR = Range(m.range(at: 3), in: raw) {
+                exportNames.append(String(raw[nameR]))
+                out.append(String(raw[indentR]) + String(raw[bodyR]))
+                continue
+            }
+            if let re = listExportRe, let m = re.firstMatch(in: raw, range: nsRange(raw)),
+               let listR = Range(m.range(at: 1), in: raw) {
+                for part in String(raw[listR]).split(separator: ",") {
+                    let pieces = part.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+                    guard let orig = pieces.first, !orig.isEmpty else { continue }
+                    let alias = (pieces.count >= 3 && pieces[1] == "as") ? pieces[2] : orig
+                    out.append("globalThis.__stExports[\(jsString(alias))] = \(orig);")
+                }
+                continue
+            }
+            if let r = raw.range(of: #"^\s*export\s+default\s+"#, options: .regularExpression) {
+                let rest = String(raw[r.upperBound...])
+                let indent = String(raw[..<r.lowerBound])
+                let classRe = try? NSRegularExpression(pattern: #"^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)"#)
+                if let re = classRe, let m = re.firstMatch(in: rest, range: nsRange(rest)), let nr = Range(m.range(at: 1), in: rest) {
+                    exportNames.append(String(rest[nr]))
+                    out.append(indent + rest)
+                } else {
+                    out.append(indent + "globalThis.__stExports[\"default\"] = (" + rest + ");")
+                }
+                continue
+            }
+            if trimmed.hasPrefix("export ") && !trimmed.contains("=") {
+                out.append(raw.replacingOccurrences(of: "export ", with: "", options: .regularExpression))
+                continue
+            }
+            out.append(raw)
+        }
+        if let pending = pendingImport {
+            out.append("// 未解析的导入：\(pending)")
+        }
+        for name in exportNames {
+            out.append("globalThis.__stExports[\(jsString(name))] = \(name);")
+        }
+        return out.joined(separator: "\n")
+    }
+
+    static let bootstrap: String = #"""
+    (function(global) {
+      if (global.__stEnvReady) return;
+      global.__stEnvReady = true;
+      const logs = [];
+      const listeners = {};
+      const injected = {};
+      const extensionSettings = {};
+      const settings = { power_user: {}, world_info: {}, extension_settings: extensionSettings, user_avatar: 'user' };
+      const noop = function() {};
+      const capture = function(kind, args) {
+        try {
+          const text = Array.prototype.slice.call(args || []).map(function(x) {
+            if (typeof x === 'string') return x;
+            try { return JSON.stringify(x); } catch (e) { return String(x); }
+          }).join(' ');
+          logs.push((kind ? kind + ': ' : '') + text);
+          if (logs.length > 40) logs.shift();
+        } catch (e) {}
+      };
+      function makeChain() {
+        const target = function() { return chain; };
+        const chain = new Proxy(target, {
+          get(t, p) {
+            if (p === Symbol.toPrimitive) return function() { return ''; };
+            if (p === Symbol.iterator) return function*() {};
+            if (p === 'then' || p === 'catch' || p === 'finally') return undefined;
+            if (p === 'length') return 0;
+            if (p === 'value' || p === 'textContent' || p === 'innerHTML' || p === 'id') return '';
+            if (p === 'checked' || p === 'disabled' || p === 'hidden') return false;
+            return chain;
+          },
+          apply() { return chain; },
+          set() { return true; }
+        });
+        return chain;
+      }
+      const chain = makeChain();
+      const storageData = {};
+      function makeStorage() {
+        return {
+          getItem: function(k) { return Object.prototype.hasOwnProperty.call(storageData, k) ? storageData[k] : null; },
+          setItem: function(k, v) { storageData[String(k)] = String(v); },
+          removeItem: function(k) { delete storageData[String(k)]; },
+          clear: function() { for (const k in storageData) delete storageData[k]; },
+          key: function(i) { return Object.keys(storageData)[i] || null; },
+          get length() { return Object.keys(storageData).length; }
+        };
+      }
+      const eventSource = {
+        on: function(e, f) { if (typeof f === 'function') { (listeners[e] = listeners[e] || []).push(f); } return f; },
+        once: function(e, f) { const w = function() { eventSource.removeListener(e, w); return f.apply(null, arguments); }; return eventSource.on(e, w); },
+        removeListener: function(e, f) { if (!listeners[e]) return; listeners[e] = listeners[e].filter(function(h) { return h !== f; }); },
+        off: function(e, f) { return eventSource.removeListener(e, f); },
+        emit: function(e) {
+          const args = Array.prototype.slice.call(arguments, 1);
+          (listeners[e] || []).slice().forEach(function(h) {
+            try { const r = h.apply(null, args); if (r && typeof r.then === 'function') r.catch(function(err) { logs.push(String(err)); }); }
+            catch (err) { logs.push((err && err.message) ? err.message : String(err)); }
+          });
+        },
+        listenerCount: function(e) { return (listeners[e] || []).length; }
+      };
+      const contextObj = {
+        chat: [], characters: [], groups: [], groupId: null, characterId: 0,
+        name1: 'User', name2: 'Character', userName: 'User', characterName: 'Character',
+        chatId: 'atelier', chat_metadata: {}, extensionSettings: extensionSettings,
+        extension_settings: extensionSettings, extension_prompts: {},
+        eventSource: eventSource, event_types: {}, settings: settings,
+        powerUserSettings: settings.power_user, world_info: {}, worldInfo: {},
+        max_context: 4096, maxContext: 4096, main_api: 'openai', online_status: 'no_connection',
+        menu_type: 'chat', isGenerating: false, streamingProcessor: null,
+        saveSettingsDebounced: noop, saveSettings: noop, saveMetadata: noop, saveMetadataDebounced: noop,
+        saveChatDebounced: noop, saveChatConditional: function() { return Promise.resolve(); },
+        substituteParams: function(s) {
+          return String(s == null ? '' : s)
+            .replace(/\{\{char\}\}/gi, contextObj.name2)
+            .replace(/\{\{user\}\}/gi, contextObj.name1);
+        },
+        substituteParamsExtended: function(s) { return contextObj.substituteParams(s); },
+        setExtensionPrompt: function(key, value, position, depth, scan, role) {
+          const k = String(key);
+          const rawValue = String(value == null ? '' : value);
+          const v = rawValue ? contextObj.substituteParams(rawValue) : '';
+          if (!v) { delete injected[k]; } else { injected[k] = v; }
+          contextObj.extension_prompts[k] = { value: v, position: position, depth: depth, scan: scan, role: role };
+        },
+        getExtensionPrompt: function(key) { return injected[String(key)] || ''; },
+        getRequestHeaders: function() { return { 'Content-Type': 'application/json' }; },
+        callPopup: function() { return Promise.resolve(1); },
+        callGenericPopup: function() { return Promise.resolve(1); },
+        registerSlashCommand: noop, unregisterSlashCommand: noop,
+        generateQuietPrompt: function() { return Promise.resolve(''); },
+        generateRaw: function() { return Promise.resolve(''); },
+        sendSystemMessage: noop, sendMessageAsUser: noop,
+        reloadCurrentChat: noop, sendChatInput: noop,
+        getCharacters: function() { return contextObj.characters; },
+        getCurrentChatId: function() { return contextObj.chatId; },
+        getCharacterCardFields: function() { return { description: '', personality: '', scenario: '' }; },
+        updateMessageBlock: noop, addOneMessage: noop, printMessages: noop,
+        saveReply: noop, deleteLastMessage: noop, clearChat: noop,
+        showSwipeButtons: noop, hideSwipeButtons: noop
+      };
+      function getContext() { return contextObj; }
+      const SillyTavern = { getContext: getContext, getContextSafe: getContext };
+      const dom = {
+        querySelector: function() { return chain; }, querySelectorAll: function() { return []; },
+        getElementById: function() { return chain; }, createElement: function() { return chain; },
+        createTextNode: function() { return chain; }, createDocumentFragment: function() { return chain; },
+        addEventListener: noop, removeEventListener: noop, readyState: 'complete',
+        body: chain, head: chain, documentElement: chain, execCommand: function() { return true; },
+        getElementsByTagName: function() { return []; }, getElementsByClassName: function() { return []; },
+        getElementsByName: function() { return []; }
+      };
+      const win = {
+        document: dom, location: { href: 'about:blank', origin: '', pathname: '/', search: '', hash: '' },
+        addEventListener: noop, removeEventListener: noop, innerWidth: 1280, innerHeight: 800,
+        navigator: { userAgent: 'Fablewick/ST-compat' },
+        setTimeout: function(fn) { try { if (typeof fn === 'function') fn(); } catch (e) { logs.push(String(e)); } return 1; },
+        clearTimeout: noop, setInterval: function() { return 1; }, clearInterval: noop,
+        requestAnimationFrame: function(fn) { try { if (typeof fn === 'function') fn(Date.now()); } catch (e) {} return 1; },
+        cancelAnimationFrame: noop, getComputedStyle: function() { return chain; },
+        localStorage: makeStorage(), sessionStorage: makeStorage()
+      };
+      win.window = win;
+      dom.defaultView = win;
+      global.window = win;
+      global.document = dom;
+      global.location = win.location;
+      global.navigator = win.navigator;
+      global.localStorage = win.localStorage;
+      global.sessionStorage = win.sessionStorage;
+      global.addEventListener = noop;
+      global.removeEventListener = noop;
+      global.setTimeout = win.setTimeout;
+      global.clearTimeout = noop;
+      global.setInterval = win.setInterval;
+      global.clearInterval = noop;
+      global.requestAnimationFrame = win.requestAnimationFrame;
+      global.cancelAnimationFrame = noop;
+      global.getComputedStyle = win.getComputedStyle;
+      global.console = { log: function(){ capture('log', arguments); }, info: function(){ capture('info', arguments); }, warn: function(){ capture('warn', arguments); }, error: function(){ capture('error', arguments); }, debug: noop };
+      global.toastr = { info: noop, success: noop, warning: noop, error: noop, clear: noop, remove: noop };
+      global.notyf = function() { return { success: noop, error: noop, info: noop, warning: noop, dismissAll: noop }; };
+      global.DOMPurify = { sanitize: function(x) { return x; } };
+      global.structuredClone = function(x) { try { return JSON.parse(JSON.stringify(x)); } catch (e) { return x; } };
+      global.fetch = function() { return Promise.reject(new Error('Fablewick 扩展兼容层未启用网络请求')); };
+      global.XMLHttpRequest = function() { this.open = noop; this.send = noop; this.setRequestHeader = noop; this.addEventListener = noop; };
+      global.SillyTavern = SillyTavern;
+      global.getContext = getContext;
+      global.eventSource = eventSource;
+      global.extension_settings = extensionSettings;
+      global.extensionSettings = extensionSettings;
+      global.settings = settings;
+      global.saveSettingsDebounced = noop;
+      global.saveMetadata = noop;
+      global.saveMetadataDebounced = noop;
+      global.saveChatDebounced = noop;
+      global.saveChatConditional = contextObj.saveChatConditional;
+      global.substituteParams = contextObj.substituteParams;
+      global.substituteParamsExtended = contextObj.substituteParamsExtended;
+      global.setExtensionPrompt = contextObj.setExtensionPrompt;
+      global.getExtensionPrompt = contextObj.getExtensionPrompt;
+      global.getRequestHeaders = contextObj.getRequestHeaders;
+      global.callPopup = contextObj.callPopup;
+      global.callGenericPopup = contextObj.callGenericPopup;
+      global.registerSlashCommand = noop;
+      global.doExtrasFetch = function() { return Promise.reject(new Error('Extras 未连接')); };
+      global.renderTemplate = function() { return Promise.resolve(''); };
+      global.renderTemplateAsync = function() { return Promise.resolve(''); };
+      global.delay = function() { return Promise.resolve(); };
+      global.isAdmin = function() { return false; };
+      global.t = function(s) { return s; };
+      global.__stExports = {};
+      const jQuery = function(sel) {
+        if (typeof sel === 'function') { try { sel(); } catch (e) { logs.push(String(e)); } }
+        return chain;
+      };
+      jQuery.fn = {};
+      jQuery.extend = function(target) {
+        target = target || {};
+        for (let i = 1; i < arguments.length; i++) {
+          const src = arguments[i] || {};
+          for (const k in src) { if (Object.prototype.hasOwnProperty.call(src, k)) target[k] = src[k]; }
+        }
+        return target;
+      };
+      jQuery.each = function(arr, cb) {
+        if (Array.isArray(arr)) { arr.forEach(function(v, i) { cb(i, v); }); }
+        else if (arr) { Object.keys(arr).forEach(function(k) { cb(k, arr[k]); }); }
+        return arr;
+      };
+      jQuery.map = function(arr, cb) { return Array.isArray(arr) ? arr.map(function(v, i) { return cb(v, i); }) : []; };
+      global.$ = global.jQuery = jQuery;
+      global.__stModule = function(src) {
+        return new Proxy({}, {
+          get: function(t, p) {
+            if (p === 'default') return global;
+            if (p === 'then' || p === Symbol.toPrimitive) return undefined;
+            if (Object.prototype.hasOwnProperty.call(global, p)) return global[p];
+            return chain;
+          }
+        });
+      };
+      global.__stImport = function(src, name) {
+        if (name === 'default') return global.__stModule(src).default;
+        if (name === 'event_types') return global.event_types;
+        if (name === 'eventSource') return eventSource;
+        if (name === 'extension_settings') return extensionSettings;
+        if (name === 'SillyTavern') return SillyTavern;
+        if (name === 'getContext') return getContext;
+        if (name === 'saveSettingsDebounced') return noop;
+        if (name === 'saveSettings') return noop;
+        if (name === 'substituteParams') return contextObj.substituteParams;
+        if (name === 'setExtensionPrompt') return contextObj.setExtensionPrompt;
+        if (Object.prototype.hasOwnProperty.call(global, name)) return global[name];
+        return chain;
+      };
+      global.__stSetEvents = function(obj) {
+        if (typeof obj === 'string') { try { obj = JSON.parse(obj); } catch (e) { obj = {}; } }
+        global.event_types = obj || {};
+        contextObj.event_types = global.event_types;
+      };
+      global.__stRunHook = function(name) {
+        try {
+          const fn = global.__stExports && global.__stExports[name];
+          if (typeof fn === 'function') {
+            const r = fn();
+            if (r && typeof r.then === 'function') { r.catch(function(e) { logs.push('hook ' + name + ': ' + String(e)); }); }
+          }
+          return JSON.stringify({ ok: true });
+        } catch (e) {
+          return JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) });
+        }
+      };
+      global.__stDispatch = function(event, payloadJSON) {
+        const payload = JSON.parse(payloadJSON || '{}');
+        if (payload.chat) contextObj.chat = payload.chat;
+        if (payload.characters) contextObj.characters = payload.characters;
+        if (payload.characterName !== undefined) { contextObj.name2 = payload.characterName; contextObj.characterName = payload.characterName; }
+        if (payload.userName !== undefined) { contextObj.name1 = payload.userName; contextObj.userName = payload.userName; }
+        if (payload.characterId !== undefined) contextObj.characterId = payload.characterId;
+        if (payload.maxContext) { contextObj.max_context = payload.maxContext; contextObj.maxContext = payload.maxContext; }
+        if (payload.chatId) contextObj.chatId = payload.chatId;
+        if (event === 'generation_started' || event === 'generate_before_combine_prompts') {
+          for (const k in injected) delete injected[k];
+        }
+        let resultText = payload.text;
+        let args = Array.isArray(payload.args) ? payload.args : [];
+        if (event === 'message_received' || event === 'character_message_rendered') {
+          args = [Math.max(0, contextObj.chat.length - 1), payload.messageType || 'normal'];
+        } else if (event === 'message_sent' || event === 'user_message_rendered') {
+          args = [Math.max(0, contextObj.chat.length - 1)];
+        } else if (event === 'generation_started') {
+          args = [payload.generationType || 'normal', { automatic_trigger: false, dryRun: false }, false];
+        } else if (event === 'generation_ended') {
+          args = [contextObj.chat.length];
+        } else if (event === 'chat_id_changed' || event === 'chat_changed') {
+          args = [contextObj.chatId];
+        }
+        (listeners[event] || []).slice().forEach(function(fn) {
+          try {
+            const ret = fn.apply(null, args);
+            if (typeof ret === 'string' && ret.length) resultText = ret;
+            if (ret && typeof ret.then === 'function') ret.catch(function(e) { logs.push(String(e)); });
+          } catch (e) { logs.push(String(e && e.message ? e.message : e)); }
+        });
+        if ((event === 'message_received' || event === 'message_sent' || event === 'generation_ended') && Array.isArray(contextObj.chat) && contextObj.chat.length) {
+          const last = contextObj.chat[contextObj.chat.length - 1];
+          if (last && typeof last.mes === 'string' && last.mes !== payload.originalLastMessage) resultText = last.mes;
+        }
+        return JSON.stringify({
+          text: resultText === undefined ? null : resultText,
+          prompts: Object.keys(injected).map(function(k) { return injected[k]; }),
+          logs: logs.slice(-10)
+        });
+      };
+    })(typeof globalThis !== 'undefined' ? globalThis : this);
+    """#
+}
+
+// MARK: - Store 集成：导入、重载与生命周期
+
+extension Store {
+    func stExtensionsDirectory() -> URL {
+        dataDirectory.appendingPathComponent("extensions", isDirectory: true)
+    }
+
+    @discardableResult
+    func importSillyTavernExtension(from url: URL) -> Bool {
+        do {
+            let info = try STExtensionInstaller.install(from: url, dataDirectory: dataDirectory)
+            let err = STExtensionRuntime.shared.reload(ext: info, dataDirectory: dataDirectory)
+            if let idx = extensions.firstIndex(where: { $0.id == info.id }) { extensions[idx] = info } else { extensions.append(info) }
+            if let err {
+                extensionErrors[info.id] = err
+                extensionRuntimeNotice = "已导入酒馆扩展「\(info.name)」，但脚本兼容加载失败：\(err)"
+            } else {
+                extensionErrors.removeValue(forKey: info.id)
+                extensionRuntimeNotice = "已导入酒馆扩展「\(info.name)」（SillyTavern manifest.json 兼容），脚本已加载。"
+            }
+            _ = persistLibrary()
+            return true
+        } catch {
+            extensionRuntimeNotice = "导入酒馆扩展失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func reloadExtensionRuntime(_ id: String) {
+        guard let ext = extensions.first(where: { $0.id == id }) else { return }
+        if ext.isSillyTavern {
+            if let err = STExtensionRuntime.shared.reload(ext: ext, dataDirectory: dataDirectory) {
+                extensionErrors[id] = err
+                extensionRuntimeNotice = "扩展「\(ext.name)」脚本加载失败：\(err)"
+            } else {
+                extensionErrors.removeValue(forKey: id)
+                extensionRuntimeNotice = "已重新加载扩展「\(ext.name)」的脚本。"
+            }
+        } else {
+            extensionRuntimeNotice = "已重新载入扩展「\(ext.name)」。"
+        }
+    }
+
+    /// 扫描 data/extensions/*/manifest.json，将未登记的 SillyTavern 扩展补进库中。
+    @discardableResult
+    func scanSillyTavernExtensionsOnDisk() -> Int {
+        let fm = FileManager.default
+        let root = stExtensionsDirectory()
+        guard let dirs = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { return 0 }
+        var added = 0
+        for dir in dirs {
+            let isDir = (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            guard isDir, fm.fileExists(atPath: dir.appendingPathComponent("manifest.json").path) else { continue }
+            let folder = dir.lastPathComponent
+            let id = "st-\(STExtensionInstaller.sanitizeFolderName(folder).lowercased())"
+            if extensions.contains(where: { $0.id == id || $0.installFolder == folder }) { continue }
+            do {
+                let manifest = try STExtensionInstaller.readManifest(root: dir)
+                let info = ExtensionInfo(
+                    id: id,
+                    name: manifest.displayName.isEmpty ? folder : manifest.displayName,
+                    description: "SillyTavern 扩展（磁盘扫描）",
+                    prompt: "", script: "", permissions: ["sillytavern-compat"], worldEntries: [], enabled: true,
+                    source: "sillytavern", version: manifest.version, author: manifest.author, homePage: manifest.homePage,
+                    installFolder: folder, entryJS: manifest.js, entryCSS: manifest.css, loadingOrder: manifest.loadingOrder,
+                    manifestHooks: manifest.hooks, stRequires: manifest.requiresList, stOptional: manifest.optionalList, stDependencies: manifest.dependencies
+                )
+                extensions.append(info)
+                added += 1
+            } catch {
+                continue
+            }
+        }
+        if added > 0 { _ = persistLibrary() }
+        return added
+    }
+}

@@ -98,7 +98,7 @@ struct PromptSettingsPane: View {
                         .foregroundStyle(.tertiary)
                     Text("还没有提示词预设")
                         .font(.callout.weight(.medium))
-                    Button("新建预设") { createPreset() }.lmButton(.primary, size: .small)
+                    Button("自主设定预设") { createCustomPreset() }.lmButton(.primary, size: .small)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -135,13 +135,21 @@ struct PromptSettingsPane: View {
 
     // MARK: 左侧预设列表
 
+    private var builtInPresets: [PresetInfo] {
+        store.presets.filter { BuiltInPromptPreset.isBuiltIn($0.id) }
+    }
+
+    private var customPresets: [PresetInfo] {
+        store.presets.filter { !BuiltInPromptPreset.isBuiltIn($0.id) }
+    }
+
     private func sidebar(selected: PresetInfo?) -> some View {
         VStack(spacing: 0) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("提示词预设")
                         .font(.system(size: 14, weight: .semibold))
-                    Text("酒馆 / dsh-tavern 顺序块")
+                    Text("内置酒馆风格预设 · 可自主设定")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -158,47 +166,15 @@ struct PromptSettingsPane: View {
             .padding(.bottom, 10)
 
             ScrollView {
-                LazyVStack(spacing: 6) {
-                    ForEach(store.presets) { p in
-                        let isSelected = p.id == selected?.id
-                        let isActive = p.id == store.activePresetId
-                        Button {
-                            selectedPresetId = p.id
-                        } label: {
-                            HStack(alignment: .top, spacing: 9) {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Brand.accent.opacity(isSelected ? 0.18 : 0.09))
-                                    Image(systemName: p.prompts.isEmpty ? "text.alignleft" : "list.number")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(Brand.accent)
-                                }
-                                .frame(width: 28, height: 28)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 5) {
-                                        Text(p.name)
-                                            .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
-                                            .lineLimit(1)
-                                        if isActive { SettingsTag(text: "当前", color: Brand.accent) }
-                                        Spacer(minLength: 0)
-                                    }
-                                    Text(p.prompts.isEmpty ? "沿用内置装配 · 无自定义块" : "\(p.prompts.filter { $0.enabled }.count)/\(p.prompts.count) 块启用 · 世界书 \(p.worldEntries.count)")
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                            }
-                            .padding(9)
-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(isSelected ? Brand.accent.opacity(0.12) : Color.clear))
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(isSelected ? Brand.accent.opacity(0.35) : Color.primary.opacity(0.055), lineWidth: 1))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .contextMenu {
-                            if !isActive { Button("设为当前预设") { store.setActivePreset(p.id); notice = "已切换当前预设：\(p.name)"; noticeIsError = false } }
-                            Button("导出预设…") { exportPreset(p) }
-                            Divider()
-                            Button("删除预设…", role: .destructive) { pendingDelete = p }.disabled(store.presets.count <= 1)
-                        }
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    if !builtInPresets.isEmpty {
+                        sidebarSectionCaption("内置预设", count: builtInPresets.count, showRestore: true)
+                        ForEach(builtInPresets) { p in sidebarPresetButton(p, selected: selected) }
+                    }
+                    if !customPresets.isEmpty {
+                        sidebarSectionCaption("我的预设", count: customPresets.count)
+                            .padding(.top, builtInPresets.isEmpty ? 0 : 6)
+                        ForEach(customPresets) { p in sidebarPresetButton(p, selected: selected) }
                     }
                 }
                 .padding(.horizontal, 9)
@@ -208,12 +184,13 @@ struct PromptSettingsPane: View {
             Divider()
             VStack(spacing: 6) {
                 Button {
-                    createPreset()
+                    createCustomPreset()
                 } label: {
-                    Label("新建预设", systemImage: "plus")
+                    Label("自主设定预设", systemImage: "plus")
                         .frame(maxWidth: .infinity)
                 }
                 .lmButton(.primary, size: .small)
+                .help("新建空白自定义预设，可自由编写系统提示词、采样参数与提示词块")
                 Button {
                     importPreset()
                 } label: {
@@ -228,6 +205,86 @@ struct PromptSettingsPane: View {
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.34))
     }
 
+    private func sidebarSectionCaption(_ title: String, count: Int, showRestore: Bool = false) -> some View {
+        HStack(spacing: 5) {
+            Text(title)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Text("\(count)")
+                .font(.system(size: 9.5).monospacedDigit())
+                .foregroundStyle(.tertiary)
+            Spacer()
+            if showRestore {
+                Button {
+                    let added = store.restoreMissingBuiltInPresets()
+                    notice = added > 0 ? "已补齐 \(added) 个内置预设。" : "内置预设均已存在。"
+                    noticeIsError = false
+                } label: {
+                    Label("补齐", systemImage: "arrow.counterclockwise")
+                        .font(.system(size: 9.5))
+                }
+                .lmButton(.ghost, size: .mini)
+                .help("补齐被删除的内置预设（不覆盖已修改的内置预设）")
+            }
+        }
+        .padding(.horizontal, 3)
+        .padding(.top, 2)
+    }
+
+    private func sidebarPresetButton(_ p: PresetInfo, selected: PresetInfo?) -> some View {
+        let isSelected = p.id == selected?.id
+        let isActive = p.id == store.activePresetId
+        let builtIn = BuiltInPromptPreset.template(for: p.id)
+        return Button {
+            selectedPresetId = p.id
+        } label: {
+            HStack(alignment: .top, spacing: 9) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Brand.accent.opacity(isSelected ? 0.18 : 0.09))
+                    Image(systemName: builtIn?.icon ?? (p.prompts.isEmpty ? "text.alignleft" : "list.number"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Brand.accent)
+                }
+                .frame(width: 28, height: 28)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 4) {
+                        Text(p.name)
+                            .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                        if isActive { SettingsTag(text: "当前", color: Brand.accent) }
+                        Spacer(minLength: 0)
+                    }
+                    if let builtIn {
+                        Text(builtIn.tagline)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Text(p.prompts.isEmpty ? "沿用内置装配 · 无自定义块" : "\(p.prompts.filter { $0.enabled }.count)/\(p.prompts.count) 块启用 · 世界书 \(p.worldEntries.count)")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .padding(9)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(isSelected ? Brand.accent.opacity(0.12) : Color.clear))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(isSelected ? Brand.accent.opacity(0.35) : Color.primary.opacity(0.055), lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            if !isActive { Button("设为当前预设") { store.setActivePreset(p.id); notice = "已切换当前预设：\(p.name)"; noticeIsError = false } }
+            Button("复制为自定义预设") { duplicateToCustom(p) }
+            if BuiltInPromptPreset.isBuiltIn(p.id) {
+                Button("恢复默认内容") { restoreBuiltIn(p) }
+            }
+            Button("导出预设…") { exportPreset(p) }
+            Divider()
+            Button("删除预设…", role: .destructive) { pendingDelete = p }.disabled(store.presets.count <= 1)
+        }
+    }
+
     // MARK: 右侧预设编辑
 
     private func detailPane(_ preset: PresetInfo) -> some View {
@@ -237,7 +294,11 @@ struct PromptSettingsPane: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if let notice { SettingsNotice(text: notice, isError: noticeIsError) }
-                    styleCard
+                    if let template = BuiltInPromptPreset.template(for: preset.id) {
+                        builtInInfoCard(template, preset: preset)
+                    } else {
+                        styleCard
+                    }
                     samplingCard(preset)
                     promptBlocksCard(preset)
                     footnoteCard
@@ -260,6 +321,7 @@ struct PromptSettingsPane: View {
                     Text(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未命名预设" : draftName)
                         .font(.system(size: 17, weight: .semibold))
                         .lineLimit(1)
+                    if BuiltInPromptPreset.isBuiltIn(preset.id) { SettingsTag(text: "内置预设", color: .secondary) }
                     if preset.id == store.activePresetId { SettingsTag(text: "当前预设", color: Brand.accent) }
                 }
                 Text("\(preset.prompts.count) 个提示词块 · 预设世界书 \(preset.worldEntries.count) 条")
@@ -290,6 +352,65 @@ struct PromptSettingsPane: View {
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 13)
+    }
+
+    // MARK: 内置预设说明
+
+    private func builtInInfoCard(_ template: BuiltInPromptPreset, preset: PresetInfo) -> some View {
+        SettingsCard("内置预设 · \(template.name)", subtitle: template.tagline, icon: template.icon) {
+            VStack(alignment: .leading, spacing: 9) {
+                Text(template.inspiration)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    SettingsTag(text: "参考 SillyTavern", color: Brand.accent)
+                    SettingsTag(text: "\(preset.prompts.filter { $0.enabled }.count) 个提示词块", color: .secondary)
+                    SettingsTag(text: "温度 \(String(format: "%.2f", preset.temperature))", color: .secondary)
+                    SettingsTag(text: "Top P \(String(format: "%.2f", preset.topP))", color: .secondary)
+                    Spacer(minLength: 0)
+                }
+                HStack(spacing: 8) {
+                    Button {
+                        duplicateToCustom(preset)
+                    } label: {
+                        Label("复制为自定义预设", systemImage: "plus.square.on.square")
+                    }
+                    .lmButton(.secondary, size: .small)
+                    Button {
+                        restoreBuiltIn(preset)
+                    } label: {
+                        Label("恢复默认内容", systemImage: "arrow.counterclockwise")
+                    }
+                    .lmButton(.ghost, size: .small)
+                    Spacer()
+                    Text("可直接使用，也可编辑后保存；复制为自定义后还能套用下方风格微调。")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+
+    private func duplicateToCustom(_ p: PresetInfo) {
+        guard let copy = store.duplicatePresetAsCustom(p.id) else { return }
+        selectedPresetId = copy.id
+        loadDraft(copy)
+        notice = "已复制为自定义预设「\(copy.name)」，现在可自由编辑。"
+        noticeIsError = false
+    }
+
+    private func restoreBuiltIn(_ p: PresetInfo) {
+        guard let template = BuiltInPromptPreset.template(for: p.id) else { return }
+        if store.restoreBuiltInPreset(p.id) {
+            if let updated = store.presets.first(where: { $0.id == p.id }) { loadDraft(updated) }
+            notice = "已恢复内置预设「\(template.name)」的默认内容。"
+            noticeIsError = false
+        } else {
+            notice = "恢复内置预设失败。"
+            noticeIsError = true
+        }
     }
 
     // MARK: 风格模板选择
@@ -698,7 +819,7 @@ struct PromptSettingsPane: View {
             p.usePresetSampling = draftUseSampling
             p.contextBudgetRatio = draftBudgetRatio
         }
-        if ok, draftInjectStyleBlock, let style = PromptStyleTemplate.all.first(where: { $0.systemPrompt == draftSystemPrompt }) {
+        if ok, !BuiltInPromptPreset.isBuiltIn(preset.id), draftInjectStyleBlock, let style = PromptStyleTemplate.all.first(where: { $0.systemPrompt == draftSystemPrompt }) {
             _ = store.seedStandardPromptBlocks(presetId: preset.id)
             upsertStyleBlock(presetId: preset.id, style: style)
         }
@@ -724,20 +845,12 @@ struct PromptSettingsPane: View {
         }
     }
 
-    private func createPreset() {
-        let style = PromptStyleTemplate.all.first!
-        let p = store.addPreset(name: "新预设 \(store.presets.count + 1)", systemPrompt: style.systemPrompt)
-        _ = store.updatePreset(p.id) { preset in
-            preset.temperature = style.temperature
-            preset.topP = style.topP
-            preset.authorNote = style.authorNote
-            preset.usePresetSampling = true
-            preset.contextBudgetRatio = 0.35
-        }
-        upsertStyleBlock(presetId: p.id, style: style)
+    private func createCustomPreset() {
+        let p = store.createCustomPromptPreset()
         selectedPresetId = p.id
-        if let updated = store.presets.first(where: { $0.id == p.id }) { loadDraft(updated) }
-        notice = "已新建预设并套用「\(style.name)」风格，可在上方切换其他风格后保存。"; noticeIsError = false
+        loadDraft(p)
+        notice = "已新建自主设定预设「\(p.name)」：包含标准提示词顺序块，系统提示词、作者注、采样参数与提示词块均可自由修改。"
+        noticeIsError = false
     }
 
     private func deletePreset(_ p: PresetInfo) {

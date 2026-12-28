@@ -17,11 +17,14 @@ struct NativeSettingsRootView: View {
         ("AI 与叙事", [
             SettingsNavItem(id: "model", title: "模型与 API", icon: "cpu"),
             SettingsNavItem(id: "prompts", title: "提示词预设", icon: "text.alignleft"),
-            SettingsNavItem(id: "memory", title: "世界书与记忆", icon: "book.closed.fill")
+            SettingsNavItem(id: "memory", title: "世界书与记忆", icon: "book.closed.fill"),
+            SettingsNavItem(id: "groups", title: "群聊", icon: "person.3.fill")
         ]),
         ("体验", [
             SettingsNavItem(id: "appearance", title: "外观与阅读", icon: "paintbrush.fill"),
-            SettingsNavItem(id: "extras", title: "扩展与语音", icon: "puzzlepiece.extension.fill")
+            SettingsNavItem(id: "tts", title: "语音朗读", icon: "speaker.wave.2.fill"),
+            SettingsNavItem(id: "extensions", title: "扩展系统", icon: "puzzlepiece.extension.fill"),
+            SettingsNavItem(id: "regex", title: "正则文本", icon: "curlybraces")
         ]),
         ("本机", [
             SettingsNavItem(id: "data", title: "数据与备份", icon: "externaldrive.fill")
@@ -37,7 +40,10 @@ struct NativeSettingsRootView: View {
                 case "prompts": PromptSettingsPane()
                 case "memory": LoreSettingsPane()
                 case "appearance": AppearanceSettingsPane()
-                case "extras": ExtrasSettingsPane()
+                case "groups": GroupChatSettingsPane()
+                case "tts": TTSSettingsPane()
+                case "extensions", "extras": ExtensionSettingsPane()
+                case "regex": RegexSettingsPane()
                 case "data": DataSettingsPane()
                 default: ModelSettingsPane()
                 }
