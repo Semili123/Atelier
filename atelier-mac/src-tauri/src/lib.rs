@@ -9,6 +9,7 @@ use std::time::Duration;
 use tauri::{Emitter, Manager};
 use tokio::sync::oneshot;
 
+mod native_mac;
 mod storage;
 mod vectors;
 
@@ -1665,6 +1666,7 @@ fn extract_full_reasoning(protocol: &str, body: &str) -> Option<String> {
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .register_uri_scheme_protocol("statusbar", |_ctx, request| {
             let uri = request.uri();
             let id = uri.path().trim_start_matches('/').split('?').next().unwrap_or("").to_string();
@@ -1697,7 +1699,16 @@ pub fn run() {
                     .unwrap(),
             }
         })
+        .setup(|app| {
+            native_mac::install_macos_native(app)?;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
+            native_mac::set_window_vibrancy,
+            native_mac::show_native_menu,
+            native_mac::reveal_data_dir,
+            native_mac::read_import_file,
+            native_mac::write_export_file,
             load_state,
             save_shard,
             delete_shard,

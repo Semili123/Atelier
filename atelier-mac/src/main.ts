@@ -2,6 +2,9 @@ import { refreshStatusBarStates, registerStatusBarRefreshCallback } from "./stat
 import "./styles.css";
 import "./prompt-manager.css";
 import "./workspace.css";
+import "./macos-native.css";
+import { RegionHtmlCache } from "./ui-scheduler.ts";
+import { initNativeIntegration } from "./native-bridge.ts";
 import { workspace, readingPosition } from "./workspace.ts";
 import { enhanceSelects, uiIcon } from "./ui.ts";
 import { fitDialogs } from "./dialog-layout.ts";
@@ -293,44 +296,101 @@ function captureMotion(): MotionFrame {
   return beginMotionFrame(snapshot);
 }
 
+const regionCache = new RegionHtmlCache();
+
+function emptyMainHtml(): string {
+  return `<main class="chat"><div class="chat-head" data-tauri-drag-region><button data-action="toggle-left" title="游玩历史">${uiIcon("left")}</button><button data-action="open-settings">设置</button></div><div class="empty"><p>还没有角色</p><button class="primary-btn" data-action="new-character">＋ 新建角色</button></div></main>`;
+}
+
+function replaceRegionNode(bodyEl: HTMLElement, selector: string, html: string, position: "left" | "main" | "right"): void {
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html.trim();
+  const nextEl = tpl.content.firstElementChild as HTMLElement | null;
+  if (!nextEl) return;
+  const oldEl = bodyEl.querySelector<HTMLElement>(`:scope > ${selector}`);
+  if (oldEl) {
+    oldEl.replaceWith(nextEl);
+  } else if (position === "left") {
+    bodyEl.prepend(nextEl);
+  } else {
+    bodyEl.appendChild(nextEl);
+  }
+}
+
 function render(): void {
   const motionFrame = captureMotion();
   if (loginVisible) {
     applyTheme();
     root.innerHTML = renderLogin(loginDraft, false, escapeHtml);
+    regionCache.reset();
     applyMotion(root, motionFrame);
     const input = root.querySelector<HTMLInputElement>("#initial-user-name");
     input?.focus();
     input?.select();
     return;
   }
+
   const samplerOpen = document.querySelector<HTMLDetailsElement>(".sampler-panel")?.open ?? false;
   const modelPromptOpen = document.querySelector<HTMLDetailsElement>(".model-prompt-panel")?.open ?? false;
   const oldList = document.getElementById("conv-list");
-  const listScroll = oldList?.dataset.view === workspace.sidebar ? oldList.scrollTop : 0;
+  const listScroll = oldList && oldList.dataset.view === workspace.sidebar ? oldList.scrollTop : 0;
   const oldPanel = document.querySelector<HTMLElement>(".inspector-scroll");
-  const panelScroll = oldPanel?.dataset.tab === settingsTab ? oldPanel.scrollTop : 0;
+  const panelScroll = oldPanel && oldPanel.dataset.tab === settingsTab ? oldPanel.scrollTop : 0;
   const focusComposer = document.activeElement?.id === "composer-input";
   const oldMessages = document.getElementById("messages");
   const restoreReading = stickBottom ? null : readingPosition(oldMessages);
   applyTheme();
-  root.innerHTML = `
+
+  const bodyClass = `body ${workspace.leftHidden || workspace.focus ? "hide-left" : ""} ${!state.inspectorOpen || workspace.focus ? "hide-right" : ""}`.replace(/\s+/g, " ").trim();
+  const leftHtml = renderSidebar();
+  const mainHtml = state.characters.length ? renderChat() : emptyMainHtml();
+  const rightHtml = renderInspector();
+  const overlaysHtml = `${renderModals()}${renderGlobalLightbox()}`;
+
+  let appEl = root.querySelector<HTMLElement>(":scope > .app");
+  let bodyEl = appEl?.querySelector<HTMLElement>(":scope > .body");
+  let changedLeft = true;
+  let changedMain = true;
+  let changedRight = true;
+
+  if (!appEl || !bodyEl) {
+    root.innerHTML = `
     <div class="app">
-      <div class="body ${workspace.leftHidden || workspace.focus ? "hide-left" : ""} ${!state.inspectorOpen || workspace.focus ? "hide-right" : ""}">
-        ${renderSidebar()}
+      <div class="${bodyClass}">
+        ${leftHtml}
         <div class="splitter" data-split="left" title="拖动调整宽度，双击复位"></div>
-        ${state.characters.length ? renderChat() : `<main class="chat"><div class="chat-head" data-tauri-drag-region><button data-action="toggle-left" title="游玩历史">${uiIcon("left")}</button><button data-action="open-settings">设置</button></div><div class="empty"><p>还没有角色</p><button class="primary-btn" data-action="new-character">＋ 新建角色</button></div></main>`}
+        ${mainHtml}
         <div class="splitter" data-split="right" title="拖动调整宽度，双击复位"></div>
-        ${renderInspector()}
+        ${rightHtml}
       </div>
-      ${renderModals()}
-      ${renderGlobalLightbox()}
+      <div id="app-overlays">${overlaysHtml}</div>
     </div>
   `;
-  const list = document.getElementById("conv-list");
-  if (list) list.scrollTop = listScroll;
+    regionCache.diff({ left: leftHtml, main: mainHtml, right: rightHtml, overlays: overlaysHtml, bodyClass });
+    appEl = root.querySelector<HTMLElement>(":scope > .app")!;
+    bodyEl = appEl.querySelector<HTMLElement>(":scope > .body")!;
+  } else {
+    const diff = regionCache.diff({ left: leftHtml, main: mainHtml, right: rightHtml, overlays: overlaysHtml, bodyClass });
+    changedLeft = diff.left;
+    changedMain = diff.main;
+    changedRight = diff.right;
+    if (diff.bodyClass) bodyEl.className = bodyClass;
+    if (diff.left) replaceRegionNode(bodyEl, "aside.sidebar", leftHtml, "left");
+    if (diff.main) replaceRegionNode(bodyEl, "main.chat", mainHtml, "main");
+    if (diff.right) replaceRegionNode(bodyEl, "aside.inspector", rightHtml, "right");
+    if (diff.overlays) {
+      const overlayHost = appEl.querySelector<HTMLElement>("#app-overlays");
+      if (overlayHost) overlayHost.innerHTML = overlaysHtml;
+      else bodyEl.insertAdjacentHTML("afterend", `<div id="app-overlays">${overlaysHtml}</div>`);
+    }
+  }
+
+  if (changedLeft) {
+    const list = document.getElementById("conv-list");
+    if (list) list.scrollTop = listScroll;
+  }
   enhanceSelects(root);
-  applyDisplayRules();
+  if (changedMain) applyDisplayRules();
   applyMotion(root, motionFrame);
   if (highlightMessageId) {
     const targetId = highlightMessageId;
@@ -344,26 +404,33 @@ function render(): void {
     updateDialoguePreview(root, state.settings.dialogueColor);
   }
   const samplerPanel = root.querySelector<HTMLDetailsElement>(".sampler-panel");
-  if (samplerPanel) samplerPanel.open = samplerOpen;
+  if (samplerPanel && changedRight) samplerPanel.open = samplerOpen;
   const modelPromptPanel = root.querySelector<HTMLDetailsElement>(".model-prompt-panel");
-  if (modelPromptPanel) modelPromptPanel.open = modelPromptOpen;
+  if (modelPromptPanel && changedRight) modelPromptPanel.open = modelPromptOpen;
   fitDialogs(root);
-  const panel = document.querySelector<HTMLElement>(".inspector-scroll");
-  if (panel) panel.scrollTop = panelScroll;
+  if (changedRight) {
+    const panel = document.querySelector<HTMLElement>(".inspector-scroll");
+    if (panel) panel.scrollTop = panelScroll;
+  }
   const messagesEl = document.getElementById("messages");
   if (messagesEl) {
-    messagesEl.addEventListener("scroll", () => {
-      set.stickBottom(messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 80);
+    if (messagesEl.dataset.scrollBound !== "1") {
+      messagesEl.dataset.scrollBound = "1";
+      messagesEl.addEventListener("scroll", () => {
+        set.stickBottom(messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 80);
+        syncScrollButton();
+      });
+    }
+    if (changedMain) {
+      if (stickBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
+      else restoreReading?.(messagesEl);
       syncScrollButton();
-    });
-    if (stickBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
-    else restoreReading?.(messagesEl);
-    syncScrollButton();
+    }
   }
-  if (state.characters.length) { try { refreshStatusBarStates(() => activeSession()); } catch { /* ignore bridge push errors */ } }
+  if (changedMain && state.characters.length) { try { refreshStatusBarStates(() => activeSession()); } catch { /* ignore bridge push errors */ } }
   if (characterEditor || deleteCharacterId || chatDialog || experience) return;
   const input = document.getElementById("composer-input") as HTMLTextAreaElement | null;
-  if (input && !showAddProvider) {
+  if (input && !showAddProvider && changedMain) {
     autoGrow(input);
     if (focusComposer) {
       input.focus({ preventScroll: true });
@@ -436,6 +503,7 @@ async function init(): Promise<void> {
     if (state.settings.themeMode === "system") applyTheme();
   });
   bindEvents();
+  initNativeIntegration();
   let fitTimer: number | undefined;
   const scheduleDialogFit = () => {
     window.clearTimeout(fitTimer);

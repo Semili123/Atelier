@@ -19,7 +19,7 @@ import { readKnowledgeFile, renderDocuments } from "./knowledge.ts";
 import { legacyPresetItems } from "../../atelier-core/src/prompt-presets.ts";
 import { startPresetEditor, syncPresetSystemPrompt, movePromptItem, importPresetData, exportSillyPreset, redactDiagnostic } from "./prompt-manager.ts";
 import type { Preset, WorldInfoEntry, WorldBook } from "../../atelier-core/src/types.ts";
-import { createBackup, importStateBackup, saveCardFile, saveState } from "./bridge.ts";
+import { createBackup, importStateBackup, saveCardFile, saveState, isTauri } from "./bridge.ts";
 import { parseBackup, serializeBackup } from "./backup-panel.ts";
 import { DEFAULT_ACCENT, applySessionGreeting, isHexColor, linkWorldBooksByName, newId, nowIso } from "./state.ts";
 import { fromStRegexToTextRules, textRulesToStRegex } from "./text-rules.ts";
@@ -31,7 +31,7 @@ import { createSession } from "./state.ts";
 import { state, loginVisible, loginDraft, editingProviderId, editingPromptModel, knowledgeQuery, deletingDocId, promptPresetEditor, extensionTab, sillyRepo, sillyRepoInput, selectedRepoFiles, pendingSillyRemoval, pendingExtensionRemoval, draft, chatError, notice, characterEditor, deleteCharacterId, chatDialog, returnToChatManager, commandMarket, quickPanel, composerSelection, pendingCommand, experience, previewOpen, contextBindingOpen, rulesOpen, ruleDraft, ruleEditId, ruleSample, ruleResult, memoryQuery, showAddProvider, streaming, convQuery, stickBottom, syncMessages, requestDiagnostics, extensionRuntimeLogs, collapsedBranches, memoryJobs, root, set, scheduleSave } from "./app-state.ts";
 import { escapeHtml } from "./format.ts";
 import { convItems, displayAssistantText } from "./chat-view.ts";
-import { setInspector, applyTheme, setAccent, setDialogueColor } from "./inspector-view.ts";
+import { setInspector, applyTheme, setAccent, setDialogueColor, closeInspectorTabFromBar, activateInspectorTabInBar } from "./inspector-view.ts";
 import { showToast } from "./app-render.ts";
 import { activeCharacter, activeSession, markMemoryDirty, editorWorldEntries, editingProvider, providerDraft, importedCommands, saveSessionDraft, restoreSessionDraft, newSession } from "./app-domain.ts";
 import { fileToAvatar, fileToSceneImage, pickAvatarFor } from "./media.ts";
@@ -108,6 +108,7 @@ export function bindEvents(): void {
     render();
   });
   document.addEventListener("contextmenu", (event) => {
+    if (isTauri()) return; // 桌面端由 native-bridge.ts 弹出系统 NSMenu 原生上下文菜单
     const item = (event.target as HTMLElement).closest<HTMLElement>(".conv-item[data-id]");
     if (!item?.dataset.id) return;
     event.preventDefault();
@@ -116,6 +117,7 @@ export function bindEvents(): void {
   document.addEventListener("click", async (event) => {
     const clicked = event.target as HTMLElement;
     if (!clicked.closest(".reader-menu")) document.querySelector(".reader-menu[open]")?.removeAttribute("open");
+    if (!clicked.closest(".inspector-more")) document.querySelector(".inspector-more[open]")?.removeAttribute("open");
     if (quickPanel && !clicked.closest(".quick-panel, .composer-command")) {
       set.quickPanel(null);
       document.querySelector(".quick-panel")?.remove();
@@ -943,9 +945,17 @@ export function bindEvents(): void {
       openCharacterEditor(state.activeCharacterId, "card");
     } else if (action === "close-settings" || action === "open-settings") {
       setInspector(true, action === "open-settings" ? "api" : "status");
+    } else if (action === "close-inspector-tab") {
+      const tab = target.dataset.tab;
+      if (tab && tab !== "close") {
+        const valid = ["status","library","play","story","gallery","cardlab","api","appearance","generation","memory","extensions","prompts","diagnostics","data"];
+        if (valid.includes(tab)) closeInspectorTabFromBar(tab as Parameters<typeof closeInspectorTabFromBar>[0]);
+      }
     } else if (action === "settings-tab") {
       const tab = target.dataset.tab;
+      target.closest("details.inspector-more")?.removeAttribute("open");
       if (tab === "status" || tab === "library" || tab === "play" || tab === "story" || tab === "gallery" || tab === "cardlab" || tab === "api" || tab === "appearance" || tab === "generation" || tab === "memory" || tab === "extensions" || tab === "prompts" || tab === "diagnostics" || tab === "data") {
+        activateInspectorTabInBar(tab);
         setInspector(true, tab);
       }
     } else if (action === "create-backup") {

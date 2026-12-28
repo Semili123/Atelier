@@ -119,8 +119,8 @@ export function renderSidebar(): string {
   const pick = workspace.sidebar === "pick";
   const version = typeof __ATELIER_VERSION__ === "string" ? __ATELIER_VERSION__ : "dev";
   return `<aside class="sidebar">
-    <div class="window-strip" data-tauri-drag-region><button class="tool" data-action="toggle-left" title="收起侧栏 (⌘B)">${uiIcon("left")}</button></div>
-    <div class="atelier-brand" data-tauri-drag-region><span>A</span><div>Atelier<small>酒馆</small></div></div>
+    <div class="window-strip" data-tauri-drag-region><button class="tool" data-action="toggle-left" title="收起侧栏 (⌘B)" aria-label="收起侧栏">${uiIcon("left")}</button></div>
+    <div class="atelier-brand compact" data-tauri-drag-region><span class="brand-mark" aria-hidden="true">A</span><span class="brand-title">Atelier</span><span class="brand-tag">酒馆</span></div>
     <nav class="side-switch"><button data-action="sidebar-view" data-view="history" aria-pressed="${!cards}">游玩</button><button data-action="sidebar-view" data-view="cards" aria-pressed="${cards}">卡片</button></nav>
     <button class="start-game" data-action="${!state.characters.length || cards ? "new-character" : "sidebar-view"}" data-view="${pick ? "history" : "pick"}" ${streaming ? "disabled" : ""}>
       ${uiIcon(pick ? "close" : "add")} ${cards || !state.characters.length ? "新建角色" : pick ? "取消选择" : "选择人物卡 · 新开游玩"}
@@ -135,9 +135,13 @@ export function renderSidebar(): string {
         <input id="character-import-file" type="file" accept=".json,.png,.charx,application/json,image/png,application/zip" hidden />
       </label><button class="ghost-btn" data-action="open-group-create">新建群聊</button>
     </div>
-    <footer class="side-footer"><small>Atelier v${escapeHtml(version)}</small>
-      <div><button data-action="open-profile" title="本机身份与用户设定" ${streaming ? "disabled" : ""}>${uiIcon("person")}<span>${escapeHtml(loginPersona(state)?.name || "用户设定")}</span></button>
-      <button data-action="open-settings" title="设置 (⌘,)">${uiIcon("settings")} 设置</button></div>
+    <footer class="side-footer">
+      <button class="footer-persona" data-action="open-profile" title="本机身份与用户设定" ${streaming ? "disabled" : ""}>
+        <span class="persona-dot" aria-hidden="true">${escapeHtml((loginPersona(state)?.name || "用").slice(0, 1))}</span>
+        <span class="persona-meta"><strong>${escapeHtml(loginPersona(state)?.name || "用户")}</strong><small>Atelier v${escapeHtml(version)}</small></span>
+      </button>
+      <button class="tool footer-tool" data-action="native-import-card" title="导入角色卡（原生文件面板）" aria-label="导入角色卡">${uiIcon("import")}</button>
+      <button class="tool footer-tool" data-action="open-settings" title="设置 (⌘,)" aria-label="打开设置">${uiIcon("settings")}</button>
     </footer>
   </aside>`;
 }
@@ -307,7 +311,7 @@ export function renderChat(): string {
             <button class="composer-command tool" data-action="toggle-quick-panel" title="快捷短语与指令" aria-expanded="${Boolean(quickPanel)}" ${streaming ? "disabled" : ""}>${uiIcon("add")}</button>
             <button class="tool" data-action="open-prompt-preview" title="预览发送给模型的提示词" ${streaming ? "disabled" : ""}>${uiIcon("prompts")}<span>提示词</span></button>
             ${pendingCommand?.sessionId === session.id ? `<button class="pending-command" data-action="clear-pending-command" title="移除指令">${escapeHtml(pendingCommand.command.name)} ×</button>` : ""}
-            ${!streaming ? `<button class="tool composer-mini-action" data-action="continue-response" title="无缝续写最后一条角色回复">⏩ 续写</button><button class="tool composer-mini-action" data-action="impersonate-response" title="以当前玩家口吻代写下一句话并填入输入框">✍ 代写</button><button class="tool composer-mini-action" data-action="open-dice-workshop" title="打开骰子与检定面板">🎲 骰子</button><button class="tool composer-mini-action" data-action="open-compass" title="打开剧情罗盘并锁定主线">🧭 罗盘</button>` : ""}
+            ${!streaming ? `<button class="tool composer-mini-action" data-action="continue-response" title="无缝续写最后一条角色回复">${uiIcon("continue")}<span>续写</span></button><button class="tool composer-mini-action" data-action="impersonate-response" title="以当前玩家口吻代写下一句话并填入输入框">${uiIcon("edit")}<span>代写</span></button><button class="tool composer-mini-action" data-action="open-dice-workshop" title="打开骰子与检定面板">${uiIcon("dice")}<span>骰子</span></button><button class="tool composer-mini-action" data-action="open-compass" title="打开剧情罗盘并锁定主线">${uiIcon("compass")}<span>罗盘</span></button>` : ""}
             <div class="spacer"></div>
             ${state.providers.some(p => p.models.length) || session.play?.foregroundModelId ? `<select class="reader-model" aria-label="本局前台模型" title="本局前台模型" data-play-field="foregroundModelId" ${streaming ? "disabled" : ""}>${modelOptions(session.play?.foregroundModelId, state.settings.activeModel || "跟随全局")}</select>` : `<button class="tool" data-action="open-settings">配置模型 ↗</button>`}
             ${renderComposerButton()}

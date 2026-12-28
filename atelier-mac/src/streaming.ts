@@ -1,5 +1,6 @@
 /** 提示词组装、流式生成与中止、错误归一化。 */
 import type { QuickCommand } from "./command-market.ts";
+import { createFrameCoalescer } from "./ui-scheduler.ts";
 import { modelPromptText } from "./model-prompts.ts";
 import { parseResponseOptions } from "./response-options.ts";
 import { applyExtensions } from "./extensions.ts";
@@ -64,6 +65,11 @@ function escapeHtmlLocal(text: string): string {
   return text.replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]!);
 }
 
+const bubbleCoalescer = createFrameCoalescer(
+  () => updateStreamingBubble(),
+  cb => setTimeout(cb, 32),
+  handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+);
 export function updateStreamingBubble(): void {
   if (!streaming) return;
   if (streaming.sessionId) { if (activeSession().id !== streaming.sessionId) return; }
@@ -192,6 +198,7 @@ export async function finishStream(streamId: string, mode: "done" | "aborted" | 
   if (!streaming || streaming.streamId !== streamId || streaming.finishing) return;
   const s = streaming;
   s.finishing = true;
+  bubbleCoalescer.cancel();
   const diagnostic = requestDiagnostics.find(d => d.requestId === streamId);
   const httpStatus = diagnostic?.httpStatus;
   let failure: GenerationFailure | undefined;
@@ -744,12 +751,12 @@ export async function startResponse(session: ChatSession, replaceMessageId?: str
       onDelta: (chunk) => {
         if (!streaming || streaming.streamId !== streamId) return;
         streaming.text += chunk;
-        updateStreamingBubble();
+        bubbleCoalescer.schedule();
       },
       onReasoning: (chunk) => {
         if (!streaming || streaming.streamId !== streamId) return;
         streaming.reasoning = (streaming.reasoning ?? "") + chunk;
-        updateStreamingBubble();
+        bubbleCoalescer.schedule();
       },
       onDone: () => finishStream(streamId, "done"),
       onAborted: () => finishStream(streamId, "aborted"),

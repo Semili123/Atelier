@@ -1,3 +1,4 @@
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { defaultState, normalizeState, type AppState, type ProviderProtocol } from "./state.ts";
 import { rehydrateMedia, StateSaver, type StorageWriter } from "./storage.ts";
 
@@ -71,9 +72,13 @@ export function isTauri(): boolean {
 }
 
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  const tauri = window.__TAURI_INTERNALS__;
-  if (!tauri) throw new Error("Tauri runtime unavailable");
-  return tauri.invoke<T>(cmd, args);
+  if (!isTauri()) throw new Error("Tauri runtime unavailable");
+  return tauriInvoke<T>(cmd, args);
+}
+
+/** 供原生菜单/原生面板桥接层调用的统一 IPC 入口（走官方 @tauri-apps/api/core）。 */
+export function invokeCommand<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  return invoke<T>(cmd, args);
 }
 
 interface LoadResult {
@@ -227,7 +232,21 @@ export async function saveCardFile(name: string, bytes: Uint8Array): Promise<boo
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     return true;
   }
-  return invoke<boolean>("save_card_file", { name, bytes: Array.from(bytes) });
+  try {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const ext = name.includes(".") ? name.split(".").pop()!.toLowerCase() : "json";
+    const target = await save({
+      title: "导出文件",
+      defaultPath: name,
+      filters: [{ name: ext === "png" ? "PNG 图片" : ext === "json" ? "JSON 文件" : ext.toUpperCase(), extensions: [ext] }],
+    });
+    if (!target) return false;
+    await invoke<boolean>("write_export_file", { path: target, bytes: Array.from(bytes) });
+    return true;
+  } catch (error) {
+    console.warn("[atelier] native save dialog fallback", error);
+    return invoke<boolean>("save_card_file", { name, bytes: Array.from(bytes) });
+  }
 }
 
 export async function listModels(baseUrl: string, apiKey: string, protocol: ProviderProtocol): Promise<string[]> {

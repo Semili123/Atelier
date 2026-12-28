@@ -2,12 +2,20 @@
 import { renderStoryWorkshopPanel, renderTtsSettingsSection, renderGalleryPanel, renderCardLabPanel } from "./play2-panels.ts";
 import { state, settingsTab, knowledgeQuery, promptPresetEditor, extensionTab, sillyRepo, sillyRepoInput,
   selectedRepoFiles, extensionRuntimeLogs, requestDiagnostics, editingPromptModel, systemDark, root, set, scheduleSave,
-  streaming, syncMessages, syncingProviders } from "./app-state.ts";
+  streaming, syncMessages, syncingProviders, type SettingsTab } from "./app-state.ts";
 import { render } from "./app-render.ts";
 import { activeProvider, editingProvider, basePreset, providerDraft, providerIsReady, providerKey, isLocalUrl } from "./app-domain.ts";
 import { escapeHtml, hexToRgb, contrastOn } from "./format.ts";
 import { isHexColor, DEFAULT_ACCENT, THEME_PRESETS } from "./state.ts";
 import { uiIcon } from "./ui.ts";
+import {
+  INSPECTOR_TAB_DEFS,
+  DEFAULT_OPEN_INSPECTOR_TABS,
+  visibleInspectorTabs,
+  openInspectorTabModel,
+  closeInspectorTabModel,
+  inspectorTabDef,
+} from "./inspector-tabs-model.ts";
 import { renderConversationSettings, renderConversationStyles } from "./conversation-settings.ts";
 import { renderDialogueAppearance, updateDialoguePreview } from "./dialogue-appearance.ts";
 import { renderExtensions } from "./extensions.ts";
@@ -20,31 +28,70 @@ import { renderMvuStatusPanel, renderPlaySettingsPanel } from "./play-panels.ts"
 import { workspace } from "./workspace.ts";
 import { activeSession } from "./app-domain.ts";
 
+let openInspectorTabsState: SettingsTab[] = [...DEFAULT_OPEN_INSPECTOR_TABS];
+
+export function activateInspectorTabInBar(tab: SettingsTab): void {
+  openInspectorTabsState = openInspectorTabModel(openInspectorTabsState, tab);
+}
+
+export function closeInspectorTabFromBar(tab: SettingsTab): void {
+  const result = closeInspectorTabModel(openInspectorTabsState, tab, settingsTab);
+  openInspectorTabsState = result.openTabs;
+  if (settingsTab !== result.activeTab) {
+    set.settingsTab(result.activeTab);
+  }
+  render();
+  scheduleSave();
+}
+
 export function setInspector(open: boolean, tab = settingsTab): void {
   if (open) workspace.focus = false;
   state.inspectorOpen = open;
+  activateInspectorTabInBar(tab);
   set.settingsTab(tab);
   render();
   scheduleSave();
 }
 
+function wrapInspectorShell(scrollInnerHtml: string): string {
+  const visible = visibleInspectorTabs(openInspectorTabsState, settingsTab);
+  const overflow = INSPECTOR_TAB_DEFS.filter(t => !visible.includes(t.id));
+  return `<aside class="inspector ${state.inspectorOpen ? "" : "closed"}">
+    <div class="inspector-tabbar" data-tauri-drag-region>
+      <div class="inspector-open-tabs" role="tablist" aria-label="右栏面板">
+        ${visible.map(t => {
+          const def = inspectorTabDef(t);
+          const active = settingsTab === t;
+          return `<div class="inspector-chip ${active ? "active" : ""}" role="tab" aria-selected="${active}">
+            <button class="chip-label" data-action="settings-tab" data-tab="${t}" aria-pressed="${active}" title="${def.label}">${uiIcon(def.icon)}<span>${def.short}</span></button>
+            <button class="chip-close" data-action="close-inspector-tab" data-tab="${t}" aria-label="关闭 ${def.label}" title="关闭标签">${uiIcon("close")}</button>
+          </div>`;
+        }).join("")}
+      </div>
+      <div class="spacer" data-tauri-drag-region></div>
+      <details class="inspector-more">
+        <summary class="tool" title="打开更多面板" aria-label="打开更多面板">${uiIcon("add")}</summary>
+        <div class="inspector-more-menu">
+          ${overflow.length ? overflow.map(t => `<button data-action="settings-tab" data-tab="${t.id}">${uiIcon(t.icon)}<span>${t.label}</span></button>`).join("") : `<div class="inspector-menu-empty">全部面板已打开</div>`}
+        </div>
+      </details>
+      <button class="tool inspector-collapse" data-action="toggle-right" title="收起右栏" aria-label="收起右栏">${uiIcon("right")}</button>
+    </div>
+    <div class="inspector-scroll" data-tab="${settingsTab}">
+      ${scrollInnerHtml}
+    </div>
+  </aside>`;
+}
+
 export function renderInspector(): string {
   if (settingsTab === "status" || settingsTab === "library") {
     const library = settingsTab === "library";
-    return `<aside class="inspector reference-pane ${state.inspectorOpen ? "" : "closed"}">
-      <nav class="reference-tabs" data-tauri-drag-region>
-        <button data-action="settings-tab" data-tab="status" aria-pressed="${!library}">${uiIcon("status")}酒馆状态</button>
-        <button data-action="settings-tab" data-tab="library" aria-pressed="${library}">${uiIcon("person")}人物卡库</button>
-        <div class="spacer" data-tauri-drag-region></div>
-        <button class="tool" data-action="toggle-right" title="收起右栏">${uiIcon("right")}</button>
-      </nav>
-      <div class="inspector-scroll" data-tab="${settingsTab}">
-        ${library ? `<div class="library-list"><button class="ghost-btn" data-action="new-character">${uiIcon("add")} 新建角色</button>
+    const inner = library
+      ? `<div class="library-list"><button class="ghost-btn" data-action="new-character">${uiIcon("add")} 新建角色</button>
           ${state.characters.map(c => `<button class="library-card" data-action="library-edit" data-id="${escapeHtml(c.id)}">
             <strong>${escapeHtml(c.name)} ${uiIcon("edit")}</strong><span>${escapeHtml(c.description.slice(0, 120))}</span></button>`).join("")}</div>`
-          : state.characters.length ? renderMvuStatusPanel(activeSession()) : `<div class="conv-empty">选择人物卡后查看状态</div>`}
-      </div>
-    </aside>`;
+      : state.characters.length ? renderMvuStatusPanel(activeSession()) : `<div class="conv-empty">选择人物卡后查看状态</div>`;
+    return wrapInspectorShell(inner);
   }
   const settings = state.settings;
   const ep = editingProvider();
@@ -80,20 +127,7 @@ export function renderInspector(): string {
       ? "本地地址无需密钥；仍可填写以覆盖"
       : "尚未配置密钥";
 
-  return `
-    <aside class="inspector ${state.inspectorOpen ? "" : "closed"}">
-      <div class="settings-head">
-        <div class="row">
-          <div class="settings-heading" style="flex:1">${settingsTab === "play" ? "本局设置" : settingsTab === "story" ? "剧情工坊" : settingsTab === "gallery" ? "画廊与配图" : settingsTab === "cardlab" ? "改卡与体检" : "设置"}</div>
-          <button class="settings-close" data-action="close-settings" aria-label="关闭设置" title="关闭设置">${uiIcon("close")}</button>
-        </div>
-        <nav class="settings-tabs" aria-label="设置分类">
-          ${([["play", "本局设置"], ["story", "剧情"], ["gallery", "画廊"], ["cardlab", "改卡"], ["api", "模型"], ["generation", "生成"], ["prompts", "提示词"], ["memory", "记忆"], ["extensions", "扩展"], ["diagnostics", "诊断"], ["appearance", "外观"], ["data", "数据"]] as const).map(([id, label]) =>
-            `<button class="settings-tab ${settingsTab === id ? "selected" : ""}" data-action="settings-tab" data-tab="${id}" aria-pressed="${settingsTab === id}">${uiIcon(id)}<span>${label}</span></button>`
-          ).join("")}
-        </nav>
-      </div>
-      <div class="inspector-scroll" data-tab="${settingsTab}">
+  return wrapInspectorShell(`
         ${!state.characters.length && ["play", "story", "gallery"].includes(settingsTab) ? "请先选择人物卡" : settingsTab === "play" ? renderPlaySettingsPanel(activeSession()) + renderTtsSettingsSection(activeSession()) : settingsTab === "story" ? renderStoryWorkshopPanel(activeSession()) : settingsTab === "gallery" ? renderGalleryPanel(activeSession()) : settingsTab === "cardlab" ? renderCardLabPanel() : ""}
         ${settingsTab === "appearance" ? `<div class="section">
           <div class="section-title">界面模式</div>
@@ -197,9 +231,7 @@ export function renderInspector(): string {
           <p class="hint">向量索引保存在本地向量库中；外部语义向量不可用时自动回退到本地向量。</p></div>` : ""}
         ${settingsTab === "extensions" ? renderExtensions(state.extensions ?? [], extensionTab, escapeHtml, state.sillyPackages ?? [], sillyRepo, sillyRepoInput, selectedRepoFiles, extensionRuntimeLogs) : ""}
 
-      </div>
-    </aside>
-  `;
+    `);
 }
 
 export function applyTheme(): void {
