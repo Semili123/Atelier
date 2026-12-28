@@ -17,6 +17,28 @@ enum InspectorTab: String {
     case session = "本局设置"
 }
 
+/// 输入框左下角「本地预览权限」的两种真实生效模式。
+/// 样品不写回磁盘，因此「权限」控制的是内存预览能力本身：
+/// - `.localPreview`：允许在内存中载入开场白、追加预览消息；
+/// - `.readOnly`：只浏览磁盘分片，拒绝任何本地预览写入。
+enum PreviewPermission: String, CaseIterable, Identifiable {
+    case localPreview = "本地预览"
+    case readOnly = "只读存档"
+
+    var id: String { rawValue }
+
+    var iconName: String {
+        self == .localPreview ? "hand.raised" : "lock"
+    }
+
+    var detail: String {
+        switch self {
+        case .localPreview: return "允许在内存中载入开场白与追加预览消息；不写回磁盘"
+        case .readOnly: return "只读浏览磁盘存档；拒绝载入开场白与发送本地预览"
+        }
+    }
+}
+
 @MainActor
 final class Store: ObservableObject {
     // 外部只读数据源路径
@@ -31,12 +53,8 @@ final class Store: ObservableObject {
     @Published var activeModel: String = ""
     @Published var providerName: String = "自定义"
     @Published var personaName: String = "玩家"
-    @Published var temperatureDefault: Double = 0.8
-    @Published var contextLength: Int = 16384
-    @Published var deepThinkingDefault: Bool = false
-    @Published var activePresetId: String = ""
+    @Published var selectedPresetId: String = ""
     @Published var loadError: String? = nil
-    @Published var lastLoadedAt: Date = Date()
 
     // 界面选择状态（全部仅存内存，绝不写回分片）
     @Published var sidebarMode: SidebarMode = .play
@@ -55,27 +73,18 @@ final class Store: ObservableObject {
     @Published var draftText: String = ""
     @Published var statusBanner: String? = nil
 
-    // 外观与本局样品设置（仅内存）
+    // 外观与预览选择（仅内存，不写回磁盘配置）
     @Published var appearanceChoice: String = "跟随系统"
     @Published var fontSize: Double = 15
     @Published var useSerifFont: Bool = true
-    @Published var showDialogueHighlight: Bool = true
     @Published var selectedModel: String = ""
-    @Published var sessionCandidateMode: String = "少量候选"
-    @Published var sessionPresetId: String = ""
-    @Published var stageEnabled: Bool = false
-    @Published var bgModelChoice: String = "跟随前台模型"
-    @Published var autoMvuSettle: Bool = false
-    @Published var quickOptionsEnabled: Bool = false
-    @Published var autoCheckDice: Bool = true
-    @Published var enableDamping: Bool = true
+    @Published var previewPermission: PreviewPermission = .localPreview
 
     // 本地预览消息（键为 sessionKey，只存在于内存，退出即消失）
     @Published var localMessages: [String: [ChatMessage]] = [:]
     @Published var localMvuOverrides: [String: [String: Any]] = [:]
 
     private var imageCache: [String: NSImage] = [:]
-    private(set) var allProviders: [[String: Any]] = []
 
     init() {
         let custom = ProcessInfo.processInfo.environment["ATELIER_DATA_DIR"]
@@ -99,7 +108,6 @@ final class Store: ObservableObject {
             }
             let settings = JSONField.dict(meta["settings"])
             let providers = JSONField.list(meta["providers"]).compactMap { $0 as? [String: Any] }
-            allProviders = providers
             let activeProviderId = JSONField.string(settings["activeProviderId"])
             let activeProvider = providers.first(where: { JSONField.string($0["id"]) == activeProviderId }) ?? providers.first
             providerName = activeProvider.flatMap { JSONField.string($0["name"]) }.flatMap { $0.isEmpty ? nil : $0 } ?? "默认接口"
@@ -114,10 +122,7 @@ final class Store: ObservableObject {
             if !modelSet.contains(am) { modelSet.insert(am, at: 0) }
             models = modelSet
             activeModel = am
-            if selectedModel.isEmpty { selectedModel = am }
-            temperatureDefault = JSONField.double(settings["temperature"], default: 0.8)
-            contextLength = Int(JSONField.double(settings["contextLength"], default: 16384))
-            deepThinkingDefault = JSONField.bool(settings["deepThinking"])
+            if selectedModel.isEmpty || !modelSet.contains(selectedModel) { selectedModel = am }
             let initialTheme = JSONField.string(settings["themeMode"])
             if appearanceChoice == "跟随系统" {
                 if initialTheme == "dark" { appearanceChoice = "深色" }
@@ -152,8 +157,10 @@ final class Store: ObservableObject {
             personaName = (personas.first(where: { JSONField.string($0["id"]) == defaultPersonaId }) ?? personas.first)
                 .map { JSONField.string($0["name"], default: "玩家") } ?? "玩家"
 
-            activePresetId = JSONField.string(meta["activePresetId"])
-            sessionPresetId = sessionPresetId.isEmpty ? activePresetId : sessionPresetId
+            let loadedPreset = JSONField.string(meta["activePresetId"])
+            if selectedPresetId.isEmpty || !presets.contains(where: { $0.id == selectedPresetId }) {
+                selectedPresetId = loadedPreset
+            }
 
             let charsDir = shardsDirectory.appendingPathComponent("characters")
             let charFiles = try FileManager.default.contentsOfDirectory(at: charsDir, includingPropertiesForKeys: nil)
@@ -243,7 +250,6 @@ final class Store: ObservableObject {
                 }
                 sidebarSelection = selectedSessionKey.map { "sess:\($0)" }
             }
-            lastLoadedAt = Date()
         } catch {
             loadError = error.localizedDescription
         }
@@ -282,7 +288,6 @@ final class Store: ObservableObject {
             messages: msgs,
             isArchived: archived,
             mvuStatData: statData,
-            mvuEnabled: JSONField.bool(mvu["enabled"], default: !statData.isEmpty),
             modelId: JSONField.string(s["modelId"])
         )
     }
@@ -321,10 +326,6 @@ final class Store: ObservableObject {
         return characters.first
     }
 
-    func character(for session: SessionItem) -> CharacterCard? {
-        characters.first(where: { $0.id == session.characterId })
-    }
-
     func messagesForCurrent() -> [ChatMessage] {
         guard let key = selectedSessionKey else { return [] }
         let base = currentSession?.messages ?? []
@@ -351,28 +352,90 @@ final class Store: ObservableObject {
         showInspector = true
     }
 
-    func previewGreeting() {
-        guard let card = currentCharacter else { return }
-        let key: String
-        if let s = currentSession { key = s.key } else { key = "local-\(card.id)" }
-        var list = localMessages[key] ?? []
-        guard list.isEmpty else { return }
-        let greeting = card.firstMessage.isEmpty ? card.allGreetings.first ?? "" : card.firstMessage
-        list.append(ChatMessage(id: "preview-\(UUID().uuidString)", role: "assistant", content: greeting, createdAt: ISO8601DateFormatter().string(from: Date()), isLocalPreview: true, imageURLs: []))
-        localMessages[key] = list
-        statusBanner = "已载入开场白进行本地预览（不写入磁盘存档）"
+    // MARK: - 本地预览权限与本地消息（真正生效的门控）
+
+    var canAddLocalPreview: Bool { previewPermission == .localPreview }
+
+    var localPreviewCountForCurrent: Int {
+        guard let key = selectedSessionKey else { return 0 }
+        return (localMessages[key] ?? []).count
     }
 
-    func appendLocalMessage(_ content: String, role: String = "user") {
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let key: String
-        if let s = currentSession { key = s.key } else if let cid = selectedCharacterId { key = "local-\(cid)" } else { return }
+    private var previewTargetKey: String? {
+        if let s = currentSession { return s.key }
+        if let cid = selectedCharacterId { return "local-\(cid)" }
+        return nil
+    }
+
+    private func makeLocalMessage(_ content: String, role: String) -> ChatMessage {
+        ChatMessage(id: "local-\(UUID().uuidString)", role: role, content: content, createdAt: ISO8601DateFormatter().string(from: Date()), isLocalPreview: true, imageURLs: [])
+    }
+
+    /// 载入当前角色默认开场白（仅当本会话还没有任何本地预览时）。
+    @discardableResult
+    func previewGreeting() -> Bool {
+        guard canAddLocalPreview else {
+            statusBanner = "当前为「只读存档」权限：已阻止载入开场白；请在输入框左下角切换为「本地预览」"
+            return false
+        }
+        guard let card = currentCharacter, let key = previewTargetKey else { return false }
+        guard (localMessages[key] ?? []).isEmpty else { return false }
+        let greeting = card.firstMessage.isEmpty ? card.allGreetings.first ?? "" : card.firstMessage
+        localMessages[key] = [makeLocalMessage(greeting, role: "assistant")]
+        statusBanner = "已载入开场白进行本地预览（仅内存，不写入磁盘存档）"
+        return true
+    }
+
+    /// 载入指定开场白（人物卡详情里的「预览」按钮），会替换本会话已有的本地预览消息。
+    @discardableResult
+    func previewGreeting(_ text: String) -> Bool {
+        guard canAddLocalPreview else {
+            statusBanner = "当前为「只读存档」权限：已阻止载入开场白；请在输入框左下角切换为「本地预览」"
+            return false
+        }
+        guard let key = previewTargetKey, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         var list = localMessages[key] ?? []
-        list.append(ChatMessage(id: "local-\(UUID().uuidString)", role: role, content: trimmed, createdAt: ISO8601DateFormatter().string(from: Date()), isLocalPreview: true, imageURLs: []))
+        list.removeAll { $0.isLocalPreview }
+        list.append(makeLocalMessage(text, role: "assistant"))
+        localMessages[key] = list
+        statusBanner = "已载入所选开场白预览（仅内存，不写回存档）"
+        return true
+    }
+
+    /// 发送到本地预览流：只改内存，不写回存档、不调用 API。
+    @discardableResult
+    func appendLocalMessage(_ content: String, role: String = "user") -> Bool {
+        guard canAddLocalPreview else {
+            statusBanner = "当前为「只读存档」权限：已阻止发送；请在输入框左下角切换为「本地预览」"
+            return false
+        }
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let key = previewTargetKey else { return false }
+        var list = localMessages[key] ?? []
+        list.append(makeLocalMessage(trimmed, role: role))
         localMessages[key] = list
         draftText = ""
-        statusBanner = "已添加到本地预览流（样品模式不写回存档、不调用付费 API）"
+        statusBanner = "已添加到本地预览流（仅内存，不写回存档、不调用 API）"
+        return true
+    }
+
+    /// 清空当前会话的本地预览消息（不影响磁盘上的真实消息）。
+    func clearLocalPreviewForCurrentSession() {
+        guard let key = selectedSessionKey else { return }
+        let had = !(localMessages[key] ?? []).isEmpty
+        localMessages[key] = []
+        statusBanner = had ? "已清空当前会话的本地预览（磁盘存档不受影响）" : "当前会话没有本地预览可清空"
+    }
+
+    /// 切换本地预览权限，并给出明确反馈。
+    func setPreviewPermission(_ permission: PreviewPermission) {
+        previewPermission = permission
+        switch permission {
+        case .localPreview:
+            statusBanner = "已切换为「本地预览」：可在内存中载入开场白与追加消息，不写回磁盘"
+        case .readOnly:
+            statusBanner = "已切换为「只读存档」：仅浏览磁盘存档，已阻止本地预览操作"
+        }
     }
 
     func applyAppearance() {
@@ -433,14 +496,29 @@ enum SelfTest {
         check(FeatureConsolidation.relocations.count == 14, "14 个旧页签全部有明确去向映射")
         check(Set(FeatureConsolidation.relocations.map { $0.legacyTabId }).count == 14, "映射表 legacyTabId 无重复")
 
-        // 测试本地预览只改内存，不改分片文件
-        let sessFile = store.shardsDirectory.appendingPathComponent("sessions")
-        let before = try? FileManager.default.attributesOfItem(atPath: sessFile.path)[.modificationDate] as? Date
-        store.previewGreeting()
-        let after = try? FileManager.default.attributesOfItem(atPath: sessFile.path)[.modificationDate] as? Date
-        check(before == after, "本地预览不触碰磁盘分片目录修改时间")
+        // 权限门控：只读模式下真实阻止预览载入与发送
+        let baseCount = store.messagesForCurrent().count
+        store.previewPermission = .readOnly
+        let blockedAppend = store.appendLocalMessage("只读模式测试")
+        let blockedPreview = store.previewGreeting()
+        check(!blockedAppend && !blockedPreview, "只读存档权限阻止本地发送与开场白载入")
+        check(store.messagesForCurrent().count == baseCount && store.localPreviewCountForCurrent == 0, "被阻止的预览不会修改内存消息流")
 
-        print(failures == 0 ? "SELF-TEST PASSED (10/10)" : "SELF-TEST FAILED: \(failures)")
+        // 权限门控：本地预览模式允许且只改内存，清空后可恢复原始消息数
+        let sessFile = store.shardsDirectory.appendingPathComponent("sessions")
+        store.previewPermission = .localPreview
+        let before = try? FileManager.default.attributesOfItem(atPath: sessFile.path)[.modificationDate] as? Date
+        let allowedAppend = store.appendLocalMessage("本地预览测试")
+        let afterAppend = store.messagesForCurrent().count
+        check(allowedAppend && afterAppend == baseCount + 1, "本地预览权限允许追加预览消息")
+        store.clearLocalPreviewForCurrentSession()
+        let afterClear = store.messagesForCurrent().count
+        check(afterClear == baseCount && store.localPreviewCountForCurrent == 0, "清空当前会话本地预览后恢复磁盘原始消息数")
+        let after = try? FileManager.default.attributesOfItem(atPath: sessFile.path)[.modificationDate] as? Date
+        check(before == after, "本地预览操作不触碰磁盘分片目录修改时间")
+        check(store.selectedModel == store.activeModel && store.presets.contains(where: { $0.id == store.selectedPresetId }), "模型与预设选择统一到同一份状态且来自真实分片")
+
+        print(failures == 0 ? "SELF-TEST PASSED (15/15)" : "SELF-TEST FAILED: \(failures)")
         return failures == 0 ? 0 : 1
     }
 }

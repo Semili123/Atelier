@@ -52,7 +52,6 @@ struct SessionItem: Identifiable, Hashable {
     let messages: [ChatMessage]
     let isArchived: Bool
     let mvuStatData: [String: Any]
-    let mvuEnabled: Bool
     let modelId: String
 
     func hash(into hasher: inout Hasher) {

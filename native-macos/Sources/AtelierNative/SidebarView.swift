@@ -45,6 +45,22 @@ struct SidebarView: View {
             .padding(.top, 8)
             .padding(.bottom, 6)
 
+            if let err = store.loadError {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.caption)
+                    Text("读取数据分片失败：\(err)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.12))
+            }
+
             if store.sidebarMode == .play {
                 historyList
             } else {
@@ -161,8 +177,8 @@ struct SidebarView: View {
                 }
             }
         )) {
-            Section("人物卡库 · \(store.characters.count)") {
-                ForEach(store.characters) { card in
+            Section("人物卡库 · \(filteredCards.count)") {
+                ForEach(filteredCards) { card in
                     CardSidebarRow(card: card, image: store.cachedImage(for: card.avatarURL, maxPixel: 120))
                         .tag("card:\(card.id)")
                         .contextMenu {
@@ -178,6 +194,16 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
+    }
+
+    private var filteredCards: [CharacterCard] {
+        let q = store.sidebarQuery.trimmingCharacters(in: .whitespaces)
+        if q.isEmpty { return store.characters }
+        return store.characters.filter {
+            $0.name.localizedCaseInsensitiveContains(q)
+                || $0.description.localizedCaseInsensitiveContains(q)
+                || $0.tags.contains(where: { $0.localizedCaseInsensitiveContains(q) })
+        }
     }
 
     private func filteredSessions(for card: CharacterCard) -> [SessionItem] {

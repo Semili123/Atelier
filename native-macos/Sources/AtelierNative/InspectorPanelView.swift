@@ -135,10 +135,11 @@ struct CardDetailPanel: View {
                     .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
 
                     HStack(spacing: 8) {
-                        Button("改卡与体检") {
-                            store.statusBanner = "改卡工作台已整合到卡片详情入口；正式编辑写入需接入引擎桥后开放"
-                        }
                         Button("导出 JSON…") { store.exportCardJSON(card) }
+                        Button("查看世界书（\(card.loreEntries.count) 条）…") {
+                            store.settingsTab = "memory"
+                            openNativeSettingsWindow()
+                        }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -146,16 +147,28 @@ struct CardDetailPanel: View {
                     GroupBox {
                         DisclosureGroup(isExpanded: $expandedInfo) {
                             VStack(alignment: .leading, spacing: 8) {
-                                HStack(spacing: 6) {
-                                    Button("+ 剧本") { store.statusBanner = "卡片字段编辑将在引擎桥接阶段接入写回安全层" }
-                                        .buttonStyle(.bordered).controlSize(.mini)
-                                    Button("+ 角色描述") { store.statusBanner = "卡片字段编辑将在引擎桥接阶段接入写回安全层" }
-                                        .buttonStyle(.bordered).controlSize(.mini)
-                                    Button("+ 世界书") {
-                                        store.settingsTab = "memory"
-                                        openNativeSettingsWindow()
-                                    }
-                                    .buttonStyle(.bordered).controlSize(.mini)
+                                if !card.description.isEmpty {
+                                    Text("角色描述")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.secondary)
+                                    Text(card.description)
+                                        .font(.caption)
+                                        .lineLimit(8)
+                                        .textSelection(.enabled)
+                                }
+                                if !card.personality.isEmpty {
+                                    Text("性格")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.secondary)
+                                    Text(card.personality)
+                                        .font(.caption)
+                                        .lineLimit(5)
+                                        .textSelection(.enabled)
+                                }
+                                if card.description.isEmpty && card.personality.isEmpty && card.scenario.isEmpty && card.creatorNotes.isEmpty {
+                                    Text("该人物卡未填写描述字段")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
                                 }
                                 if !card.creatorNotes.isEmpty {
                                     Text("创作者说明")
@@ -188,6 +201,11 @@ struct CardDetailPanel: View {
                     GroupBox {
                         DisclosureGroup(isExpanded: $expandedGreetings) {
                             VStack(alignment: .leading, spacing: 10) {
+                                if !store.canAddLocalPreview {
+                                    Label("当前为「只读存档」权限：不可载入开场白预览", systemImage: "lock")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                                 ForEach(Array(card.allGreetings.prefix(10).enumerated()), id: \.offset) { idx, g in
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack {
@@ -195,10 +213,14 @@ struct CardDetailPanel: View {
                                                 .font(.caption.weight(.semibold))
                                             Spacer()
                                             Button("预览") {
-                                                previewGreeting(g)
+                                                if store.previewGreeting(g) {
+                                                    store.cardDetailId = nil
+                                                    store.mainTab = .chat
+                                                }
                                             }
                                             .buttonStyle(.link)
                                             .font(.caption)
+                                            .help(store.canAddLocalPreview ? "在正文载入该开场白（仅内存）" : "当前为只读存档权限，请在输入框左下角切换为本地预览")
                                         }
                                         Text(String(g.prefix(90)) + (g.count > 90 ? "…" : ""))
                                             .font(.caption)
@@ -220,17 +242,6 @@ struct CardDetailPanel: View {
                 .padding(12)
             }
         }
-    }
-
-    private func previewGreeting(_ text: String) {
-        let key = store.currentSession?.key ?? "local-\(card.id)"
-        var list = store.localMessages[key] ?? []
-        list.removeAll { $0.isLocalPreview }
-        list.append(ChatMessage(id: "preview-\(UUID().uuidString)", role: "assistant", content: text, createdAt: ISO8601DateFormatter().string(from: Date()), isLocalPreview: true, imageURLs: []))
-        store.localMessages[key] = list
-        store.cardDetailId = nil
-        store.mainTab = .chat
-        store.statusBanner = "已在正文载入该开场白预览（仅内存，不写回存档）"
     }
 }
 
@@ -299,11 +310,10 @@ struct StatusContextForm: View {
 
             Section("剧情状态 · \(effectiveMvu.isEmpty ? "未初始化" : "示例预览")") {
                 if effectiveMvu.isEmpty {
-                    Text("启用后，后台模型会在每轮对话后更新状态。当前会话磁盘数据尚无已结算变量。")
+                    Text("当前会话磁盘数据尚无已结算变量。可载入一组示例变量，仅用于预览状态卡的分组样式（不写回存档）。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Toggle("启用 MVU 自动结算（本局预览）", isOn: $store.autoMvuSettle)
-                    Button("载入示例变量预览样式") {
+                    Button("载入示例变量（仅内存）") {
                         if let key = store.selectedSessionKey {
                             store.localMvuOverrides[key] = [
                                 "世界": ["时间": "第 1 天 · 傍晚", "当前地点": "故事起点", "天气": "微雨"],
@@ -396,64 +406,84 @@ struct StatusContextForm: View {
 
 struct SessionSettingsForm: View {
     @EnvironmentObject var store: Store
-    @State private var stageOpen = false
-    @State private var toolsOpen = false
-    @State private var bgToolsOpen = false
-    @State private var skillOpen = false
 
     var body: some View {
         Form {
-            Section("预设") {
-                Picker("当前预设", selection: $store.sessionPresetId) {
+            Section("预设与模型") {
+                Picker("当前预设", selection: $store.selectedPresetId) {
                     ForEach(store.presets) { p in
                         Text(p.name).tag(p.id)
                     }
                 }
-                Picker("候选数量", selection: $store.sessionCandidateMode) {
-                    Text("少量候选").tag("少量候选")
-                    Text("标准候选").tag("标准候选")
-                    Text("大量候选").tag("大量候选")
+                if let preset = store.presets.first(where: { $0.id == store.selectedPresetId }) {
+                    LabeledContent("默认温度") {
+                        Text(String(format: "%.2f", preset.temperature))
+                            .foregroundStyle(.secondary)
+                    }
+                    LabeledContent("系统提示词") {
+                        Text("\(preset.systemPrompt.count) 字")
+                            .foregroundStyle(.secondary)
+                    }
+                    if !preset.authorNote.isEmpty {
+                        LabeledContent("作者注") {
+                            Text(String(preset.authorNote.prefix(40)) + (preset.authorNote.count > 40 ? "…" : ""))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                    }
                 }
-            }
-
-            Section {
-                DisclosureGroup("舞台", isExpanded: $stageOpen) {
-                    Toggle("启用立绘与场景背景", isOn: $store.stageEnabled)
-                    Text("舞台素材与表现参数本局生效")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 2)
-            }
-
-            Section("模型") {
                 Picker("前台模型", selection: $store.selectedModel) {
                     ForEach(store.models, id: \.self) { Text($0).tag($0) }
                 }
-                Picker("后台模型", selection: $store.bgModelChoice) {
-                    Text("跟随前台模型").tag("跟随前台模型")
-                    ForEach(store.models, id: \.self) { Text($0).tag($0) }
+                if !store.providerName.isEmpty {
+                    LabeledContent("提供方") {
+                        Text(store.providerName)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
-            Section("功能") {
-                Toggle("前台生成候选项", isOn: $store.quickOptionsEnabled)
-                Toggle("自动 MVU 结算", isOn: $store.autoMvuSettle)
-                Toggle("叙事阻尼器", isOn: $store.enableDamping)
+            Section("本地预览权限") {
+                Picker("权限", selection: Binding(
+                    get: { store.previewPermission },
+                    set: { store.setPreviewPermission($0) }
+                )) {
+                    ForEach(PreviewPermission.allCases) { perm in
+                        Text(perm.rawValue).tag(perm)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                Text(store.previewPermission.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("当前会话本地预览：\(store.localPreviewCountForCurrent) 条")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("清空") { store.clearLocalPreviewForCurrentSession() }
+                        .controlSize(.small)
+                        .disabled(store.localPreviewCountForCurrent == 0)
+                }
             }
 
-            Section {
-                DisclosureGroup("前台工具 · 3", isExpanded: $toolsOpen) {
-                    LabeledContent("剧情罗盘核对") { Toggle("", isOn: $store.autoCheckDice).labelsHidden() }
-                    LabeledContent("结构化候选项") { Toggle("", isOn: $store.quickOptionsEnabled).labelsHidden() }
-                    LabeledContent("正文方向校正") { Toggle("", isOn: $store.enableDamping).labelsHidden() }
-                }
-                DisclosureGroup("后台工具 · 2", isExpanded: $bgToolsOpen) {
-                    LabeledContent("记忆簿提取") { Toggle("", isOn: $store.autoMvuSettle).labelsHidden() }
-                    LabeledContent("世界书向量检索") { Toggle("", isOn: .constant(false)).labelsHidden() }
-                }
-                DisclosureGroup("写作 Skill", isExpanded: $skillOpen) {
-                    Text("写作 Skill 配置将在引擎桥接后同步现有目录。")
+            Section("当前会话") {
+                if let s = store.currentSession {
+                    LabeledContent("角色") {
+                        Text(store.currentCharacter?.name ?? "—").foregroundStyle(.secondary)
+                    }
+                    LabeledContent("会话") {
+                        Text("\(s.displayTitle) · \(s.timeLabel)").foregroundStyle(.secondary)
+                    }
+                    LabeledContent("磁盘消息") {
+                        Text("\(s.messages.count) 条").foregroundStyle(.secondary)
+                    }
+                    LabeledContent("存档记录模型") {
+                        Text(s.modelId.isEmpty ? "未记录" : s.modelId).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("尚未选择会话")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

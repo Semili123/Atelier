@@ -81,7 +81,7 @@ struct CommandPaletteView: View {
             PaletteItem(id: "cmd-status", title: "切换到酒馆状态", subtitle: "右栏 · 剧情变量与罗盘", icon: "rectangle.righthalf.inset.filled") {
                 self.store.cardDetailId = nil; self.store.inspectorTab = .status; self.store.showInspector = true
             },
-            PaletteItem(id: "cmd-session", title: "打开本局设置", subtitle: "右栏 · 预设与本局开关", icon: "slider.horizontal.3") {
+            PaletteItem(id: "cmd-session", title: "打开本局设置", subtitle: "右栏 · 预设、模型与本地预览权限", icon: "slider.horizontal.3") {
                 self.store.cardDetailId = nil; self.store.inspectorTab = .session; self.store.showInspector = true
             },
             PaletteItem(id: "cmd-gallery", title: "打开画廊页", subtitle: "中栏 · 立绘与画廊作品", icon: "photo.on.rectangle") {

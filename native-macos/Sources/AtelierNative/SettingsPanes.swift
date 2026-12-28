@@ -8,9 +8,6 @@ struct NativeSettingsRootView: View {
             ModelSettingsPane()
                 .tabItem { Label("模型与 API", systemImage: "cpu") }
                 .tag("model")
-            GenerationSettingsPane()
-                .tabItem { Label("生成", systemImage: "slider.horizontal.3") }
-                .tag("generation")
             PromptSettingsPane()
                 .tabItem { Label("提示词", systemImage: "text.alignleft") }
                 .tag("prompts")
@@ -20,9 +17,6 @@ struct NativeSettingsRootView: View {
             AppearanceSettingsPane()
                 .tabItem { Label("外观", systemImage: "paintbrush") }
                 .tag("appearance")
-            MediaSettingsPane()
-                .tabItem { Label("语音与配图", systemImage: "speaker.wave.2") }
-                .tag("media")
             DataSettingsPane()
                 .tabItem { Label("扩展与数据", systemImage: "externaldrive") }
                 .tag("data")
@@ -32,6 +26,16 @@ struct NativeSettingsRootView: View {
         }
         .padding(12)
         .frame(minWidth: 700, idealWidth: 760, minHeight: 480, idealHeight: 540)
+        .onAppear { normalizeTab() }
+        .onChange(of: store.settingsTab) { _, _ in normalizeTab() }
+    }
+
+    private static let validTabs: Set<String> = ["model", "prompts", "memory", "appearance", "data", "mapping"]
+
+    private func normalizeTab() {
+        if !Self.validTabs.contains(store.settingsTab) {
+            store.settingsTab = "model"
+        }
     }
 }
 
@@ -65,35 +69,7 @@ struct ModelSettingsPane: View {
                 }
             }
             Section("安全边界") {
-                Text("API Key 仍保存在 macOS 钥匙串中，原生样品不读取、不上传、不写入钥匙串。样品内模型切换仅用于界面联动。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .formStyle(.grouped)
-    }
-}
-
-struct GenerationSettingsPane: View {
-    @EnvironmentObject var store: Store
-    var body: some View {
-        Form {
-            Section("采样与上下文") {
-                HStack {
-                    Slider(value: $store.temperatureDefault, in: 0...2, step: 0.05)
-                    Text(String(format: "%.2f", store.temperatureDefault))
-                        .monospacedDigit()
-                        .frame(width: 40)
-                }
-                Picker("上下文长度 (tokens)", selection: $store.contextLength) {
-                    ForEach([8192, 16384, 32768, 65536, 131072], id: \.self) { n in
-                        Text("\(n)").tag(n)
-                    }
-                }
-                Toggle("默认开启深度思考", isOn: $store.deepThinkingDefault)
-            }
-            Section("说明") {
-                Text("此页对应原右栏「生成参数」。在原生设置窗口调整的是样品内存预览值，不会覆盖你正在使用的 Tauri 版本配置。")
+                Text("API Key 仍保存在 macOS 钥匙串中，原生样品不读取、不上传、不写入钥匙串。模型选择与输入框、右栏「本局设置」保持同步；样品不调用模型 API。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -105,10 +81,10 @@ struct GenerationSettingsPane: View {
 struct PromptSettingsPane: View {
     @EnvironmentObject var store: Store
     var body: some View {
-        let current = store.presets.first(where: { $0.id == store.activePresetId }) ?? store.presets.first
+        let current = store.presets.first(where: { $0.id == store.selectedPresetId }) ?? store.presets.first
         Form {
             Section("预设选择") {
-                Picker("预设", selection: $store.activePresetId) {
+                Picker("预设", selection: $store.selectedPresetId) {
                     ForEach(store.presets) { p in
                         Text(p.name).tag(p.id)
                     }
@@ -250,38 +226,6 @@ struct AppearanceSettingsPane: View {
     }
 }
 
-struct MediaSettingsPane: View {
-    @EnvironmentObject var store: Store
-    @State private var ttsVoice = "默认音色"
-    @State private var imageStyle = "角色立绘一致"
-    var body: some View {
-        Form {
-            Section("语音合成（TTS API）") {
-                Picker("默认音色", selection: $ttsVoice) {
-                    ForEach(["默认音色", "温柔女声", "低沉男声", "清冷少女"], id: \.self) { Text($0).tag($0) }
-                }
-                Text("对应原右栏「画廊与配图」里的 TTS 接口参数。接口地址与密钥由正式引擎桥接统一读取钥匙串。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Section("AI 配图 API") {
-                Picker("默认配图类型", selection: $imageStyle) {
-                    ForEach(["角色立绘一致", "场景氛围插图", "剧情关键帧"], id: \.self) { Text($0).tag($0) }
-                }
-                HStack {
-                    Spacer()
-                    Button("打开中栏「画廊」页签") {
-                        store.mainTab = .gallery
-                        NSApp.sendAction(#selector(NSWindow.close), to: NSApp.keyWindow, from: nil)
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-            }
-        }
-        .formStyle(.grouped)
-    }
-}
-
 struct DataSettingsPane: View {
     @EnvironmentObject var store: Store
     var body: some View {
@@ -302,7 +246,7 @@ struct DataSettingsPane: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section("快捷指令（原扩展脚本中的高频项）") {
+            Section("快捷指令（输入框 + 菜单可直接填入）") {
                 ForEach(store.quickCommands) { cmd in
                     VStack(alignment: .leading, spacing: 2) {
                         Text(cmd.name).font(.callout.weight(.medium))

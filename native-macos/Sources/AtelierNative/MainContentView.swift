@@ -190,10 +190,17 @@ struct MainContentView: View {
                 HStack(spacing: 10) {
                     Button("载入开场白预览") { store.previewGreeting() }
                         .buttonStyle(.borderedProminent)
+                        .disabled(!store.canAddLocalPreview)
+                        .help(store.canAddLocalPreview ? "在内存中载入当前角色开场白" : "当前为只读存档权限：请先在输入框左下角切换为本地预览")
                     Button("查看人物卡详情") {
                         if let c = store.currentCharacter { store.openCardDetail(c) }
                     }
                     .buttonStyle(.bordered)
+                }
+                if !store.canAddLocalPreview {
+                    Label("当前为「只读存档」权限：仅浏览磁盘存档，不载入本地预览", systemImage: "lock")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 Spacer()
                 Spacer()
@@ -290,6 +297,10 @@ struct ComposerFooter: View {
     @EnvironmentObject var store: Store
     @FocusState private var editorFocused: Bool
 
+    private var canSend: Bool {
+        store.canAddLocalPreview && !store.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
         VStack(spacing: 8) {
             if let banner = store.statusBanner {
@@ -317,31 +328,22 @@ struct ComposerFooter: View {
             }
 
             HStack(spacing: 8) {
-                Button {
-                    store.statusBanner = "候选项引擎桥接将在下一阶段接入（当前位置与原生控件已按 DSH 布局就位）"
-                } label: {
-                    Label("生成候选项", systemImage: "list.bullet.rectangle")
-                }
-                Button {
-                    store.statusBanner = "已收到重新生成指令；正式推理将接入 Rust chat_stream 桥接，当前不触发 API 调用"
-                } label: {
-                    Label("重新生成正文", systemImage: "arrow.clockwise")
-                }
                 Menu {
-                    Button("以草稿方式输入继续指令") {
+                    Button("填入「继续剧情」") {
                         store.draftText = "继续剧情"
                         editorFocused = true
                     }
-                    Button("代写我的下一句") {
-                        store.statusBanner = "代写功能位置已整合到「更多」菜单，引擎桥接后开放真实生成"
-                    }
+                    Button("清空输入草稿") { store.draftText = "" }
+                        .disabled(store.draftText.isEmpty)
                     Divider()
-                    Button("剧情罗盘核对") {
-                        store.inspectorTab = .status
-                        store.showInspector = true
-                        store.statusBanner = "已在右栏「酒馆状态」打开剧情状态视图"
-                    }
                     Button("命运骰子检定…") { store.showDiceSheet = true }
+                    Button("快速跳转与命令 (⌘K)…") { store.showCommandPalette = true }
+                    Divider()
+                    Button("打开模型与 API 设置…") {
+                        store.settingsTab = "model"
+                        openNativeSettingsWindow()
+                    }
+                    Button("在访达打开数据目录") { store.openDataFolderInFinder() }
                 } label: {
                     Label("更多", systemImage: "chevron.down")
                         .labelStyle(.titleAndIcon)
@@ -351,7 +353,7 @@ struct ComposerFooter: View {
                 .buttonStyle(.bordered)
                 .fixedSize()
                 Spacer()
-                Text("只读分片 · 原生样品")
+                Text("磁盘只读分片 · 本地预览 \(store.localPreviewCountForCurrent) 条")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
@@ -396,20 +398,31 @@ struct ComposerFooter: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .frame(width: 28)
-                    .help("快捷指令与附件入口")
+                    .help("快捷指令与数据目录")
 
                     Menu {
-                        Toggle("自动 MVU 结算（本局）", isOn: $store.autoMvuSettle)
-                        Toggle("叙事阻尼器", isOn: $store.enableDamping)
-                        Toggle("自动骰子检定", isOn: $store.autoCheckDice)
+                        ForEach(PreviewPermission.allCases) { perm in
+                            Toggle(perm.rawValue, isOn: Binding(
+                                get: { store.previewPermission == perm },
+                                set: { isOn in
+                                    if isOn { store.setPreviewPermission(perm) }
+                                }
+                            ))
+                        }
                         Divider()
-                        Text("样品模式下所有改动仅存在内存")
+                        Button("清空当前会话本地预览（\(store.localPreviewCountForCurrent) 条）") {
+                            store.clearLocalPreviewForCurrentSession()
+                        }
+                        .disabled(store.localPreviewCountForCurrent == 0)
+                        Divider()
+                        Text(store.previewPermission.detail)
                     } label: {
-                        Label("本地预览权限", systemImage: "hand.raised")
+                        Label("本地预览权限：\(store.previewPermission.rawValue)", systemImage: store.previewPermission.iconName)
                             .font(.caption)
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
+                    .help("本地预览权限：\(store.previewPermission.detail)")
 
                     Spacer()
 
@@ -445,12 +458,12 @@ struct ComposerFooter: View {
                             .font(.system(size: 14, weight: .bold))
                             .foregroundStyle(.white)
                             .frame(width: 28, height: 28)
-                            .background(Color.accentColor, in: Circle())
+                            .background(canSend ? Color.accentColor : Color.secondary.opacity(0.35), in: Circle())
                     }
                     .buttonStyle(.plain)
                     .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(store.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .help("发送为本地预览消息 (⌘↵)")
+                    .disabled(!canSend)
+                    .help(canSend ? "发送为本地预览消息 (⌘↵)" : (store.canAddLocalPreview ? "输入内容后可发送到本地预览流 (⌘↵)" : "当前为「只读存档」权限：请先切换为「本地预览」"))
                 }
                 .padding(.horizontal, 10)
                 .padding(.bottom, 8)
