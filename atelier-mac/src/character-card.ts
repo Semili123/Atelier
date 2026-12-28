@@ -1,3 +1,4 @@
+import { extractCharxPackage } from "../../atelier-core/src/charx.ts";
 import type { CharacterCard, Preset, WorldInfoEntry } from "@core/types.ts";
 import { newId, nowIso } from "./state.ts";
 
@@ -258,9 +259,17 @@ export function parseExampleBlocks(raw: string): string[] {
 export async function importCharacterCard(file: File, base: Preset): Promise<CharacterCard> {
   if (file.size > 32 * 1024 * 1024) throw new Error("角色卡文件不能超过 32 MB");
   const png = file.name.toLowerCase().endsWith(".png") || file.type === "image/png";
+  const charx = file.name.toLowerCase().endsWith(".charx") || file.type === "application/zip";
   let raw: unknown;
+  let charxAssets: Array<{ path: string; name: string; mime: string; bytes: Uint8Array }> = [];
   try {
-    raw = png ? pngCardJson(new Uint8Array(await file.arrayBuffer())) : JSON.parse(await file.text());
+    if (charx) {
+      const pkg = await extractCharxPackage(new Uint8Array(await file.arrayBuffer()));
+      raw = pkg.cardJson;
+      charxAssets = pkg.assets;
+    } else {
+      raw = png ? pngCardJson(new Uint8Array(await file.arrayBuffer())) : JSON.parse(await file.text());
+    }
   } catch (error) {
     if (error instanceof Error && error.message.includes("PNG")) throw error;
     throw new Error("无法读取角色卡，请选择有效的 JSON 或 PNG 文件");
@@ -308,6 +317,22 @@ export async function importCharacterCard(file: File, base: Preset): Promise<Cha
     },
   };
   if (png) card.sourceImageUrl = `data:image/png;base64,${base64Encode(new Uint8Array(await file.arrayBuffer()))}`;
+  if (charx && charxAssets.length) {
+    const toDataUrl = (a: { mime: string; bytes: Uint8Array }) => `data:${a.mime};base64,${base64Encode(a.bytes)}`;
+    const icon = charxAssets.find(a => /icon|avatar|portrait/i.test(a.name)) ?? charxAssets[0];
+    if (icon && icon.bytes.length <= 8 * 1024 * 1024) card.avatarUrl = toDataUrl(icon);
+    const bg = charxAssets.find(a => /bg|background|scene/i.test(a.name));
+    if (bg && bg.bytes.length <= 8 * 1024 * 1024) card.portraitUrl = toDataUrl(bg);
+    // 解析 embeded:// 资产引用（CHARX 内嵌资产标准 URI）
+    const resolveRefs = (txt: string): string => txt.replace(/embeded:\/\/[^\s"')\]]+/g, (uri) => {
+      const key = uri.slice("embeded://".length).toLowerCase();
+      const hit = charxAssets.find(a => a.path.toLowerCase() === key || a.path.toLowerCase().endsWith("/" + key) || a.name.toLowerCase() === key);
+      return hit && hit.bytes.length <= 4 * 1024 * 1024 ? toDataUrl(hit) : uri;
+    });
+    card.description = resolveRefs(card.description);
+    card.scenario = resolveRefs(card.scenario);
+    card.firstMessage = resolveRefs(card.firstMessage);
+  }
   if (text(atelier.avatarUrl).startsWith("data:image/")) card.avatarUrl = text(atelier.avatarUrl);
   if (text(atelier.portraitUrl).startsWith("data:image/")) card.portraitUrl = text(atelier.portraitUrl);
   if (Array.isArray(atelier.scenes)) {

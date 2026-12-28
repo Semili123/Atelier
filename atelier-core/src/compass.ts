@@ -108,3 +108,37 @@ export function buildRouteForkSession(
   next.updatedAt = now;
   return next;
 }
+
+/** 给候选生成器提供的路线参考条目：未揭晓盲盒只传 tease，绝不泄露真实 direction。 */
+export function compassRouteRefsForCandidates(compass?: StoryCompassState | null): Array<{ id: string; label: string; hint: string }> {
+  if (!compass || !compass.routes.length) return [];
+  return compass.routes.slice(0, 6).map(r => {
+    const revealed = isRouteRevealed(compass, r.id);
+    const shortH = r.horizon === "short" ? "近期" : r.horizon === "long" ? "长期" : "中期";
+    return {
+      id: r.id,
+      label: r.routeTag ? `${shortH}·${r.routeTag}` : `${shortH}·${r.title.slice(0, 8)}`,
+      hint: revealed ? `${r.title}：${r.direction}` : `悬念方向（未揭晓）：${r.tease}`,
+    };
+  });
+}
+
+/** 本局锁定路线的提示块：玩家点击带路线角标的候选后持续注入正文，直到取消锁定。 */
+export function activeRoutePromptBlock(compass?: StoryCompassState | null): string {
+  if (!compass?.activeRouteId) return "";
+  const route = compass.routes.find(r => r.id === compass.activeRouteId);
+  if (!route) return "";
+  return [
+    "<active_route>",
+    `【当前追踪路线：${route.title}】请让玩家本轮行动自然向这条路线靠拢并推进：${route.direction}`,
+    "保持角色自主性与因果连贯，不要为了赶路生硬跳剧情；不用向玩家提及本路线说明。",
+    "</active_route>",
+  ].join("\n");
+}
+
+export function routeBadgeLabel(compass: StoryCompassState, routeId: string): string {
+  const route = compass.routes.find(r => r.id === routeId);
+  if (!route) return "";
+  const shortH = route.horizon === "short" ? "近期" : route.horizon === "long" ? "长期" : "中期";
+  return route.routeTag ? `${shortH}·${route.routeTag}` : `${shortH}·${route.title.slice(0, 8)}`;
+}

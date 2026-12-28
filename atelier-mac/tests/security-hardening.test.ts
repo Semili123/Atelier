@@ -19,7 +19,10 @@ test("CSP：禁止 JS eval 与远程脚本，限制 iframe/object/base/form，�
   assert.ok(!scriptTokens.includes("'unsafe-inline'"));
   assert.ok(!scriptTokens.includes("https:") && !scriptTokens.includes("http:"));
   assert.equal(csp["object-src"], "'none'");
-  assert.equal(csp["frame-src"], "'none'");
+  // 仅放行本应用独立源 statusbar:// 沙盒 iframe（CSP meta 为 'self' 与 Windows/Android http://statusbar.localhost），不放行任何 https/http 外部 frame
+  assert.equal(csp["frame-src"], "'self' statusbar: http://statusbar.localhost");
+  assert.ok(!csp["frame-src"].includes("https:") && !csp["frame-src"].split(/\s+/).includes("http:"));
+  assert.equal(csp["child-src"], undefined);
   assert.equal(csp["base-uri"], "'none'");
   const connectTokens = csp["connect-src"].split(/\s+/);
   assert.ok(connectTokens.includes("ipc:") && connectTokens.includes("http://ipc.localhost"));

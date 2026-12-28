@@ -2665,3 +2665,31 @@ button:focus-visible, summary:focus-visible, input:focus-visible, textarea:focus
 .patch-before { color: var(--text-3); text-decoration: line-through; word-break: break-word; }
 .patch-after { color: var(--text); word-break: break-word; margin-top: 2px; }
 .link-btn { text-decoration: none; display: inline-flex; align-items: center; }
+
+/* 第一档/第二档新增：思考折叠、隔离状态栏 iframe、罗盘路线角标 */
+.reasoning-box {
+  margin: 0 0 8px;
+  border-left: 3px solid var(--border, rgba(140, 120, 100, 0.35));
+  background: var(--surface-muted, rgba(140, 120, 100, 0.07));
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 0.86em;
+  color: var(--muted, #8a7f75);
+}
+.reasoning-box summary { cursor: pointer; font-weight: 500; user-select: none; }
+.reasoning-body { margin-top: 6px; white-space: pre-wrap; word-break: break-word; line-height: 1.6; }
+.statusbar-frame {
+  display: block; width: 100%; min-height: 120px; border: 0; border-radius: 10px;
+  margin-top: 10px; background: transparent; color-scheme: normal;
+}
+.statusbar-loading, .statusbar-fallback {
+  margin-top: 10px; padding: 10px 12px; border-radius: 8px; font-size: 12px;
+  border: 1px dashed var(--border, rgba(140, 120, 100, 0.4)); color: var(--muted, #8a7f75);
+}
+.route-badge {
+  display: inline-block; font-size: 10px; line-height: 1.4; padding: 1px 6px; margin-right: 6px;
+  border-radius: 999px; background: rgba(180, 120, 50, 0.16); color: var(--accent, #b47832);
+  vertical-align: middle; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.composer-mini-action { font-size: 12px; white-space: nowrap; }
+.play-section .field { margin-top: 6px; }

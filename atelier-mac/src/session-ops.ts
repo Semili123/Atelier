@@ -1,3 +1,5 @@
+import { tokenizeRedactions } from "../../atelier-core/src/redaction.ts";
+import { stripMvuBlocks } from "../../atelier-core/src/mvu.ts";
 import type { ChatSession } from "@core/types.ts";
 import { createSession, newId, nowIso, type AppState } from "./state.ts";
 
@@ -71,6 +73,11 @@ export interface MessageSearchHit {
   groupId?: string;
 }
 
+/** Mask covered words before truncating: a slice may otherwise cut off a closing tag. */
+export function historyPreview(content: string): string {
+  return tokenizeRedactions(stripMvuBlocks(content)).map(t => t.type === "text" ? t.text : "▰▰▰").join("");
+}
+
 /** 跨所有角色当前会话、归档会话与群聊会话检索消息内容。 */
 export function searchMessagesAcrossChats(state: AppState, query: string, limit = 40): MessageSearchHit[] {
   const q = query.trim().toLowerCase();
@@ -82,10 +89,10 @@ export function searchMessagesAcrossChats(state: AppState, query: string, limit 
   ];
   const pushSession = (session: ChatSession | undefined, owner: (typeof owners)[number], isArchived: boolean) => {
     if (!session || hits.length >= limit) return;
-    const title = session.title?.trim() || session.messages.find(m => m.role === "user")?.content.slice(0, 16) || "对话";
+    const title = session.title?.trim() || historyPreview(session.messages.find(m => m.role === "user")?.content ?? "").slice(0, 16) || "对话";
     for (const m of session.messages) {
       if (hits.length >= limit) break;
-      const text = m.content || "";
+      const text = historyPreview(m.content || "");
       const idx = text.toLowerCase().indexOf(q);
       if (idx < 0) continue;
       const start = Math.max(0, idx - 24);

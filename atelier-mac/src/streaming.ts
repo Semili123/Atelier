@@ -33,6 +33,14 @@ import { maybeAutoSpeakMessage } from "./tts-controller.ts";
 import { applySessionPresetMode, buildPlayPromptExtras, resolveForegroundRoute } from "../../atelier-core/src/play-settings.ts";
 import { clearSessionCandidates, generateCandidatesForSession } from "./candidate-controller.ts";
 import { runMvuSettlement } from "./mvu-controller.ts";
+import { splitInlineThink, mergeReasoning } from "../../atelier-core/src/reasoning.ts";
+import { parseInlineChecks, rollInlineChecks, buildAutoCheckContinuationGuidance, formatAutoCheckCardContent, AUTO_CHECK_PROMPT_BLOCK } from "../../atelier-core/src/auto-check.ts";
+import { activeRoutePromptBlock } from "../../atelier-core/src/compass.ts";
+import { isStScriptInput } from "../../atelier-core/src/stscript.ts";
+import { executeStScriptOnSession } from "./stscript-controller.ts";
+import { runDamperPreflight } from "./damper-controller.ts";
+import { runPostTurnNarrativeAudit } from "./narrative-audit.ts";
+import type { CompleteRequestFn } from "./background-llm.ts";
 import { showToast } from "./app-render.ts";
 import { streamCharacterName, activeCharacter, activeSession, sceneCard, memoryText, markMemoryDirty, activePreset, activeProvider, providerKey, previewModel, contextPreset, runTrackedExtension } from "./app-domain.ts";
 import { resolveSessionContext } from "./context-binding.ts";
@@ -52,6 +60,10 @@ export function autoGrow(el: HTMLTextAreaElement): void {
   el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
 }
 
+function escapeHtmlLocal(text: string): string {
+  return text.replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]!);
+}
+
 export function updateStreamingBubble(): void {
   if (!streaming) return;
   if (streaming.sessionId) { if (activeSession().id !== streaming.sessionId) return; }
@@ -61,7 +73,28 @@ export function updateStreamingBubble(): void {
     render();
     return;
   }
-  const streamShown = parseResponseOptions(displayAssistantText(stripMvuBlocks(streaming.text)), true).text;
+  const thinkSplit = splitInlineThink(streaming.text);
+  const shownSource = thinkSplit.content;
+  const combinedReasoning = mergeReasoning(streaming.reasoning, thinkSplit.reasoning) ?? "";
+  let reasonEl = document.getElementById("stream-reasoning");
+  if (!reasonEl) {
+    el.insertAdjacentHTML("beforebegin", `<div id="stream-reasoning" class="stream-reasoning-slot"></div>`);
+    reasonEl = document.getElementById("stream-reasoning");
+  }
+  if (reasonEl) {
+    const sig = `${combinedReasoning.length}:${combinedReasoning.slice(-30)}`;
+    if (reasonEl.dataset.sig !== sig) {
+      reasonEl.dataset.sig = sig;
+      reasonEl.innerHTML = combinedReasoning
+        ? `<details class="reasoning-box" open><summary>思考过程（${combinedReasoning.length} 字）</summary><div class="reasoning-body">${escapeHtmlLocal(combinedReasoning)}</div></details>`
+        : "";
+    }
+  }
+  if (streaming.genMode === "impersonate") {
+    const input = document.querySelector<HTMLTextAreaElement>("#composer-input");
+    if (input) { input.value = shownSource; autoGrow(input); }
+  }
+  const streamShown = parseResponseOptions(displayAssistantText(stripMvuBlocks(shownSource)), true).text;
   el.innerHTML = renderRedactionAwareHtml(streamShown, renderRichText, `stream:${streaming.streamId}`, streaming.session.play?.redactKind ?? "bar") ?? renderRichText(streamShown);
   el.classList.remove("pending");
   el.classList.add("streaming");
@@ -74,7 +107,7 @@ export function humanizeError(message: string): string {
     return "缺少 API Key：请在右侧为当前平台填入密钥，或改用本地模型地址";
   }
   if (message.includes("missing_base_url")) return "当前平台缺少 Base URL，请在右侧填写";
-  if (message.includes("missing_model")) return "请先在聊天头部选择一个模型";
+  if (message.includes("missing_model")) return "请在设置中配置模型，再从输入框右下角选择";
   return message;
 }
 
@@ -172,7 +205,10 @@ export async function finishStream(streamId: string, mode: "done" | "aborted" | 
     diagnostic.error = message;
   }
   const anchorValidAtStart = isStreamAnchorLive(s);
-  let finalText = s.text;
+  const initialThink = splitInlineThink(s.text);
+  let finalText = initialThink.content;
+  const finalReasoning = mergeReasoning(s.reasoning, initialThink.reasoning) ?? "";
+  let pendingCheckResults: ReturnType<typeof rollInlineChecks> | null = null;
   if (mode === "done" && finalText.trim() && anchorValidAtStart) {
     try {
       for (const extension of (state.extensions ?? []).filter(e => e.enabled && e.script?.trim())) {
@@ -196,7 +232,29 @@ export async function finishStream(streamId: string, mode: "done" | "aborted" | 
   const commitable = s.finishing ? isStreamAnchorLive(s) : false;
   let committedPartial = false;
   if (commitable) {
-    if (s.replaceMessageId) {
+    if (mode === "done" && s.session.play?.autoCheck && (s.autoCheckDepth ?? 0) === 0 && !s.genMode) {
+      const parsedChecks = parseInlineChecks(finalText);
+      if (parsedChecks.requests.length) {
+        finalText = parsedChecks.cleanedText || "（角色正在进行行动检定）";
+        pendingCheckResults = rollInlineChecks(s.session.mvu?.statData, parsedChecks.requests);
+      }
+    }
+    if (s.genMode === "impersonate") {
+      // 代写玩家台词不落库，在下方完成后写入输入框
+    } else if (s.genMode === "continue" && s.continueMessageId) {
+      const target = s.session.messages.find(m => m.id === s.continueMessageId);
+      if (target && finalText.trim()) {
+        const endsAscii = /[A-Za-z0-9]$/.test(target.content) && /^[A-Za-z0-9]/.test(finalText.trimStart());
+        target.content = target.content + (endsAscii ? " " : "") + finalText.trimStart();
+        const mergedR = mergeReasoning(target.reasoning, finalReasoning);
+        if (mergedR) target.reasoning = mergedR;
+        target.model = s.model;
+        target.aborted = mode !== "done" ? true : undefined;
+        s.session.updatedAt = nowIso();
+        markMemoryDirty(s.session, target.id);
+        advanceStory(s.session);
+      }
+    } else if (s.replaceMessageId) {
       const existing = s.session.messages.find((m) => m.id === s.replaceMessageId);
       const partialOk = mode === "error" && finalText.trim().length > 0;
       if (existing && (mode === "done" || mode === "aborted" || partialOk) && finalText.trim()) {
@@ -214,6 +272,8 @@ export async function finishStream(streamId: string, mode: "done" | "aborted" | 
         else existing.contextContent = undefined;
         existing.content = finalText;
         if (s.speakerId) { existing.speakerId = s.speakerId; existing.speakerName = s.speakerName; }
+        if (finalReasoning) existing.reasoning = finalReasoning;
+        if (s.damperNote) existing.damperNote = s.damperNote;
         existing.model = s.model;
         existing.aborted = mode !== "done" ? true : undefined;
         if (s.command) {
@@ -227,6 +287,8 @@ export async function finishStream(streamId: string, mode: "done" | "aborted" | 
         id: newId("msg"),
         role: "assistant",
         content: finalText,
+        ...(finalReasoning ? { reasoning: finalReasoning } : {}),
+        ...(s.damperNote ? { damperNote: s.damperNote } : {}),
         ...(s.speakerId ? { speakerId: s.speakerId, speakerName: s.speakerName } : {}),
         createdAt: nowIso(),
         model: s.model,
@@ -255,19 +317,43 @@ export async function finishStream(streamId: string, mode: "done" | "aborted" | 
         "模型未返回正文，请检查回复长度和思考参数后重试。");
     }
   }
+  if (s.genMode === "impersonate" && mode === "done" && commitable) {
+    const cleanedImpersonate = finalText.trim().replace(/^(?:[「"'])([\s\S]*?)(?:[」"'])$/g, "$1").trim();
+    if (cleanedImpersonate) {
+      set.draft(cleanedImpersonate);
+      set.notice(`已代写「${s.session.personaName || "玩家"}」的回复并填入输入框，可直接修改后发送。`);
+    } else {
+      set.notice("模型未生成可用的代写台词，请重试。");
+    }
+    render();
+    scheduleSave();
+    document.querySelector<HTMLTextAreaElement>("#composer-input")?.focus();
+    return;
+  }
+  if (pendingCheckResults?.length && commitable) {
+    for (const item of pendingCheckResults) {
+      s.session.messages.push({ id: newId("dice"), role: "user", content: formatAutoCheckCardContent(item.record, item.reason), dice: item.record, createdAt: nowIso() });
+    }
+    advanceStory(s.session);
+    s.session.pendingGuidance = buildAutoCheckContinuationGuidance(pendingCheckResults);
+    s.session.updatedAt = nowIso();
+    scheduleSave();
+    render();
+    void startResponse(s.session, undefined, undefined, undefined, "", { autoCheckDepth: (s.autoCheckDepth ?? 0) + 1 });
+    return;
+  }
   render();
   scheduleSave();
   if (mode === "done" && commitable) maybeAutoSummarize(s.ownerKey ?? s.charId, s.session);
-  if (mode === "done" && commitable && finalText.trim()) {
+  if (mode === "done" && commitable && (finalText.trim() || s.genMode === "continue")) {
     if (s.session.play?.mvuEnabled && s.session.mvu && s.session.play.mvuAutoSettle !== false) {
       void runMvuSettlement(s.session);
     }
     if (s.session.play?.autoCandidates) {
       void generateCandidatesForSession(s.session);
     }
-    if (s.session.director?.guideQueue?.some(g => g.status === "pending" || g.status === "active")) {
-      advanceSessionGuideAfterTurn(s.session);
-      scheduleSave();
+    if ((s.session.director && s.session.director.autoAdvance !== false) || s.session.compass?.activeRouteId) {
+      void runPostTurnNarrativeAudit(s.session, finalText);
     }
     if (s.session.memoryBookAuto === true) void extractMemoryBookFacts(s.session, { manual: false });
     const lastStoryMsgId = [...s.session.messages].reverse().find(m => m.role === "assistant" && !m.excludeFromContext && m.content.trim())?.id;
@@ -296,6 +382,11 @@ export async function sendMessage(command?: QuickCommand, override?: string): Pr
   const activeCommand = command ?? attached;
   const text = (override ?? draft).trim();
   if (!text && !activeCommand?.rewrite) return;
+  if (!activeCommand && isStScriptInput(text)) {
+    if (override === undefined) set.draft("");
+    void executeStScriptOnSession(session, text);
+    return;
+  }
   const fgRoute = resolveForegroundRoute(state.providers, session, { activeProviderId: state.settings.activeProviderId, activeModel: state.settings.activeModel });
   const provider = state.providers.find(p => p.id === fgRoute.providerId) ?? activeProvider();
   if (!provider) return;
@@ -337,11 +428,11 @@ export async function sendMessage(command?: QuickCommand, override?: string): Pr
   set.notice("");
   set.stickBottom(true);
 
-  startResponse(session, undefined, activeCommand, userMsg.id);
+  void startResponse(session, undefined, activeCommand, userMsg.id, "", { damper: true });
 
 }
 
-export function assembleActivePrompt(session: ChatSession, replaceMessageId?: string, command?: QuickCommand, currentMessageId?: string, persistVariables = false, preferredSpeakerId = "", presetDraft?: ReturnType<typeof activePreset>, modelOverride?: string) {
+export function assembleActivePrompt(session: ChatSession, replaceMessageId?: string, command?: QuickCommand, currentMessageId?: string, persistVariables = false, preferredSpeakerId = "", presetDraft?: ReturnType<typeof activePreset>, modelOverride?: string, genOpts?: { genMode?: "continue" | "impersonate"; damperBlock?: string }) {
   const group = session.groupId ? state.groups?.find(g => g.id === session.groupId) : undefined;
   const members = group ? group.memberIds.map(id => state.characters.find(c => c.id === id)).filter((c): c is NonNullable<typeof c> => Boolean(c)) : [];
   const speaker = group ? (chooseNextSpeaker(group, session.messages, members, preferredSpeakerId || groupPreferredSpeaker || undefined) ?? members[0]) : undefined;
@@ -431,7 +522,7 @@ export function assembleActivePrompt(session: ChatSession, replaceMessageId?: st
     now: new Date(),
     macroVariables,
     worldEffects: session.worldEffects,
-    generationType: replaceMessageId ? "regenerate" : "normal",
+    generationType: genOpts?.genMode ?? (replaceMessageId ? "regenerate" : "normal"),
     attempt: replaceMessageId ? (session.messages.find(m => m.id === replaceMessageId)?.alternatives?.length ?? 1) + 1 : undefined,
     personaId,
     persona: personaText,
@@ -483,6 +574,15 @@ export function assembleActivePrompt(session: ChatSession, replaceMessageId?: st
     const memBlock = formatMemoryBookPrompt(recalled);
     if (memBlock) assembled.messages.push({ role: "system", content: memBlock });
   }
+  const activeRouteBlock = activeRoutePromptBlock(session.compass);
+  if (activeRouteBlock) assembled.messages.push({ role: "system", content: activeRouteBlock });
+  if (session.play?.autoCheck) assembled.messages.push({ role: "system", content: AUTO_CHECK_PROMPT_BLOCK });
+  if (genOpts?.damperBlock?.trim()) assembled.messages.push({ role: "system", content: genOpts.damperBlock.trim() });
+  if (genOpts?.genMode === "continue") {
+    assembled.messages.push({ role: "system", content: "【原生续写指令】请紧接着上文最后一条角色回复的正文无缝续写下去，保持原有视角、文风和节奏，直接从下一句开始写。不要重复上文已写过的句子，不要复述开头，不要加角色名前缀或标题说明。" });
+  } else if (genOpts?.genMode === "impersonate") {
+    assembled.messages.push({ role: "system", content: `【代写玩家指令】请暂时跳出「${charName}」的扮演视角，完全代入玩家「${userName}」，根据当前剧情情境写出「${userName}」下一步想说的话或想做的动作（1-3 句，贴合人设与上下文）。只输出「${userName}」的行动/台词本身，不要写「${charName}」的反应，不要加引号、角色名前缀或解释。` });
+  }
   if (group && speaker) {
     const block = buildGroupInstruction(group, speaker, members);
     const pos = assembled.messages.length ? assembled.messages.length : 0;
@@ -491,7 +591,7 @@ export function assembleActivePrompt(session: ChatSession, replaceMessageId?: st
   return assembled;
 }
 
-export async function startResponse(session: ChatSession, replaceMessageId?: string, command?: QuickCommand, currentMessageId?: string, preferredSpeakerId = ""): Promise<void> {
+export async function startResponse(session: ChatSession, replaceMessageId?: string, command?: QuickCommand, currentMessageId?: string, preferredSpeakerId = "", opts?: { genMode?: "continue" | "impersonate"; continueMessageId?: string; autoCheckDepth?: number; damper?: boolean; request?: CompleteRequestFn }): Promise<void> {
   if (streaming) return;
   clearSessionCandidates(session.id);
   const fgRoute = resolveForegroundRoute(state.providers, session, { activeProviderId: state.settings.activeProviderId, activeModel: state.settings.activeModel });
@@ -520,7 +620,11 @@ export async function startResponse(session: ChatSession, replaceMessageId?: str
   // 同步占位，堵住 beforeWorld 与向量预热 await 期间的并发发起窗口
   set.streaming({ streamId, charId: char.id, sessionId: session.id,
     ownerKey: session.groupId ? `group:${session.groupId}` : char.id,
-    session, model: foregroundModel, text: "", replaceMessageId, command, preparing: true });
+    session, model: foregroundModel, text: "", reasoning: "", replaceMessageId, command, preparing: true,
+    ...(opts?.genMode ? { genMode: opts.genMode } : {}),
+    ...(opts?.continueMessageId ? { continueMessageId: opts.continueMessageId } : {}),
+    ...(opts?.autoCheckDepth !== undefined ? { autoCheckDepth: opts.autoCheckDepth } : {}),
+  });
   render();
   // ESM 活绑定：set.streaming() 写入模块绑定，但 TS 控制流分析看不到，
   // 在 `if (streaming) return` 之后会把 streaming 收窄成 null。这里显式回读。
@@ -532,7 +636,7 @@ export async function startResponse(session: ChatSession, replaceMessageId?: str
     const res = await runTrackedExtension(extension, {
       hook: "beforeWorld", text: "", messages: [],
       worldEntries: worldCandidate,
-      characterName: char.name, userName: session.personaName, generationType: replaceMessageId ? "regenerate" : "normal",
+      characterName: char.name, userName: session.personaName, generationType: opts?.genMode ?? (replaceMessageId ? "regenerate" : "normal"),
     });
     if (liveStream()?.streamId !== streamId) return; // 用户在准备阶段取消
     if (res.worldEntries) {
@@ -543,13 +647,26 @@ export async function startResponse(session: ChatSession, replaceMessageId?: str
       }
     }
   }
-  let assembled = assembleActivePrompt(session, replaceMessageId, command, currentMessageId, false, preferredSpeakerId, presetDraft, foregroundModel);
+  let damperBlock: string | undefined;
+  let damperNote: string | undefined;
+  if (opts?.damper && session.play?.damperEnabled && !replaceMessageId && opts.genMode !== "impersonate") {
+    const triggerText = session.messages.find(m => m.id === currentMessageId)?.content ?? [...session.messages].reverse().find(m => m.role === "user")?.content ?? "";
+    set.notice("叙事阻尼器预审中…");
+    render();
+    const outcome = await runDamperPreflight(session, triggerText, { ...(opts.request ? { request: opts.request } : {}) });
+    if (liveStream()?.streamId !== streamId) return;
+    damperBlock = outcome.promptBlock;
+    damperNote = outcome.summary;
+    set.notice("");
+  }
+  const promptGenOpts = { ...(opts?.genMode ? { genMode: opts.genMode } : {}), ...(damperBlock ? { damperBlock } : {}) };
+  let assembled = assembleActivePrompt(session, replaceMessageId, command, currentMessageId, false, preferredSpeakerId, presetDraft, foregroundModel, promptGenOpts);
   const vecCfg = resolveVectorConfig(state.settings, state.providers);
   if (vecCfg && vecCfg.mode !== "local") {
     try {
       await warmVectorIndex(presetDraft.worldInfo, session.messages.at(-1)?.content ?? "", vecCfg, providerKey(provider.id));
       if (liveStream()?.streamId !== streamId) return;
-      assembled = assembleActivePrompt(session, replaceMessageId, command, currentMessageId, false, preferredSpeakerId, presetDraft, foregroundModel);
+      assembled = assembleActivePrompt(session, replaceMessageId, command, currentMessageId, false, preferredSpeakerId, presetDraft, foregroundModel, promptGenOpts);
     } catch { /* 外部向量不可用时自动回退内置向量 */ }
   }
   if (liveStream()?.streamId !== streamId) return;
@@ -580,7 +697,12 @@ export async function startResponse(session: ChatSession, replaceMessageId?: str
   // 为本次生成建立可回退检查点并推进剧情分支/revision，迟到扩展结果与旧分支异步结果将被拦截
   beginStoryTurn(session, replaceMessageId ? "重生成前" : "回复生成前", newId("cp"));
   const anchor = storyAnchorOf(session);
-  set.streaming({ streamId, charId: char.id, sessionId: session.id, ownerKey: session.groupId ? `group:${session.groupId}` : char.id, speakerId: activeSpeaker?.id, speakerName: activeSpeaker?.name, session, model, text: "", replaceMessageId, command, storyAnchor: anchor });
+  set.streaming({ streamId, charId: char.id, sessionId: session.id, ownerKey: session.groupId ? `group:${session.groupId}` : char.id, speakerId: activeSpeaker?.id, speakerName: activeSpeaker?.name, session, model, text: "", reasoning: "", replaceMessageId, command, storyAnchor: anchor,
+    ...(opts?.genMode ? { genMode: opts.genMode } : {}),
+    ...(opts?.continueMessageId ? { continueMessageId: opts.continueMessageId } : {}),
+    ...(opts?.autoCheckDepth !== undefined ? { autoCheckDepth: opts.autoCheckDepth } : {}),
+    ...(damperNote ? { damperNote } : {}),
+  });
   session.pendingGuidance = undefined;
   render();
   scheduleSave();
@@ -624,9 +746,31 @@ export async function startResponse(session: ChatSession, replaceMessageId?: str
         streaming.text += chunk;
         updateStreamingBubble();
       },
+      onReasoning: (chunk) => {
+        if (!streaming || streaming.streamId !== streamId) return;
+        streaming.reasoning = (streaming.reasoning ?? "") + chunk;
+        updateStreamingBubble();
+      },
       onDone: () => finishStream(streamId, "done"),
       onAborted: () => finishStream(streamId, "aborted"),
       onError: (message) => finishStream(streamId, "error", message),
     },
   ));
+}
+
+/** 原生 Continue：无缝续写会话中最后一条角色消息（不伪造用户消息，世界书 generationType=continue 生效）。 */
+export function startContinueLastMessage(session: ChatSession): void {
+  if (streaming) return;
+  const last = [...session.messages].reverse().find(m => m.role === "assistant" && !m.isSystem && !m.excludeFromContext);
+  if (!last) {
+    showToast("还没有可续写的角色回复，请先让角色回复一段正文。");
+    return;
+  }
+  void startResponse(session, undefined, undefined, last.id, "", { genMode: "continue", continueMessageId: last.id });
+}
+
+/** 原生 Impersonate：以玩家 persona 口吻生成下一句话并填入输入框（不直接写入聊天记录）。 */
+export function startImpersonateReply(session: ChatSession): void {
+  if (streaming) return;
+  void startResponse(session, undefined, undefined, undefined, "", { genMode: "impersonate" });
 }

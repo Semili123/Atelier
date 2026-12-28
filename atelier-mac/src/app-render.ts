@@ -14,6 +14,7 @@ let toastRemoveTimer: number | undefined;
 
 /** 轻量提示条，2.2 秒后柔和退场。 */
 export function showToast(text: string): void {
+  if (typeof document === "undefined") return;
   window.clearTimeout(toastTimer);
   window.clearTimeout(toastRemoveTimer);
   document.querySelector(".toast")?.remove();

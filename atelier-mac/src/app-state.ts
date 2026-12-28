@@ -16,7 +16,7 @@ import type {
   WorldInfoEntry,
 } from "@core/types.ts";
 
-export type SettingsTab = "status" | "play" | "story" | "gallery" | "cardlab" | "memory" | "api" | "appearance" | "generation" | "extensions" | "prompts" | "diagnostics" | "data";
+export type SettingsTab = "status" | "library" | "play" | "story" | "gallery" | "cardlab" | "memory" | "api" | "appearance" | "generation" | "extensions" | "prompts" | "diagnostics" | "data";
 export type CharacterTab = "card" | "prompt" | "world" | "versions";
 export type ChatDialog = { kind: "manage" | "group-new" | "group-members" } | { kind: "edit-message" | "delete-message" | "delete-chat" | "branch"; id: string };
 export type ExperienceTab = "persona" | "memory";
@@ -31,6 +31,16 @@ export interface StreamingState {
   session: ChatSession;
   model: string;
   text: string;
+  /** 流式接收到的思考过程文本（reasoning_content / thinking_delta）。 */
+  reasoning?: string;
+  /** 本轮生成模式：continue=无缝续写最后一条角色消息；impersonate=代写玩家台词填入输入框。 */
+  genMode?: "continue" | "impersonate";
+  continueMessageId?: string;
+  /** 自动检定续写深度（>0 表示已经是检定后的结果续写，防止无限连锁检定）。 */
+  autoCheckDepth?: number;
+  /** 阻尼器预审通过后注入正文的约束提示块与摘要徽标。 */
+  damperBlock?: string;
+  damperNote?: string;
   replaceMessageId?: string;
   command?: QuickCommand;
   /** 正在执行 beforeWorld / 向量预热 / beforePrompt 等生成前扩展，禁止并发发起。 */
@@ -96,7 +106,7 @@ export let editingProviderId = "";
 export let editingPromptModel = "";
 export let knowledgeQuery = "";
 export let deletingDocId = "";
-export let settingsTab: SettingsTab = "api";
+export let settingsTab: SettingsTab = "status";
 export let promptPresetEditor: PromptPresetEditor | null = null;
 export let extensionTab: ExtensionTab = "installed";
 export let sillyRepo: RepoListing | undefined;

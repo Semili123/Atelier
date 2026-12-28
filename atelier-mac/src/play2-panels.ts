@@ -17,6 +17,7 @@ import {
 import { state, streaming } from "./app-state.ts";
 import { escapeHtml } from "./format.ts";
 import { uiIcon } from "./ui.ts";
+import { isNarrativeAuditBusy } from "./narrative-audit.ts";
 
 export type StorySubView = "compass" | "director" | "dice" | "memory";
 let storySubView: StorySubView = "compass";
@@ -49,6 +50,7 @@ function renderCompassSub(session: ChatSession): string {
     <section class="settings-section play-section">
       <div class="play-section-head"><h4>剧情罗盘</h4><span class="tag muted">多路线推演 · 盲盒</span></div>
       <p class="play-hint">基于近期剧情与后台模型推演近、中、远时间尺度的可能走向；试玩会新建分叉会话，原分支不受影响。</p>
+      ${compass?.activeRouteId ? `<div class="p2-status-banner">🧭 已锁定主线：${escapeHtml(routes.find(r => r.id === compass.activeRouteId)?.title || "已选路线")} <button class="ghost mini" data-action="compass-lock" data-id="${escapeHtml(compass.activeRouteId)}">解除锁定</button>${compass.routeNote ? `<div class="play-hint">最近推进核对：${escapeHtml(compass.routeNote)}</div>` : ""}</div>` : ""}
       <label class="play-switch-row"><input type="checkbox" data-narrative-field="compassBlindBox" ${blind ? "checked" : ""}><span class="play-switch-text">盲盒模式（先只看气质标签与悬念提示，手动解封看完整方向）</span></label>
       <div class="p2-row">
         <input class="field" type="text" data-p2-input="compass-hint" placeholder="可选倾向：如「她想主动坦白过去」" aria-label="推演倾向" />
@@ -75,6 +77,7 @@ function renderCompassSub(session: ChatSession): string {
               <div class="p2-actions-row">
                 ${!revealed ? `<button class="ghost small" data-action="compass-reveal" data-id="${escapeHtml(r.id)}">解封这条</button>` : ""}
                 <button class="primary-btn small" data-action="compass-fork" data-id="${escapeHtml(r.id)}" ${streaming ? "disabled" : ""}>${blind && !revealed ? "盲选并试玩" : "分叉试玩此路线"}</button>
+                <button class="ghost small ${compass?.activeRouteId === r.id ? "is-on" : ""}" data-action="compass-lock" data-id="${escapeHtml(r.id)}" title="锁定为本局主线方向，每轮注入提示词并核对正文推进">${compass?.activeRouteId === r.id ? "✓ 已锁主线（点击解锁）" : "锁定主线"}</button>
               </div>
             </div>`;
           }).join("")}
@@ -97,6 +100,7 @@ function renderDirectorSub(session: ChatSession): string {
     <section class="settings-section play-section">
       <div class="play-section-head"><h4>故事导演 Guide 队列</h4><span class="tag muted">${active ? "1 条生效中" : "当前空闲"}</span></div>
       <p class="play-hint">只有排在最前的未完成 Guide 会注入下一轮提示词；每轮正文完成后按设定轮数自动推进。</p>
+      <label class="play-switch-row"><input type="checkbox" data-play-field="beatAudit" ${session.play?.beatAudit !== false ? "checked" : ""}><span class="play-switch-text">正文实际推进核对（AI 判定 Guide 是否达成，未达成自动顺延）${isNarrativeAuditBusy(session.id) ? " · 核对中…" : ""}</span></label>
       <label class="play-switch-row"><input type="checkbox" data-narrative-field="directorAutoAdvance" ${director?.autoAdvance !== false ? "checked" : ""}><span class="play-switch-text">每轮正文完成后自动推进 Guide 计时</span></label>
       <div class="p2-actions-row wrap">
         <button class="ghost small" data-action="director-outline" ${busy ? "disabled" : ""}>${busy ? "导演处理中…" : "AI 拆解 5 步大纲入队"}</button>
@@ -256,7 +260,7 @@ export function renderTtsSettingsSection(session: ChatSession): string {
 
 export function renderGalleryPanel(session: ChatSession): string {
   const img = session.imageGen;
-  const items = collectGalleryImages(session);
+
   const busy = isImageBusy(session.id);
   const err = getImageError(session.id);
   return `<div class="play-settings">
@@ -288,7 +292,14 @@ export function renderGalleryPanel(session: ChatSession): string {
       </div>
       ${err ? `<div class="p2-error-banner">配图错误：${escapeHtml(err)}</div>` : ""}
     </section>
-    <section class="settings-section play-section">
+    ${renderGalleryGrid(session)}
+  </div>`;
+}
+
+export function renderGalleryGrid(session: ChatSession): string {
+  const items = collectGalleryImages(session);
+  const busy = isImageBusy(session.id);
+  return `    <section class="settings-section play-section">
       <div class="play-section-head"><h4>当前分支画廊</h4><span class="tag muted">${items.length} 张</span></div>
       ${items.length ? `<div class="gallery-grid">${items.map((it, idx) => `<div class="gallery-card">
         <button class="gallery-thumb-btn" data-action="gallery-open-image" data-id="${escapeHtml(it.messageId)}" data-index="${it.imageIndex}" title="查看大图与提示词">
@@ -302,9 +313,8 @@ export function renderGalleryPanel(session: ChatSession): string {
             <button class="ghost mini" data-action="gallery-replace-image" data-id="${escapeHtml(it.messageId)}" data-index="${it.imageIndex}" ${busy ? "disabled" : ""}>原提示词重绘</button>
           </div>
         </div>
-      </div>`).join("")}</div>` : `<div class="p2-empty">当前分支还没有配图。在聊天气泡下点「配图」或用上方按钮生成第一张。</div>`}
-    </section>
-  </div>`;
+      </div>`).join("")}</div>` : `<div class="p2-empty">当前分支还没有配图。在正文下方点「配图」，或打开配图设置生成第一张。</div>`}
+    </section>`;
 }
 
 export function renderCardLabPanel(): string {

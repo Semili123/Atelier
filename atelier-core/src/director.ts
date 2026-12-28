@@ -30,6 +30,8 @@ export function normalizeDirectorState(raw?: Partial<SessionDirectorState> | nul
         elapsed: Math.max(0, Number(g.elapsed) || 0),
         status,
         createdAt: typeof g.createdAt === "string" ? g.createdAt : new Date().toISOString(),
+        ...(g.extended ? { extended: true } : {}),
+        ...(typeof g.note === "string" && g.note ? { note: cleanText(g.note, 120) } : {}),
       });
     }
   }
@@ -37,7 +39,7 @@ export function normalizeDirectorState(raw?: Partial<SessionDirectorState> | nul
     ? raw.chat.filter(t => t && (t.role === "user" || t.role === "assistant") && typeof t.content === "string")
         .slice(-40).map(t => ({ id: t.id || `dt-${Math.random()}`, role: t.role, content: t.content.slice(0, 4000), createdAt: t.createdAt || new Date().toISOString() }))
     : [];
-  return { guideQueue, chat, autoAdvance: raw?.autoAdvance !== false };
+  return { guideQueue, chat, autoAdvance: raw?.autoAdvance !== false, ...(typeof raw?.lastAuditAt === "string" ? { lastAuditAt: raw.lastAuditAt } : {}) };
 }
 
 /** 当前应推进的 Guide 条目（第一个 active，其次第一个 pending）。 */
@@ -54,20 +56,94 @@ export function guidePromptBlock(director?: Partial<SessionDirectorState> | null
   return `<director_guide>\n当前阶段剧情指导${progress}（请把这一走向自然融入叙事与场景推进，不要向玩家提及或复述本指导条目本身）：\n${item.text.trim()}\n</director_guide>`;
 }
 
-/** 一轮正文完成后推进当前 Guide；返回新队列状态与刚完成的条目。 */
+export interface BeatAuditGuideVerdict {
+  completed: boolean;
+  note?: string;
+}
+
+export interface BeatAuditResult {
+  guide?: BeatAuditGuideVerdict;
+  route?: { routeId?: string; progressed: boolean; note?: string };
+}
+
+/** 一轮正文完成后推进当前 Guide（未提供正文核对结论时按原轮数规则推进）。 */
 export function advanceGuideAfterTurn(director: SessionDirectorState): { next: SessionDirectorState; completed?: GuideItem } {
+  return advanceGuideWithAudit(director);
+}
+
+/** 带正文核对结论的 Guide 推进：核对达成可提前完成；到轮数但核对未达成会顺延而不是假装完成。 */
+export function advanceGuideWithAudit(
+  director: SessionDirectorState,
+  audit?: BeatAuditGuideVerdict,
+): { next: SessionDirectorState; completed?: GuideItem } {
   if (!director.autoAdvance) return { next: director };
   const target = currentGuideItem(director);
   if (!target) return { next: director };
   const elapsed = (target.elapsed || 0) + 1;
-  const done = elapsed >= (target.turns || 1);
-  const nextQueue = director.guideQueue.map(g => g.id === target.id
-    ? { ...g, status: done ? "done" as const : "active" as const, elapsed }
-    : g);
+  const planned = target.turns || 1;
+  const done = audit ? audit.completed : elapsed >= planned;
+  const extended = Boolean(audit && !done && elapsed >= planned);
+  const nextQueue = director.guideQueue.map(g => {
+    if (g.id !== target.id) return g;
+    const nextItem: GuideItem = { ...g, status: done ? "done" : "active", elapsed };
+    if (extended) nextItem.extended = true; else delete nextItem.extended;
+    if (audit?.note) nextItem.note = cleanText(audit.note, 120);
+    return nextItem;
+  });
   return {
-    next: { ...director, guideQueue: nextQueue },
+    next: { ...director, guideQueue: nextQueue, ...(audit ? { lastAuditAt: new Date().toISOString() } : {}) },
     ...(done ? { completed: nextQueue.find(g => g.id === target.id)! } : {}),
   };
+}
+
+/** 构造「正文节拍核对」提示词：同一次后台调用同时核对当前 Guide 与罗盘锁定路线，省一次 API 调用。 */
+export function buildBeatAuditPrompt(input: {
+  characterName: string;
+  userName: string;
+  guideText?: string;
+  guideElapsed?: number;
+  guideTurns?: number;
+  routeId?: string;
+  routeTitle?: string;
+  routeDirection?: string;
+  userMessage?: string;
+  storyText: string;
+}): Array<{ role: "system" | "user"; content: string }> {
+  if (!input.guideText?.trim() && !input.routeTitle?.trim()) return [];
+  const system = [
+    "你是剧情推进核对员。请判断刚写出的这一段故事正文，是否真正描写/达成了指定的剧情目标，而不是只让时间过去或原地兜圈。",
+    "判断标准：目标中的关键事件、转折或角色行为是否已在正文中实际发生（提前高质量达成也算 completed=true；只是铺垫或提到计划但未发生，算 completed=false）。",
+    "只输出 JSON（不要 markdown 围栏）：",
+    '{"guide":{"completed":true,"note":"一句30字内依据"},"route":{"progressed":true,"note":"一句30字内依据"}}',
+    "若请求里没有给 guide 或 route，对应字段省略不写。",
+  ].join("\n");
+  const user = [
+    `故事角色：${input.characterName}，玩家：${input.userName}`,
+    input.guideText ? `【待核对 Guide】${input.guideText}（计划 ${input.guideTurns ?? 1} 轮，已进行 ${input.guideElapsed ?? 0} 轮）` : "",
+    input.routeTitle ? `【待核对罗盘路线 id=${input.routeId || "active"}】${input.routeTitle}：${input.routeDirection || ""}` : "",
+    input.userMessage ? `玩家本轮输入：${input.userMessage.slice(0, 500)}` : "",
+    `刚生成的正文段落：\n${input.storyText.slice(0, 2600)}`,
+  ].filter(Boolean).join("\n\n");
+  return [{ role: "system", content: system }, { role: "user", content: user }];
+}
+
+export function parseBeatAuditOutput(raw: string): BeatAuditResult {
+  const cleaned = raw.replace(/<think(?:ing)?\b[^>]*>[\s\S]*?<\/think(?:ing)?>/gi, "").replace(/```(?:json)?/gi, "");
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  if (start < 0 || end <= start) throw new Error("节拍核对未返回 JSON");
+  const obj = JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>;
+  if (!obj || typeof obj !== "object") throw new Error("节拍核对 JSON 不是对象");
+  const out: BeatAuditResult = {};
+  if (obj.guide && typeof obj.guide === "object") {
+    const g = obj.guide as Record<string, unknown>;
+    out.guide = { completed: g.completed === true, ...(cleanText(g.note, 120) ? { note: cleanText(g.note, 120) } : {}) };
+  }
+  if (obj.route && typeof obj.route === "object") {
+    const r = obj.route as Record<string, unknown>;
+    out.route = { ...(cleanText(r.routeId, 40) ? { routeId: cleanText(r.routeId, 40) } : {}), progressed: r.progressed !== false, ...(cleanText(r.note, 120) ? { note: cleanText(r.note, 120) } : {}) };
+  }
+  return out;
 }
 
 /** 从导演脑暴回复里提取 <guide_plan>[...]</guide_plan> 建议队列，返回干净对话文本与建议条目。 */

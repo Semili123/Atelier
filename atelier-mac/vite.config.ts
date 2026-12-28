@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 const rootDir = import.meta.dirname;
 
 export default defineConfig({
+  define: { __ATELIER_VERSION__: JSON.stringify(process.env.npm_package_version ?? "dev") },
   resolve: {
     alias: {
       "@core": resolve(rootDir, "../atelier-core/src"),

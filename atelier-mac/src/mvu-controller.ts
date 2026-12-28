@@ -231,6 +231,7 @@ export async function runMvuSettlement(
     success = true;
     scheduleSave();
     render();
+    void import("./statusbar.ts").then(m => m.refreshStatusBarStates(() => live));
     return true;
   } catch (error) {
     const live = findLiveSession(session.id);

@@ -6,6 +6,8 @@ export interface CandidateActor {
   name: string;
   actions: string[];
   routeTags?: string[];
+  /** 与 actions 平行对应的剧情罗盘路线 id（空字符串表示不特定绑定路线）。 */
+  routeIds?: string[];
 }
 
 export interface FeaturedCandidate {
@@ -14,6 +16,8 @@ export interface FeaturedCandidate {
   event?: boolean;
   scene?: boolean;
   routeTag?: string;
+  /** 绑定的剧情罗盘路线 id。 */
+  routeId?: string;
 }
 
 export interface StoryCandidateSet {
@@ -23,6 +27,8 @@ export interface StoryCandidateSet {
   featured: FeaturedCandidate[];
   eventRouteTag?: string;
   sceneRouteTag?: string;
+  /** 本次候选生成参考过的罗盘路线 id -> 角标短标签映射。 */
+  routes?: Array<{ id: string; label: string }>;
 }
 
 export function cleanText(value: unknown, maxLen = 160): string {
@@ -70,7 +76,9 @@ export function parseStoryCandidates(raw: string, countMode: CandidateCountMode 
       if (!name || !actions.length) continue;
       if (actors.some(existing => existing.name === name)) continue;
       const routeTags = stringArray(a.routeTags, actions.length, 40);
-      actors.push({ name, actions, ...(routeTags.length ? { routeTags } : {}) });
+      const rawRouteIds = Array.isArray(a.routeIds) ? a.routeIds : [];
+      const routeIds = actions.map((_, idx) => cleanText(rawRouteIds[idx], 64)).map(v => v === "null" ? "" : v);
+      actors.push({ name, actions, ...(routeTags.length ? { routeTags } : {}), ...(routeIds.some(Boolean) ? { routeIds } : {}) });
       if (actors.length >= maxActors) break;
     }
   }
@@ -91,6 +99,7 @@ export function parseStoryCandidates(raw: string, countMode: CandidateCountMode 
         ...(f.event === true ? { event: true } : {}),
         ...(f.scene === true ? { scene: true } : {}),
         ...(cleanText(f.routeTag, 40) ? { routeTag: cleanText(f.routeTag, 40) } : {}),
+        ...(cleanText(f.routeId, 64) ? { routeId: cleanText(f.routeId, 64) } : {}),
       });
       if (featured.length >= maxFeatured) break;
     }
@@ -106,8 +115,16 @@ export function parseStoryCandidates(raw: string, countMode: CandidateCountMode 
   if (!featured.length && !actors.length) throw new Error("这次模型返回的候选为空，可以再点「生成候选项」。");
   const eventRouteTag = cleanText(obj.eventRouteTag, 40) || undefined;
   const sceneRouteTag = cleanText(obj.sceneRouteTag, 40) || undefined;
+  const validRouteIds = new Set<string>();
+  for (const f of featured) if (f.routeId) validRouteIds.add(f.routeId);
+  for (const a of actors) for (const id of a.routeIds ?? []) if (id) validRouteIds.add(id);
+  const routes = Array.isArray(obj.routes)
+    ? (obj.routes as unknown[]).filter((r): r is Record<string, unknown> => Boolean(r) && typeof r === "object")
+        .map(r => ({ id: cleanText(r.id, 40), label: cleanText(r.label, 30) })).filter(r => r.id)
+    : [];
   return { actors, ...(event ? { event } : {}), ...(scene ? { scene } : {}), featured,
-    ...(eventRouteTag ? { eventRouteTag } : {}), ...(sceneRouteTag ? { sceneRouteTag } : {}) };
+    ...(eventRouteTag ? { eventRouteTag } : {}), ...(sceneRouteTag ? { sceneRouteTag } : {}),
+    ...(routes.length ? { routes: routes.filter(r => validRouteIds.has(r.id)) } : {}) };
 }
 
 export interface CandidateTabOption {
@@ -141,6 +158,7 @@ export function buildCandidatePrompt(input: {
   history: Array<{ role: string; content: string }>;
   memorySummary?: string;
   scenario?: string;
+  compassRoutes?: Array<{ id: string; label: string; hint: string }>;
 }): Array<{ role: "system" | "user"; content: string }> {
   const countSpec = input.countMode === "few"
     ? "精选 featured 给 3 项，actors 最多 2 位（每位的 actions 给 3 个不同方向），event 和 scene 各最多 1 个。"
@@ -156,7 +174,10 @@ JSON 结构：
 2. 玩家角色名为「${input.userName}」，焦点对手为「${input.characterName}」。若存在玩家视角角色「${input.userName}」或在场对手，actions 要写给玩家或对应角色执行的具体动作（每条 25–70 字），每条都要真正推进剧情、关系或信息，不能只是眼神、姿势微调或原地重复。
 3. 不同选项要覆盖明显不同的方向：稳步推进当前线索、一个符合人设的意外/转折、或引入新话题与行动。禁止选项之间高度雷同。
 4. featured 把 1–2 个角色意图或「角色+突发事件/场景转换」融合成自然连贯、因果通顺的一步行动指引（40–90 字），不要机械拼接，标明涉及的 actors，包含 event/scene 时把对应字段设为 true。
-5. 用故事的语言（中文故事用中文）输出，语气和尺度贴合当前故事氛围。`;
+5. 用故事的语言（中文故事用中文）输出，语气和尺度贴合当前故事氛围。${input.compassRoutes?.length ? `
+6. 【罗盘路线联动】若某个候选行动会明显推进下面某条剧情罗盘路线，请在 featured 项中写 "routeId":"对应id"，并在 actors 的 actions 平行数组 routeIds 对应位置写对应 id（无关则写 "" 或不写该字段，最多覆盖 3 条精选候选，不要强行把无关行动贴路线标签）。
+可参考的罗盘路线（其中「悬念方向」是未揭晓路线的防剧透提示，生成候选文字时绝不能写出比提示更具体的剧透内容）：
+${input.compassRoutes.map(r => `- id=${r.id}：${r.hint}`).join("\n")}` : ""}`;
   const turns = input.history.slice(-10).map(m => `${m.role === "user" ? input.userName : m.role === "assistant" ? input.characterName : "系统"}：${m.content}`).join("\n\n");
   const user = [
     input.scenario ? `【场景背景】\n${input.scenario}` : "",
@@ -165,4 +186,20 @@ JSON 结构：
     `请为「${input.userName}」规划下一步行动候选，只输出 JSON。`,
   ].filter(Boolean).join("\n\n");
   return [{ role: "system", content: system }, { role: "user", content: user }];
+}
+
+/** 给定候选文本，反查它绑定的罗盘路线 id 与角标短标签。 */
+export function matchCandidateRoute(set: StoryCandidateSet, text: string): { routeId: string; label: string } | undefined {
+  let routeId = "";
+  const f = set.featured.find(item => item.text === text && item.routeId);
+  if (f?.routeId) routeId = f.routeId;
+  if (!routeId) {
+    for (const a of set.actors) {
+      const idx = a.actions.indexOf(text);
+      if (idx >= 0 && a.routeIds?.[idx]) { routeId = a.routeIds[idx]; break; }
+    }
+  }
+  if (!routeId) return undefined;
+  const label = set.routes?.find(r => r.id === routeId)?.label || "路线";
+  return { routeId, label };
 }

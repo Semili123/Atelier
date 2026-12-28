@@ -1,5 +1,8 @@
+import { refreshStatusBarStates, registerStatusBarRefreshCallback } from "./statusbar.ts";
 import "./styles.css";
 import "./prompt-manager.css";
+import "./workspace.css";
+import { workspace, readingPosition } from "./workspace.ts";
 import { enhanceSelects, uiIcon } from "./ui.ts";
 import { fitDialogs } from "./dialog-layout.ts";
 import { blankCommand, renderCommandMarket, type CommandMarket, type QuickCommand } from "./command-market.ts";
@@ -128,7 +131,7 @@ import {
 } from "./app-state.ts";
 import type { SettingsTab, CharacterTab, ChatDialog, ExperienceTab, StreamingState, ProviderDraft, ExtensionRuntimeLog, CharacterEditor, ExperienceDraft } from "./app-state.ts";
 import { escapeHtml, fmtStart, fmtDay, hexToRgb, contrastOn, avatarStyle, avatarInner, colorDialogue, renderRichText, AVATAR_PLACEHOLDER_SVG } from "./format.ts";
-import { renderTopbar, convItems, renderSidebar, renderChat, applyDisplayRules, displayAssistantText } from "./chat-view.ts";
+import { renderSidebar, renderChat, applyDisplayRules, displayAssistantText } from "./chat-view.ts";
 import { setInspector, renderInspector, applyTheme, setAccent, setDialogueColor } from "./inspector-view.ts";
 import { registerRenderer, showToast } from "./app-render.ts";
 import { renderGlobalLightbox } from "./play2-panels.ts";
@@ -303,24 +306,29 @@ function render(): void {
   }
   const samplerOpen = document.querySelector<HTMLDetailsElement>(".sampler-panel")?.open ?? false;
   const modelPromptOpen = document.querySelector<HTMLDetailsElement>(".model-prompt-panel")?.open ?? false;
+  const oldList = document.getElementById("conv-list");
+  const listScroll = oldList?.dataset.view === workspace.sidebar ? oldList.scrollTop : 0;
   const oldPanel = document.querySelector<HTMLElement>(".inspector-scroll");
   const panelScroll = oldPanel?.dataset.tab === settingsTab ? oldPanel.scrollTop : 0;
   const focusComposer = document.activeElement?.id === "composer-input";
   const oldMessages = document.getElementById("messages");
-  const oldMessageScroll = oldMessages?.scrollTop ?? 0;
+  const restoreReading = stickBottom ? null : readingPosition(oldMessages);
   applyTheme();
   root.innerHTML = `
     <div class="app">
-      ${renderTopbar()}
-      <div class="body">
+      <div class="body ${workspace.leftHidden || workspace.focus ? "hide-left" : ""} ${!state.inspectorOpen || workspace.focus ? "hide-right" : ""}">
         ${renderSidebar()}
-        ${state.characters.length ? renderChat() : `<main class="chat"><div class="empty"><p>还没有角色</p><button class="primary-btn" data-action="new-character">＋ 新建角色</button></div></main>`}
+        <div class="splitter" data-split="left" title="拖动调整宽度，双击复位"></div>
+        ${state.characters.length ? renderChat() : `<main class="chat"><div class="chat-head" data-tauri-drag-region><button data-action="toggle-left" title="游玩历史">${uiIcon("left")}</button><button data-action="open-settings">设置</button></div><div class="empty"><p>还没有角色</p><button class="primary-btn" data-action="new-character">＋ 新建角色</button></div></main>`}
+        <div class="splitter" data-split="right" title="拖动调整宽度，双击复位"></div>
         ${renderInspector()}
       </div>
       ${renderModals()}
       ${renderGlobalLightbox()}
     </div>
   `;
+  const list = document.getElementById("conv-list");
+  if (list) list.scrollTop = listScroll;
   enhanceSelects(root);
   applyDisplayRules();
   applyMotion(root, motionFrame);
@@ -349,9 +357,10 @@ function render(): void {
       syncScrollButton();
     });
     if (stickBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
-    else messagesEl.scrollTop = oldMessageScroll;
+    else restoreReading?.(messagesEl);
     syncScrollButton();
   }
+  if (state.characters.length) { try { refreshStatusBarStates(() => activeSession()); } catch { /* ignore bridge push errors */ } }
   if (characterEditor || deleteCharacterId || chatDialog || experience) return;
   const input = document.getElementById("composer-input") as HTMLTextAreaElement | null;
   if (input && !showAddProvider) {
@@ -446,3 +455,4 @@ async function init(): Promise<void> {
 
 void init();
 registerRenderer(render);
+registerStatusBarRefreshCallback(() => render());

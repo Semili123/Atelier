@@ -261,6 +261,16 @@ export interface SessionPlaySettings {
   mvuEnabled?: boolean;
   mvuAutoSettle?: boolean;
   mvuRules?: string;
+  /** 自动执行正文中的 <Check> 检定标记（本地真骰 + 结果自动续写），默认关闭。 */
+  autoCheck?: boolean;
+  /** 叙事阻尼器：生成前用后台模型预审设定冲突与口胡并注入约束指引。 */
+  damperEnabled?: boolean;
+  damperMode?: "loose" | "standard" | "strict";
+  damperTimeoutMs?: number;
+  /** 每轮用后台模型核对正文是否真正达成 Guide / 罗盘路线目标（失败回退轮数推进），默认开启。 */
+  beatAudit?: boolean;
+  /** 在隔离 iframe 中渲染消息状态栏 HTML（只读变量桥，主窗口 CSP 不放松），默认开启。 */
+  statusBarEnabled?: boolean;
 }
 
 // ---------- 第三批：叙事智能 ----------
@@ -297,6 +307,10 @@ export interface StoryCompassState {
   anchorMessageId?: string;
   blindBox: boolean;
   revealedIds: string[];
+  /** 当前在本局内持续追踪推进的路线 id（不另开分叉也能锁定方向）。 */
+  activeRouteId?: string;
+  /** 最近一次后台核对该路线推进情况得到的简短提示。 */
+  routeNote?: string;
 }
 
 export interface GuideItem {
@@ -306,6 +320,10 @@ export interface GuideItem {
   elapsed: number;
   status: "pending" | "active" | "done" | "skipped";
   createdAt: string;
+  /** 最近一次正文核对结论/依据。 */
+  note?: string;
+  /** 达到计划轮数但后台核对判定尚未达成，已顺延继续推进。 */
+  extended?: boolean;
 }
 
 export interface DirectorTurn {
@@ -319,6 +337,7 @@ export interface SessionDirectorState {
   guideQueue: GuideItem[];
   chat: DirectorTurn[];
   autoAdvance: boolean;
+  lastAuditAt?: string;
 }
 
 export type MemoryFactCategory = "fact" | "relationship" | "item" | "location" | "event" | "promise";
@@ -421,6 +440,10 @@ export interface ChatMessage {
   /** 消息内嵌 AI 配图（运行时 data URL，落盘时自动抽取为 media:// 媒体分片）。 */
   images?: string[];
   imageMeta?: { prompt: string; model?: string; size?: string; negativePrompt?: string; caption?: string };
+  /** 模型的思考过程（仅本地展示与导出保留，不注入后续对话上下文）。 */
+  reasoning?: string;
+  /** 本轮阻尼器裁定摘要徽标。 */
+  damperNote?: string;
 }
 
 export interface ChatSession {

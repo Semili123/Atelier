@@ -117,6 +117,13 @@ export function deleteEditingProvider(): void {
 
 export function executeCommand(command: QuickCommand, input = ""): void {
   if (streaming || !state.characters.length) return;
+  if (command.mode === "script") {
+    set.commandMarket(null);
+    const scriptText = [command.text.trim(), input.trim()].filter(Boolean).join("\n");
+    void import("./stscript-controller.ts").then(m => m.executeStScriptOnSession(activeSession(), scriptText));
+    render();
+    return;
+  }
   const text = [command.text.trim(), input.trim()].filter(Boolean).join("\n") || `（${command.name}）`;
   set.commandMarket(null);
   if (command.mode === "fill") {

@@ -3,6 +3,7 @@ import type { ChatSession } from "../../atelier-core/src/types.ts";
 import { buildCandidatePrompt, candidateTabs, parseStoryCandidates, type CandidateCountMode, type StoryCandidateSet } from "../../atelier-core/src/candidates.ts";
 import { stripRedactTags } from "../../atelier-core/src/redaction.ts";
 import { stripMvuBlocks } from "../../atelier-core/src/mvu.ts";
+import { compassRouteRefsForCandidates, isRouteRevealed, routeBadgeLabel } from "../../atelier-core/src/compass.ts";
 import { resolveBackgroundRoute } from "../../atelier-core/src/play-settings.ts";
 import { completeWithModel, type CompleteRequestFn } from "./background-llm.ts";
 import { state } from "./app-state.ts";
@@ -71,6 +72,7 @@ export async function generateCandidatesForSession(session: ChatSession, opts: {
     .filter(m => !m.excludeFromContext && !m.isSystem)
     .slice(-10)
     .map(m => ({ role: m.role, content: stripRedactTags(stripMvuBlocks(m.contextContent ?? m.content)).slice(0, 1500) }));
+  const compassRoutes = compassRouteRefsForCandidates(live.compass);
   const messages = buildCandidatePrompt({
     characterName,
     userName,
@@ -78,6 +80,7 @@ export async function generateCandidatesForSession(session: ChatSession, opts: {
     history,
     memorySummary: live.memorySummary,
     scenario: card?.scenario,
+    ...(compassRoutes.length ? { compassRoutes } : {}),
   });
 
   try {
@@ -98,6 +101,32 @@ export async function generateCandidatesForSession(session: ChatSession, opts: {
       return false;
     }
     const data = parseStoryCandidates(raw, countMode);
+    const compass = live.compass;
+    if (compass && compass.routes.length) {
+      const validIds = new Set(compass.routes.map(r => r.id));
+      const labels: Array<{ id: string; label: string }> = [];
+      for (const f of data.featured) {
+        if (f.routeId && !validIds.has(f.routeId)) delete f.routeId;
+        if (f.routeId && !labels.some(l => l.id === f.routeId)) {
+          const r = compass.routes.find(x => x.id === f.routeId)!;
+          const openLabel = compass.blindBox === false || isRouteRevealed(compass, r.id);
+          labels.push({ id: r.id, label: openLabel ? routeBadgeLabel(compass, r.id) : "罗盘·悬念路线" });
+        }
+      }
+      for (const a of data.actors) {
+        if (!a.routeIds) continue;
+        a.routeIds = a.routeIds.map(id => {
+          if (!id || !validIds.has(id)) return "";
+          if (!labels.some(l => l.id === id)) {
+            const r = compass.routes.find(x => x.id === id)!;
+            const openLabel = compass.blindBox === false || isRouteRevealed(compass, r.id);
+            labels.push({ id: r.id, label: openLabel ? routeBadgeLabel(compass, r.id) : "罗盘·悬念路线" });
+          }
+          return id;
+        });
+      }
+      if (labels.length) data.routes = labels;
+    }
     const tabs = candidateTabs(data);
     const previousTab = docks.get(live.id)?.activeTab ?? "featured";
     const activeTab = tabs.some(t => t.id === previousTab) ? previousTab : "featured";

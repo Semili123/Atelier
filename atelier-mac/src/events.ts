@@ -1,4 +1,5 @@
 /** 界面事件绑定：点击、输入、键盘与文件选择。 */
+import { workspace, bindSplitters } from "./workspace.ts";
 import { blankCommand } from "./command-market.ts";
 import { logInWithName } from "./onboarding.ts";
 import { modelPromptsFor } from "./model-prompts.ts";
@@ -20,10 +21,10 @@ import { startPresetEditor, syncPresetSystemPrompt, movePromptItem, importPreset
 import type { Preset, WorldInfoEntry, WorldBook } from "../../atelier-core/src/types.ts";
 import { createBackup, importStateBackup, saveCardFile, saveState } from "./bridge.ts";
 import { parseBackup, serializeBackup } from "./backup-panel.ts";
-import { applySessionGreeting, isHexColor, linkWorldBooksByName, newId, nowIso } from "./state.ts";
+import { DEFAULT_ACCENT, applySessionGreeting, isHexColor, linkWorldBooksByName, newId, nowIso } from "./state.ts";
 import { fromStRegexToTextRules, textRulesToStRegex } from "./text-rules.ts";
 import { parseStChatFile, exportStChatFile } from "./chat-st.ts";
-import { activateSessionById, moveSessionToCharacter } from "./session-ops.ts";
+import { activeOwnerKey, activateSessionById, moveSessionToCharacter } from "./session-ops.ts";
 import { activateCardVersion, ensureInitialVersion, recordCardVersion, renameCardVersion } from "./card-versions.ts";
 import { readContextBindingForm, saveSessionContextBinding } from "./context-binding.ts";
 import { createSession } from "./state.ts";
@@ -43,7 +44,17 @@ import { saveProviderDraft, syncProviderModels, addProviderFromTemplate, useEdit
 import { render } from "./app-render.ts";
 import { markQuickPanelClosed } from "./motion.ts";
 
+function changeSearch(open: boolean): void {
+  workspace.searching = open;
+  workspace.searchCollapsed.clear();
+  workspace.focus = workspace.leftHidden = false;
+  if (!open) set.convQuery("");
+  render();
+  if (open) document.querySelector<HTMLInputElement>("#conv-search")?.focus();
+}
+
 export function bindEvents(): void {
+  bindSplitters();
   document.addEventListener("change", (event) => {
     if (handlePlayChange(event.target)) return;
     if (handlePlay2Change(event.target)) return;
@@ -104,6 +115,7 @@ export function bindEvents(): void {
   });
   document.addEventListener("click", async (event) => {
     const clicked = event.target as HTMLElement;
+    if (!clicked.closest(".reader-menu")) document.querySelector(".reader-menu[open]")?.removeAttribute("open");
     if (quickPanel && !clicked.closest(".quick-panel, .composer-command")) {
       set.quickPanel(null);
       document.querySelector(".quick-panel")?.remove();
@@ -117,6 +129,61 @@ export function bindEvents(): void {
     const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action]");
     if (!target) return;
     const action = target.dataset.action;
+    if (action === "toggle-left") {
+      workspace.leftHidden = !workspace.focus && !workspace.leftHidden;
+      workspace.focus = false; render(); return;
+    }
+    if (action === "toggle-right") {
+      setInspector(workspace.focus || !state.inspectorOpen, "status"); return;
+    }
+    if (action === "focus-mode") { workspace.focus = !workspace.focus; render(); return; }
+    if (action === "reader-gallery" || action === "reader-chat") {
+      workspace.gallery = action === "reader-gallery"; render(); return;
+    }
+    if (action === "toggle-search") { changeSearch(!workspace.searching); return; }
+    if (action === "sidebar-view") {
+      workspace.sidebar = target.dataset.view === "pick" ? "pick" : target.dataset.view === "cards" ? "cards" : "history";
+      changeSearch(false); return;
+    }
+    if (action === "fold-history" && target.dataset.key) {
+      const expand = target.getAttribute("aria-expanded") !== "true";
+      if (!convQuery.trim()) workspace.expanded.set(target.dataset.key, expand);
+      else if (expand) workspace.searchCollapsed.delete(target.dataset.key);
+      else workspace.searchCollapsed.add(target.dataset.key);
+      const list = document.getElementById("conv-list");
+      if (list) list.innerHTML = convItems();
+      return;
+    }
+    if (action === "library-edit" && target.dataset.id) { openCharacterEditor(target.dataset.id, "card"); return; }
+    if (action === "dismiss-error") { set.chatError(""); render(); return; }
+    if (action === "copy-message") {
+      const body = target.closest(".msg")?.querySelector<HTMLElement>(".msg-bubble, .msg-image-caption, .msg-dice-wrap");
+      if (body) {
+        try { await navigator.clipboard.writeText(body.innerText); showToast("已复制正文"); }
+        catch { showToast("无法访问剪贴板，请选择正文手动复制"); }
+      }
+      return;
+    }
+    if (action === "start-card" && target.dataset.id && !streaming) {
+      const id = target.dataset.id;
+      if (!state.characters.some(c => c.id === id)) return;
+      saveSessionDraft();
+      state.activeGroupId = undefined;
+      state.activeCharacterId = id;
+      set.groupPreferredSpeaker(""); set.pendingCommand(null);
+      restoreSessionDraft();
+      workspace.gallery = workspace.searching = false;
+      workspace.sidebar = "history";
+      workspace.expanded.set(id, true);
+      set.convQuery("");
+      const current = activeSession();
+      if (draft || current.messages.length > 1 || current.messages[0]?.role === "user" || current.title || current.mvu || current.play || current.updatedAt !== current.createdAt) {
+        createChatBranch();
+      } else {
+        set.chatError(""); set.notice(""); set.stickBottom(true); scheduleSave(); render();
+      }
+      return;
+    }
     if (action && handlePlayClick(action, target)) return;
     if (action && handlePlay2Click(action, target)) return;
     if (action === "toggle-tree-children") {
@@ -215,6 +282,7 @@ export function bindEvents(): void {
     if (action === "select-group" && target.dataset.id) {
       if (streaming) { showToast("请等待当前回复生成完成后再切换群聊"); return; }
       saveSessionDraft();
+      workspace.gallery = false;
       state.activeGroupId = target.dataset.id;
       set.groupPreferredSpeaker("");
       set.pendingCommand(null);
@@ -263,13 +331,17 @@ export function bindEvents(): void {
       return;
     }
     if (action === "search-jump" && target.dataset.sid) {
+      if (streaming) { showToast("请等待当前回复生成完成后再切换游玩"); return; }
       saveSessionDraft();
       if (activateSessionById(state, target.dataset.sid)) {
+        workspace.expanded.set(activeOwnerKey(state), true);
         set.chatDialog(null);
         set.groupPreferredSpeaker("");
         set.pendingCommand(null);
         restoreSessionDraft();
-        set.stickBottom(false);
+        workspace.gallery = false;
+        set.chatError(""); set.notice("");
+        set.stickBottom(!target.dataset.mid);
         set.highlightMessageId(target.dataset.mid ?? null);
         render();
         scheduleSave();
@@ -452,7 +524,7 @@ export function bindEvents(): void {
         market.deleting = false;
       } else if (action === "command-mode" && market.editing) {
         const mode = target.dataset.mode;
-        if (mode === "direct" || mode === "input" || mode === "fill") market.editing.mode = mode;
+        if (mode === "direct" || mode === "input" || mode === "fill" || mode === "script") market.editing.mode = mode;
       } else if (action === "save-command" && market.editing) {
         const command = market.editing;
         if (!command.name.trim() || (!command.text.trim() && !command.prompt.trim())) {
@@ -846,7 +918,12 @@ export function bindEvents(): void {
       render();
       showToast("角色设定已保存");
     } else if (action === "select-character") {
+      if (streaming) { showToast("请等待当前回复生成完成后再切换人物卡"); return; }
       const id = target.dataset.id;
+      if (id === state.activeCharacterId && !state.activeGroupId && workspace.gallery) {
+        workspace.gallery = false; render(); return;
+      }
+      workspace.gallery = false;
       if (id && (id !== state.activeCharacterId || state.activeGroupId)) {
         saveSessionDraft();
         set.pendingCommand(null);
@@ -865,10 +942,10 @@ export function bindEvents(): void {
     } else if (action === "edit-current-character") {
       openCharacterEditor(state.activeCharacterId, "card");
     } else if (action === "close-settings" || action === "open-settings") {
-      setInspector(action === "open-settings" && !state.inspectorOpen);
+      setInspector(true, action === "open-settings" ? "api" : "status");
     } else if (action === "settings-tab") {
       const tab = target.dataset.tab;
-      if (tab === "status" || tab === "play" || tab === "story" || tab === "gallery" || tab === "cardlab" || tab === "api" || tab === "appearance" || tab === "generation" || tab === "memory" || tab === "extensions" || tab === "prompts" || tab === "diagnostics" || tab === "data") {
+      if (tab === "status" || tab === "library" || tab === "play" || tab === "story" || tab === "gallery" || tab === "cardlab" || tab === "api" || tab === "appearance" || tab === "generation" || tab === "memory" || tab === "extensions" || tab === "prompts" || tab === "diagnostics" || tab === "data") {
         setInspector(true, tab);
       }
     } else if (action === "create-backup") {
@@ -969,6 +1046,12 @@ export function bindEvents(): void {
       const item = state.extensions?.find(e => e.id === target.dataset.id);
       if (item) void saveCardFile(item.id + ".atelier-extension.json",
         new TextEncoder().encode(JSON.stringify(item, null, 2))).catch(() => showToast("扩展导出失败"));
+    } else if (action === "warm-night") {
+      state.settings.themeMode = "dark";
+      state.settings.accent = DEFAULT_ACCENT;
+      state.settings.dialogueStyle = "accent";
+      render();
+      scheduleSave();
     } else if (action === "theme-mode") {
       const mode = target.dataset.mode;
       if (mode === "system" || mode === "light" || mode === "dark") {
@@ -1720,6 +1803,7 @@ export function bindEvents(): void {
       return;
     }
     if (el.id === "conv-search") {
+      workspace.searchCollapsed.clear();
       set.convQuery(el.value);
       const list = document.getElementById("conv-list");
       if (list) list.innerHTML = convItems();
@@ -1744,9 +1828,16 @@ export function bindEvents(): void {
 
   document.addEventListener("keydown", (event) => {
     const el = event.target as HTMLElement;
-    if ((event.metaKey || event.ctrlKey) && event.key === ",") { event.preventDefault(); setInspector(!state.inspectorOpen); return; }
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f" && !el.closest("input, textarea, [contenteditable=true]")) {
-      event.preventDefault(); document.querySelector<HTMLInputElement>("#conv-search")?.focus(); return;
+    if (!loginVisible && (event.metaKey || event.ctrlKey) && event.key === ",") { event.preventDefault(); setInspector(true, "api"); return; }
+    if (!loginVisible && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "b" && !el.closest(".modal")) {
+      event.preventDefault(); document.querySelector<HTMLButtonElement>(".window-strip button")?.click(); return;
+    }
+    if (event.key === "Escape" && el.id === "conv-search") { changeSearch(false); return; }
+    if (event.key === "Escape" && document.querySelector(".reader-menu[open]")) {
+      document.querySelector(".reader-menu[open]")?.removeAttribute("open"); return;
+    }
+    if (!loginVisible && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f" && !document.querySelector(".modal") && (el.id === "composer-input" || !el.closest("input, textarea, [contenteditable=true]"))) {
+      event.preventDefault(); changeSearch(true); return;
     }
     if (el.id === "composer-input" && event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();

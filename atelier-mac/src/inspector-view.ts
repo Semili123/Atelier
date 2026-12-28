@@ -17,9 +17,11 @@ import { renderPresetManager, renderDiagnostics } from "./prompt-manager.ts";
 import { renderSampler } from "./sampler.ts";
 import { renderDataSettings } from "./backup-panel.ts";
 import { renderMvuStatusPanel, renderPlaySettingsPanel } from "./play-panels.ts";
+import { workspace } from "./workspace.ts";
 import { activeSession } from "./app-domain.ts";
 
 export function setInspector(open: boolean, tab = settingsTab): void {
+  if (open) workspace.focus = false;
   state.inspectorOpen = open;
   set.settingsTab(tab);
   render();
@@ -27,6 +29,23 @@ export function setInspector(open: boolean, tab = settingsTab): void {
 }
 
 export function renderInspector(): string {
+  if (settingsTab === "status" || settingsTab === "library") {
+    const library = settingsTab === "library";
+    return `<aside class="inspector reference-pane ${state.inspectorOpen ? "" : "closed"}">
+      <nav class="reference-tabs" data-tauri-drag-region>
+        <button data-action="settings-tab" data-tab="status" aria-pressed="${!library}">${uiIcon("status")}酒馆状态</button>
+        <button data-action="settings-tab" data-tab="library" aria-pressed="${library}">${uiIcon("person")}人物卡库</button>
+        <div class="spacer" data-tauri-drag-region></div>
+        <button class="tool" data-action="toggle-right" title="收起右栏">${uiIcon("right")}</button>
+      </nav>
+      <div class="inspector-scroll" data-tab="${settingsTab}">
+        ${library ? `<div class="library-list"><button class="ghost-btn" data-action="new-character">${uiIcon("add")} 新建角色</button>
+          ${state.characters.map(c => `<button class="library-card" data-action="library-edit" data-id="${escapeHtml(c.id)}">
+            <strong>${escapeHtml(c.name)} ${uiIcon("edit")}</strong><span>${escapeHtml(c.description.slice(0, 120))}</span></button>`).join("")}</div>`
+          : state.characters.length ? renderMvuStatusPanel(activeSession()) : `<div class="conv-empty">选择人物卡后查看状态</div>`}
+      </div>
+    </aside>`;
+  }
   const settings = state.settings;
   const ep = editingProvider();
   const env = isLocalUrl(ep.baseUrl);
@@ -65,19 +84,20 @@ export function renderInspector(): string {
     <aside class="inspector ${state.inspectorOpen ? "" : "closed"}">
       <div class="settings-head">
         <div class="row">
-          <div class="settings-heading" style="flex:1">${settingsTab === "status" ? "酒馆状态" : settingsTab === "play" ? "本局设置" : settingsTab === "story" ? "剧情工坊" : settingsTab === "gallery" ? "画廊与配图" : settingsTab === "cardlab" ? "改卡与体检" : "设置"}</div>
+          <div class="settings-heading" style="flex:1">${settingsTab === "play" ? "本局设置" : settingsTab === "story" ? "剧情工坊" : settingsTab === "gallery" ? "画廊与配图" : settingsTab === "cardlab" ? "改卡与体检" : "设置"}</div>
           <button class="settings-close" data-action="close-settings" aria-label="关闭设置" title="关闭设置">${uiIcon("close")}</button>
         </div>
         <nav class="settings-tabs" aria-label="设置分类">
-          ${([["status", "酒馆状态"], ["play", "本局设置"], ["story", "剧情"], ["gallery", "画廊"], ["cardlab", "改卡"], ["api", "模型"], ["generation", "生成"], ["prompts", "提示词"], ["memory", "记忆"], ["extensions", "扩展"], ["diagnostics", "诊断"], ["appearance", "外观"], ["data", "数据"]] as const).map(([id, label]) =>
+          ${([["play", "本局设置"], ["story", "剧情"], ["gallery", "画廊"], ["cardlab", "改卡"], ["api", "模型"], ["generation", "生成"], ["prompts", "提示词"], ["memory", "记忆"], ["extensions", "扩展"], ["diagnostics", "诊断"], ["appearance", "外观"], ["data", "数据"]] as const).map(([id, label]) =>
             `<button class="settings-tab ${settingsTab === id ? "selected" : ""}" data-action="settings-tab" data-tab="${id}" aria-pressed="${settingsTab === id}">${uiIcon(id)}<span>${label}</span></button>`
           ).join("")}
         </nav>
       </div>
       <div class="inspector-scroll" data-tab="${settingsTab}">
-        ${settingsTab === "status" ? renderMvuStatusPanel(activeSession()) : settingsTab === "play" ? renderPlaySettingsPanel(activeSession()) + renderTtsSettingsSection(activeSession()) : settingsTab === "story" ? renderStoryWorkshopPanel(activeSession()) : settingsTab === "gallery" ? renderGalleryPanel(activeSession()) : settingsTab === "cardlab" ? renderCardLabPanel() : ""}
+        ${!state.characters.length && ["play", "story", "gallery"].includes(settingsTab) ? "请先选择人物卡" : settingsTab === "play" ? renderPlaySettingsPanel(activeSession()) + renderTtsSettingsSection(activeSession()) : settingsTab === "story" ? renderStoryWorkshopPanel(activeSession()) : settingsTab === "gallery" ? renderGalleryPanel(activeSession()) : settingsTab === "cardlab" ? renderCardLabPanel() : ""}
         ${settingsTab === "appearance" ? `<div class="section">
           <div class="section-title">界面模式</div>
+          <button class="ghost-btn warm-night" data-action="warm-night">应用暖夜预设 · 深色与暖铜台词</button>
           <div class="mode-options">
             ${([["system", "跟随系统"], ["light", "浅色"], ["dark", "深色"]] as const).map(([id, label]) =>
               `<button class="mode-option ${settings.themeMode === id ? "selected" : ""}" data-action="theme-mode" data-mode="${id}" aria-pressed="${settings.themeMode === id}">${label}</button>`
@@ -92,7 +112,7 @@ export function renderInspector(): string {
               <input type="color" id="accent-color" value="${escapeHtml(accent)}" aria-label="自定义主题颜色" />
             </label>
           </div>
-          <div class="hint" style="margin-top:8px">当前 <code id="accent-code">${escapeHtml(accent)}</code> · 应用于按钮、选中态与你的消息气泡</div>
+          <div class="hint" style="margin-top:8px">当前 <code id="accent-code">${escapeHtml(accent)}</code> · 应用于按钮、选中态与主题色台词</div>
         </div>
         ${renderDialogueAppearance(settings)}` : ""}
 

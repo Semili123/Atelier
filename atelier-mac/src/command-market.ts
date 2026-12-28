@@ -1,4 +1,4 @@
-export type CommandMode = "direct" | "input" | "fill";
+export type CommandMode = "direct" | "input" | "fill" | "script";
 
 export interface QuickCommand {
   id: string;
@@ -53,7 +53,7 @@ export function renderCommandMarket(market: CommandMarket, esc: (s: string) => s
     body = `${field("指令名", "name")}${field("显示并发送的文字", "text", true)}
       ${field("给 AI 的提示", "prompt", true)}
       <div class="field"><label>执行方式</label><div class="command-modes">
-        ${([["direct", "直接发送"], ["input", "带输入发送"], ["fill", "填入输入框"]] as const).map(([id, label]) =>
+        ${([["direct", "直接发送"], ["input", "带输入发送"], ["fill", "填入输入框"], ["script", "STScript 脚本"]] as const).map(([id, label]) =>
           `<button class="settings-tab ${editor.mode === id ? "selected" : ""}" data-action="command-mode" data-mode="${id}">${label}</button>`).join("")}
       </div></div>
       ${toggle("重说上一条回复", "rewrite", "用提示重新生成最近一条角色回复。")}

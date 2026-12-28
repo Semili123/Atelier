@@ -5,10 +5,25 @@ import { activeSession } from "./app-domain.ts";
 import { render, showToast } from "./app-render.ts";
 import { setInspector } from "./inspector-view.ts";
 import { openCharacterEditor } from "./character-editor.ts";
-import { autoGrow, sendMessage } from "./streaming.ts";
+import { autoGrow, sendMessage, startContinueLastMessage, startImpersonateReply } from "./streaming.ts";
+import { executeStScriptOnSession } from "./stscript-controller.ts";
+import { setStorySubView } from "./play2-panels.ts";
+import { currentGuideItem } from "../../atelier-core/src/director.ts";
 import { clearSessionCandidates, generateCandidatesForSession, setCandidateTab } from "./candidate-controller.ts";
 import { initSessionMvu, runMvuSettlement, saveSessionMvuJson, setSessionMvuEnabled } from "./mvu-controller.ts";
 import { getTagFilter, tapRedaction, toggleTagFilter } from "./play-panels.ts";
+import { getCandidateDock } from "./candidate-controller.ts";
+import { matchCandidateRoute } from "../../atelier-core/src/candidates.ts";
+
+
+function applyCandidateRouteLock(session: ReturnType<typeof activeSession>, candidateText: string): void {
+  const dock = getCandidateDock(session.id);
+  if (!dock?.data || !session.compass) return;
+  const matched = matchCandidateRoute(dock.data, candidateText);
+  if (!matched) return;
+  session.compass.activeRouteId = matched.routeId;
+  scheduleSave();
+}
 
 function fillDraft(text: string): void {
   set.draft([draft.trim(), text].filter(Boolean).join("\n"));
@@ -22,6 +37,53 @@ function fillDraft(text: string): void {
 }
 
 export function handlePlayClick(action: string, target: HTMLElement): boolean {
+  if (action === "continue-response") {
+    startContinueLastMessage(activeSession());
+    return true;
+  }
+  if (action === "impersonate-response") {
+    startImpersonateReply(activeSession());
+    return true;
+  }
+  if (action === "open-dice-workshop") {
+    setStorySubView("dice");
+    setInspector(true, "story");
+    return true;
+  }
+  if (action === "open-compass") {
+    setStorySubView("compass");
+    setInspector(true, "story");
+    return true;
+  }
+  if (action === "stscript-run") {
+    const ta = document.getElementById("play-stscript-input") as HTMLTextAreaElement | null;
+    const script = ta?.value.trim() || "";
+    if (!script) { showToast("请先输入要执行的 STScript 脚本（如 /set mood 紧张）。"); return true; }
+    executeStScriptOnSession(activeSession(), script);
+    return true;
+  }
+  if (action === "stscript-example") {
+    const ta = document.getElementById("play-stscript-input") as HTMLTextAreaElement | null;
+    if (ta) { ta.value = (target.dataset.script ?? "").replace(/\\n/g, "\n"); ta.focus(); }
+    return true;
+  }
+  if (action === "compass-lock") {
+    const session = activeSession();
+    const id = target.dataset.id ?? "";
+    if (!session.compass || !id) return true;
+    const nextLocked = session.compass.activeRouteId === id ? "" : id;
+    if (nextLocked) {
+      session.compass.activeRouteId = nextLocked;
+      const r = session.compass.routes.find(x => x.id === nextLocked);
+      showToast(`已锁定主线：${(r?.title || "罗盘路线").slice(0, 24)}（后续每轮提示词将沿此方向推进）`);
+    } else {
+      delete session.compass.activeRouteId;
+      showToast("已解除主线锁定，剧情恢复自由走向");
+    }
+    scheduleSave();
+    render();
+    return true;
+  }
   if (action === "redact-tap") {
     const key = target.dataset.redactKey;
     if (key) { tapRedaction(key); render(); }
@@ -56,11 +118,12 @@ export function handlePlayClick(action: string, target: HTMLElement): boolean {
     } else if (action === "candidate-pick") {
       const text = target.dataset.candidateText?.trim();
       if (!text) return true;
+      applyCandidateRouteLock(session, text);
       if (target.dataset.candidateMode === "send") void sendMessage(undefined, text);
       else fillDraft(text);
     } else if (action === "candidate-send") {
       const text = target.dataset.candidateText?.trim();
-      if (text) void sendMessage(undefined, text);
+      if (text) { applyCandidateRouteLock(session, text); void sendMessage(undefined, text); }
     }
     return true;
   }
@@ -140,6 +203,11 @@ export function handlePlayChange(rawTarget: EventTarget | null): boolean {
       return true;
     case "redactKind":
       nextPlay.redactKind = value === "glitch" ? "glitch" : "bar";
+      save();
+      render();
+      return true;
+    case "damperMode":
+      nextPlay.damperMode = value === "loose" ? "loose" : value === "strict" ? "strict" : "standard";
       save();
       render();
       return true;

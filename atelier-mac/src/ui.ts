@@ -1,4 +1,12 @@
 const UI_ICONS: Record<string, string> = {
+  left: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M10 4v16"/>',
+  right: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M14 4v16"/>',
+  person: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/>',
+  speaker: '<path d="M4 9h4l5-4v14l-5-4H4zM16 9q3 3 0 6M19 6q5 6 0 12"/>',
+  more: '<path stroke-width="3" d="M5 12h.01M12 12h.01M19 12h.01"/>',
+  copy: '<rect x="4" y="7" width="13" height="14" rx="3"/><path d="M8 4h10q3 0 3 3v9"/>',
+  chevron: '<path d="m9 6 6 6-6 6"/>',
+  stop: '<rect x="5" y="5" width="14" height="14" rx="2"/>',
   status: '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h5M8 16h7"/>',
   play: '<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/>',
   extensions: '<path d="M4 4h6v4a2 2 0 1 0 4 0V4h6v6h-3a2 2 0 1 0 0 4h3v6h-6v-3a2 2 0 1 0-4 0v3H4v-6h3a2 2 0 1 0 0-4H4z"/>',

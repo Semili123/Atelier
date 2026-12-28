@@ -34,6 +34,7 @@ export interface ChatStreamPayload {
 
 export interface StreamHandlers {
   onDelta: (text: string) => void;
+  onReasoning?: (text: string) => void;
   onDone: () => void;
   onAborted: () => void;
   onError: (message: string) => void;
@@ -57,7 +58,7 @@ export interface StreamController {
 
 interface StreamEventPayload {
   streamId: string;
-  kind: "delta" | "done" | "aborted" | "error" | "diagnostic";
+  kind: "delta" | "reasoning" | "done" | "aborted" | "error" | "diagnostic";
   text?: string | null;
   message?: string | null;
   diagnostic?: RequestDiagnostic;
@@ -269,6 +270,7 @@ interface StreamContext {
   onRequest: (diagnostic: RequestDiagnostic) => void;
   onResponse: (diagnostic: RequestDiagnostic) => void;
   emitDelta: (text: string) => void;
+  emitReasoning: (text: string) => void;
   finish: (kind: "done" | "aborted" | "error", message?: string) => void;
   setAbort: (fn: () => void) => void;
   isAborted: () => boolean;
@@ -336,6 +338,9 @@ export function startChatStream(payload: ChatStreamPayload, handlers: StreamHand
       emitDelta: (text) => {
         if (!settled && !aborted && text) handlers.onDelta(text);
       },
+      emitReasoning: (text) => {
+        if (!settled && !aborted && text) handlers.onReasoning?.(text);
+      },
       finish,
       setAbort: (fn) => {
         stopBackend = fn;
@@ -375,6 +380,7 @@ async function setupTauriStream(payload: ChatStreamPayload, ctx: StreamContext):
       const ev = event.payload;
       if (!ev || ev.streamId !== payload.streamId) return;
       if (ev.kind === "delta") ctx.emitDelta(ev.text ?? "");
+      else if (ev.kind === "reasoning") ctx.emitReasoning(ev.text ?? "");
       else if (ev.kind === "diagnostic" && ev.diagnostic) {
         if (ev.diagnostic.kind === "request") ctx.onRequest(ev.diagnostic);
         else ctx.onResponse(ev.diagnostic);

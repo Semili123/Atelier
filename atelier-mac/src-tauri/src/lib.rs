@@ -581,12 +581,19 @@ async fn run_stream<R: tauri::Runtime>(
         // Some gateways ignore stream=true and reply with one JSON document.
         match response.text().await {
             Ok(text) => match extract_full_text(protocol, &text) {
-                Ok(content) if !content.trim().is_empty() => {
+                Ok(raw_content) if !raw_content.trim().is_empty() || extract_full_reasoning(protocol, &text).is_some() => {
                     if let Some(usage) = serde_json::from_str::<Value>(&text).ok().and_then(|v| v.get("usage").cloned()) {
                         emit_diagnostic(&app, &sid, Diagnostic { kind: "usage".into(), url: None, status: None, duration_ms: None,
                             content_type: None, error: None, usage: Some(usage), request_body: None });
                     }
-                    emit(&app, &sid, "delta", Some(content), None);
+                    let (clean_body, inline_reasoning) = split_think_text(&raw_content);
+                    let full_reasoning = [extract_full_reasoning(protocol, &text), inline_reasoning].into_iter().flatten().filter(|r| !r.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
+                    if !full_reasoning.trim().is_empty() {
+                        emit(&app, &sid, "reasoning", Some(full_reasoning), None);
+                    }
+                    if !clean_body.trim().is_empty() {
+                        emit(&app, &sid, "delta", Some(clean_body), None);
+                    }
                     emit(&app, &sid, "done", None, None);
                 }
                 Ok(_) => emit(&app, &sid, "error", None, Some("模型返回了空内容".into())),
@@ -651,6 +658,11 @@ async fn pump_ollama<R: tauri::Runtime>(
             if let Some(error) = value.get("error").and_then(Value::as_str) {
                 return StreamEnd::Failed(error.to_string());
             }
+            if let Some(think) = value.pointer("/message/thinking").and_then(Value::as_str) {
+                if !think.is_empty() {
+                    emit(app, sid, "reasoning", Some(think.to_string()), None);
+                }
+            }
             if let Some(text) = value.pointer("/message/content").and_then(Value::as_str) {
                 if !text.is_empty() {
                     emit(app, sid, "delta", Some(text.to_string()), None);
@@ -668,6 +680,11 @@ async fn pump_ollama<R: tauri::Runtime>(
             Ok(value) => value,
             Err(error) => return StreamEnd::Failed(format!("无法解析 Ollama 尾部：{error}")),
         };
+        if let Some(think) = value.pointer("/message/thinking").and_then(Value::as_str) {
+            if !think.is_empty() {
+                emit(app, sid, "reasoning", Some(think.to_string()), None);
+            }
+        }
         if let Some(text) = value.pointer("/message/content").and_then(Value::as_str) {
             if !text.is_empty() {
                 emit(app, sid, "delta", Some(text.to_string()), None);
@@ -753,6 +770,13 @@ async fn pump_sse<F: FnMut(StreamEvent)>(
                                         SseOutcome::Delta(text) => {
                                             on_event(stream_event(sid, "delta", Some(text), None));
                                         }
+                                        SseOutcome::Both(think, text) => {
+                                            on_event(stream_event(sid, "reasoning", Some(think), None));
+                                            on_event(stream_event(sid, "delta", Some(text), None));
+                                        }
+                                        SseOutcome::Reasoning(text) => {
+                                            on_event(stream_event(sid, "reasoning", Some(text), None));
+                                        }
                                         SseOutcome::Done => {
                                             done = true;
                                             break 'outer;
@@ -793,6 +817,11 @@ async fn pump_sse<F: FnMut(StreamEvent)>(
         ) {
             match outcome {
                 SseOutcome::Delta(text) => on_event(stream_event(sid, "delta", Some(text), None)),
+                SseOutcome::Reasoning(text) => on_event(stream_event(sid, "reasoning", Some(text), None)),
+                SseOutcome::Both(think, text) => {
+                    on_event(stream_event(sid, "reasoning", Some(think), None));
+                    on_event(stream_event(sid, "delta", Some(text), None));
+                }
                 SseOutcome::Done => done = true,
                 SseOutcome::Error(message) => failed = Some(message),
                 SseOutcome::Continue => {}
@@ -818,6 +847,8 @@ async fn pump_sse<F: FnMut(StreamEvent)>(
 enum SseOutcome {
     Continue,
     Delta(String),
+    Reasoning(String),
+    Both(String, String),
     Done,
     Error(String),
 }
@@ -858,6 +889,11 @@ fn dispatch_sse(
             .unwrap_or_default();
         match kind.as_str() {
             "content_block_delta" => {
+                let delta_type = value.pointer("/delta/type").and_then(|t| t.as_str()).unwrap_or("");
+                if delta_type == "thinking_delta" {
+                    let think = value.pointer("/delta/thinking").and_then(|t| t.as_str()).unwrap_or("");
+                    return if think.is_empty() { Some(SseOutcome::Continue) } else { Some(SseOutcome::Reasoning(think.to_string())) };
+                }
                 let text = value
                     .pointer("/delta/text")
                     .and_then(|t| t.as_str())
@@ -870,6 +906,10 @@ fn dispatch_sse(
                 }
             }
             "content_block_start" => {
+                if value.pointer("/content_block/type").and_then(|t| t.as_str()) == Some("thinking") {
+                    let think = value.pointer("/content_block/thinking").and_then(|t| t.as_str()).unwrap_or("");
+                    return if think.is_empty() { Some(SseOutcome::Continue) } else { Some(SseOutcome::Reasoning(think.to_string())) };
+                }
                 let text = value
                     .pointer("/content_block/text")
                     .and_then(|t| t.as_str())
@@ -892,10 +932,16 @@ fn dispatch_sse(
             _ => Some(SseOutcome::Continue),
         }
     } else if protocol == "ollama" {
-        let text = value
-            .pointer("/message/content")
-            .and_then(|c| c.as_str())
-            .unwrap_or("");
+        let think = value.pointer("/message/thinking").and_then(|v| v.as_str()).unwrap_or("");
+        let o_text = value.pointer("/message/content").and_then(|c| c.as_str()).unwrap_or("");
+        if !think.is_empty() {
+            if !o_text.is_empty() {
+                acc.push_str(o_text);
+                return Some(SseOutcome::Both(think.to_string(), o_text.to_string()));
+            }
+            return Some(SseOutcome::Reasoning(think.to_string()));
+        }
+        let text = o_text;
         if text.is_empty() {
             Some(SseOutcome::Continue)
         } else {
@@ -912,10 +958,27 @@ fn dispatch_sse(
                 .unwrap_or("上游返回错误");
             return Some(SseOutcome::Error(msg.to_string()));
         }
-        let text = value
+        let mut think_part = String::new();
+        for key in ["reasoning_content", "reasoning", "reasoning_text"] {
+            if let Some(r) = value.pointer(&format!("/choices/0/delta/{key}")).and_then(|v| v.as_str()) {
+                if !r.is_empty() {
+                    think_part = r.to_string();
+                    break;
+                }
+            }
+        }
+        let raw_text = value
             .pointer("/choices/0/delta/content")
             .and_then(|c| c.as_str())
             .unwrap_or("");
+        if !think_part.is_empty() {
+            if !raw_text.is_empty() {
+                acc.push_str(raw_text);
+                return Some(SseOutcome::Both(think_part, raw_text.to_string()));
+            }
+            return Some(SseOutcome::Reasoning(think_part));
+        }
+        let text = raw_text;
         if text.is_empty() {
             // Role-only or finish_reason chunks: wait for [DONE] / stream end.
             Some(SseOutcome::Continue)
@@ -1431,8 +1494,209 @@ async fn image_generate(request: ImageApiRequest) -> Result<ImageApiResponse, St
     Ok(ImageApiResponse { images })
 }
 
+
+// ---- 隔离状态栏（statusbar:// 协议 + 不透明源 sandbox iframe） ----
+static STATUSBAR_STORE: std::sync::OnceLock<std::sync::Mutex<(Vec<String>, HashMap<String, String>)>> = std::sync::OnceLock::new();
+
+fn statusbar_store() -> &'static std::sync::Mutex<(Vec<String>, HashMap<String, String>)> {
+    STATUSBAR_STORE.get_or_init(|| std::sync::Mutex::new((Vec::new(), HashMap::new())))
+}
+
+const STATUSBAR_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https: http:; img-src data: blob: https: http:; font-src data: https: http:; media-src data: blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors *";
+
+fn find_ci(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if from >= haystack.len() || needle.is_empty() || from + needle.len() > haystack.len() { return None; }
+    (from..=(haystack.len() - needle.len())).find(|&i| haystack[i..i + needle.len()].eq_ignore_ascii_case(needle))
+}
+
+fn extract_inline_scripts_and_strip_base(html: &str) -> (String, Vec<String>) {
+    let raw = html.as_bytes();
+    let mut clean = Vec::with_capacity(raw.len());
+    let mut scripts: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        if let Some(script_pos) = find_ci(raw, b"<script", pos) {
+            if let Some(base_pos) = find_ci(raw, b"<base", pos) {
+                if base_pos < script_pos {
+                    clean.extend_from_slice(&raw[pos..base_pos]);
+                    if let Some(end) = find_ci(raw, b">", base_pos) {
+                        pos = end + 1;
+                        continue;
+                    }
+                }
+            }
+            clean.extend_from_slice(&raw[pos..script_pos]);
+            let Some(tag_end) = find_ci(raw, b">", script_pos) else {
+                pos = script_pos + 7;
+                continue;
+            };
+            let open_tag = &html[script_pos..tag_end];
+            let close_rel = find_ci(raw, b"</script", tag_end + 1);
+            let close_end = close_rel.and_then(|cs| find_ci(raw, b">", cs));
+            if open_tag.to_lowercase().contains("src=") {
+                // 外部脚本一律不加载（CSP 也只放行内联脚本），直接移除标签。
+            } else if let Some(cs) = close_rel.filter(|_| close_end.is_some()) {
+                if scripts.len() < 30 {
+                    let body = String::from_utf8_lossy(&raw[tag_end + 1..cs]).to_string();
+                    if body.len() <= 128 * 1024 && !body.trim().is_empty() { scripts.push(body); }
+                }
+            }
+            pos = close_end.map(|e| e + 1).unwrap_or(tag_end + 1);
+        } else {
+            if let Some(base_pos) = find_ci(raw, b"<base", pos) {
+                clean.extend_from_slice(&raw[pos..base_pos]);
+                pos = find_ci(raw, b">", base_pos).map(|e| e + 1).unwrap_or(raw.len());
+                continue;
+            }
+            clean.extend_from_slice(&raw[pos..]);
+            break;
+        }
+    }
+    (String::from_utf8_lossy(&clean).to_string(), scripts)
+}
+
+fn build_statusbar_document(card_html: &str, token: &str) -> String {
+    let (clean_html, scripts) = extract_inline_scripts_and_strip_base(card_html);
+    let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
+    let scripts_json = serde_json::to_string(&scripts).unwrap_or_else(|_| "[]".to_string()).replace('<', "\\u003c");
+    let mut doc = String::with_capacity(card_html.len() + 2600);
+    doc.push_str("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
+    doc.push_str("<meta http-equiv=\"Content-Security-Policy\" content=\"");
+    doc.push_str(STATUSBAR_CSP);
+    doc.push_str("\"><style>html,body{margin:0;padding:0;background:transparent;}</style></head><body>");
+    doc.push_str(&clean_html);
+    doc.push_str("<script>(function(){var TOKEN=");
+    doc.push_str(&token_json);
+    doc.push_str(";var SCRIPTS=");
+    doc.push_str(&scripts_json);
+    doc.push_str(r#";var scriptsRan=false;window.stat_data={};window.variables={};window.__ATELIER_STATE__=null;
+window.getAtelierState=function(){return window.__ATELIER_STATE__||{};};
+window.getVariables=function(){var v={};var s=window.variables||{};for(var k in s){v[k]=s[k];}v.stat_data=window.stat_data||{};return v;};
+if(!window.Mvu){window.Mvu={getMvuData:function(){return {stat_data:window.stat_data};}};}
+if(!window.SillyTavern){window.SillyTavern={getContext:function(){var st=window.__ATELIER_STATE__||{};return {chat:st.chat||[],characters:[],name2:st.characterName||'',name1:st.userName||''};}};}
+function applyState(d){window.__ATELIER_STATE__=d.state||{};window.stat_data=window.__ATELIER_STATE__.statData||{};window.variables=window.__ATELIER_STATE__.variables||{};}
+function runScripts(){if(scriptsRan){return;}scriptsRan=true;for(var i=0;i<SCRIPTS.length;i++){try{var el=document.createElement('script');el.textContent=SCRIPTS[i];(document.body||document.documentElement).appendChild(el);el.remove();}catch(err){console.error('statusbar script error',err);}}
+try{document.dispatchEvent(new Event('DOMContentLoaded'));}catch(e){}window.dispatchEvent(new CustomEvent('atelier-state',{detail:window.__ATELIER_STATE__}));}
+window.addEventListener('message',function(e){var d=e.data;if(!d||e.source!==window.parent||d.source!=='atelier-statusbar'||d.type!=='state'||d.token!==TOKEN){return;}applyState(d);if(!scriptsRan){runScripts();}else{window.dispatchEvent(new CustomEvent('atelier-state',{detail:window.__ATELIER_STATE__}));}setTimeout(reportHeight,60);});
+if(window.parent!==window){window.parent.postMessage({source:'atelier-statusbar',type:'ready',token:TOKEN},'*');}
+function reportHeight(){try{var h=Math.max(document.body?document.body.scrollHeight:0,document.documentElement?document.documentElement.scrollHeight:0);if(window.parent!==window){window.parent.postMessage({source:'atelier-statusbar',type:'height',token:TOKEN,height:h},'*');}}catch(e){}}
+setTimeout(function(){runScripts();reportHeight();setTimeout(reportHeight,400);setTimeout(reportHeight,1200);},900);})();</script></body></html>"#);
+    doc
+}
+
+fn fnv1a_hex(text: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in text.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+#[tauri::command]
+fn register_statusbar_html(html: String) -> Result<String, String> {
+    if html.trim().is_empty() { return Err("状态栏 HTML 为空".into()); }
+    if html.len() > 600 * 1024 { return Err("状态栏 HTML 超过 600 KB 上限".into()); }
+    let key = fnv1a_hex(&html);
+    let mut store = statusbar_store().lock().map_err(|_| "状态栏缓存锁异常".to_string())?;
+    if !store.1.contains_key(&key) {
+        store.1.insert(key.clone(), html);
+        store.0.push(key.clone());
+        while store.0.len() > 64 {
+            let oldest = store.0.remove(0);
+            store.1.remove(&oldest);
+        }
+    }
+    Ok(key)
+}
+
+fn split_think_text(input: &str) -> (String, Option<String>) {
+    let bytes = input.as_bytes();
+    let mut rest_pos = 0usize;
+    let mut out = String::new();
+    let mut thinks: Vec<String> = Vec::new();
+    while rest_pos < bytes.len() {
+        let next_pos = match (find_ci(bytes, b"<think>", rest_pos), find_ci(bytes, b"<thinking>", rest_pos)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(open_pos) = next_pos else {
+            out.push_str(&input[rest_pos..]);
+            break;
+        };
+        let actual_open_len = if bytes[open_pos + 8] == b'g' { 10 } else { 7 };
+        out.push_str(&input[rest_pos..open_pos]);
+        let Some(close_pos) = find_ci(bytes, b"</think>", open_pos + actual_open_len).or_else(|| find_ci(bytes, b"</thinking>", open_pos + actual_open_len)) else {
+            thinks.push(String::from_utf8_lossy(&bytes[open_pos + actual_open_len..]).to_string());
+            break;
+        };
+        let close_end = find_ci(bytes, b">", close_pos).unwrap_or(close_pos + 8) + 1;
+        thinks.push(String::from_utf8_lossy(&bytes[open_pos + actual_open_len..close_pos]).to_string());
+        rest_pos = close_end;
+    }
+    let merged = thinks.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
+    (out.trim().to_string(), if merged.is_empty() { None } else { Some(merged) })
+}
+
+fn extract_full_reasoning(protocol: &str, body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let mut parts: Vec<String> = Vec::new();
+    if protocol == "ollama" {
+        if let Some(t) = value.pointer("/message/thinking").and_then(Value::as_str) { parts.push(t.to_string()); }
+    } else if protocol == "anthropic" {
+        if let Some(arr) = value.get("content").and_then(Value::as_array) {
+            for item in arr {
+                if item.get("type").and_then(Value::as_str) == Some("thinking") {
+                    if let Some(t) = item.get("thinking").and_then(Value::as_str) { parts.push(t.to_string()); }
+                }
+            }
+        }
+    } else {
+        for key in ["reasoning_content", "reasoning"] {
+            if let Some(t) = value.pointer(&format!("/choices/0/message/{key}")).and_then(Value::as_str) { parts.push(t.to_string()); break; }
+        }
+    }
+    let joined = parts.join("\n\n").trim().to_string();
+    if joined.is_empty() { None } else { Some(joined) }
+}
+
+
 pub fn run() {
     tauri::Builder::default()
+        .register_uri_scheme_protocol("statusbar", |_ctx, request| {
+            let uri = request.uri();
+            let id = uri.path().trim_start_matches('/').split('?').next().unwrap_or("").to_string();
+            let mut token = String::new();
+            if let Some(q) = uri.query() {
+                for pair in q.split('&') {
+                    let mut kv = pair.splitn(2, '=');
+                    if kv.next() == Some("token") {
+                        token = kv.next().unwrap_or("").replace("%3D", "=").replace("%2F", "/").replace("%3F", "?").replace("+", " ");
+                    }
+                }
+            }
+            let html_opt = statusbar_store().lock().ok().and_then(|store| store.1.get(&id).cloned());
+            match html_opt {
+                Some(card_html) => {
+                    let doc = build_statusbar_document(&card_html, &token);
+                    tauri::http::Response::builder()
+                        .status(200)
+                        .header("Content-Type", "text/html; charset=utf-8")
+                        .header("Content-Security-Policy", STATUSBAR_CSP)
+                        .header("Cache-Control", "no-store")
+                        .header("X-Content-Type-Options", "nosniff")
+                        .body(doc.into_bytes())
+                        .unwrap()
+                }
+                None => tauri::http::Response::builder()
+                    .status(404)
+                    .header("Content-Type", "text/plain; charset=utf-8")
+                    .body("状态栏模板已过期，请重新发送或切换消息视图".as_bytes().to_vec())
+                    .unwrap(),
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             load_state,
             save_shard,
@@ -1455,7 +1719,8 @@ pub fn run() {
             chat_stream,
             chat_abort,
             tts_synthesize,
-            image_generate
+            image_generate,
+            register_statusbar_html
         ])
         .run(tauri::generate_context!())
         .expect("error while running Atelier");
@@ -2034,4 +2299,58 @@ mod live_api_tests {
         println!("LIVE chat_stream ok: http={http_status:?} content_type={content_type:?} deltas={delta_count} chars={} usage={usage:?}", text.trim().chars().count());
         println!("LIVE model reply preview: {:?}", text.trim().chars().take(80).collect::<String>());
     }
+
+    #[test]
+    fn sse_reasoning_fields_emit_reasoning_events_not_content() {
+        let mut acc = String::new();
+        let d1: Vec<String> = vec!["{\"choices\":[{\"delta\":{\"reasoning_content\":\"想\"}}]}".into()];
+        assert!(matches!(super::dispatch_sse("openai", None, &d1, &mut acc), Some(super::SseOutcome::Reasoning(t)) if t == "想"));
+        let d2: Vec<String> = vec!["{\"choices\":[{\"delta\":{\"content\":\"答\"}}]}".into()];
+        assert!(matches!(super::dispatch_sse("openai", None, &d2, &mut acc), Some(super::SseOutcome::Delta(t)) if t == "答"));
+        let a1: Vec<String> = vec!["{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"思\"}}".into()];
+        assert!(matches!(super::dispatch_sse("anthropic", Some("content_block_delta"), &a1, &mut acc), Some(super::SseOutcome::Reasoning(t)) if t == "思"));
+        let a2: Vec<String> = vec!["{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"正\"}}".into()];
+        assert!(matches!(super::dispatch_sse("anthropic", Some("content_block_delta"), &a2, &mut acc), Some(super::SseOutcome::Delta(t)) if t == "正"));
+        let o1: Vec<String> = vec!["{\"message\":{\"thinking\":\"考\",\"content\":\"\"}}".into()];
+        assert!(matches!(super::dispatch_sse("ollama", None, &o1, &mut acc), Some(super::SseOutcome::Reasoning(t)) if t == "考"));
+        assert_eq!(acc, "答正");
+    }
+
+    #[test]
+    fn think_split_and_statusbar_doc_sanitization_work() {
+        let (body, r) = super::split_think_text("前文<think>内部思考</think>后文");
+        assert_eq!(body, "前文后文");
+        assert_eq!(r.as_deref(), Some("内部思考"));
+        let (body2, r2) = super::split_think_text("<thinking>没闭合的思考");
+        assert_eq!(body2, "");
+        assert_eq!(r2.as_deref(), Some("没闭合的思考"));
+
+        let raw_html = "<base href=\"https://evil.example/\"><div id=\"s\">状态</div><script src=\"https://evil.example/x.js\"></script><script>document.getElementById('s').textContent = window.stat_data.hp;</script>";
+        let doc = super::build_statusbar_document(raw_html, "tok123");
+        assert!(!doc.contains("<base "));
+        assert!(!doc.contains("https://evil.example/x.js"));
+        assert!(!doc.contains("document.getElementById('s').textContent = window.stat_data.hp;</script>"));
+        assert!(doc.contains("tok123"));
+        assert!(doc.contains("connect-src 'none'"));
+        assert!(super::STATUSBAR_CSP.contains("script-src 'unsafe-inline'"));
+        assert!(!super::STATUSBAR_CSP.contains("script-src 'unsafe-inline' https:"));
+        let html_long = "x".repeat(100);
+        let _ = super::fnv1a_hex(&html_long);
+    }
+    #[test]
+    fn mixed_reasoning_and_content_chunks_emit_both_without_dropping_text() {
+        let mut acc = String::new();
+        let d = r#"{"choices":[{"delta":{"reasoning_content":"想中","content":"正句"}}]}"#;
+        match super::dispatch_sse("openai", None, &[d.to_string()], &mut acc) {
+            Some(super::SseOutcome::Both(t, c)) => { assert_eq!(t, "想中"); assert_eq!(c, "正句"); }
+            _ => panic!("expected Both for mixed openai chunk"),
+        }
+        assert_eq!(acc, "正句");
+        let o = r#"{"message":{"thinking":"考","content":"答"}}"#;
+        match super::dispatch_sse("ollama", None, &[o.to_string()], &mut acc) {
+            Some(super::SseOutcome::Both(t, c)) => { assert_eq!(t, "考"); assert_eq!(c, "答"); }
+            _ => panic!("expected Both for mixed ollama chunk"),
+        }
+    }
+
 }

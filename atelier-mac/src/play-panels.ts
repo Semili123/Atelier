@@ -1,9 +1,11 @@
+import { matchCandidateRoute } from "../../atelier-core/src/candidates.ts";
 /** 第一批与第二批功能的视图：候选停靠栏、本局设置、酒馆状态卡、涂黑按钮渲染。 */
 import type { ChatSession } from "../../atelier-core/src/types.ts";
 import { candidateItemsForTab, candidateTabs } from "../../atelier-core/src/candidates.ts";
 import { buildMvuStatusViewModel, type MvuRow } from "../../atelier-core/src/mvu.ts";
 import { redactionPlaceholder, toPlaceholderText, tokenizeRedactions, type RedactToken } from "../../atelier-core/src/redaction.ts";
-import { escapeHtml } from "./format.ts";
+import { uiIcon } from "./ui.ts";
+import { fmtStart, escapeHtml } from "./format.ts";
 import { streaming, state } from "./app-state.ts";
 import { getCandidateDock } from "./candidate-controller.ts";
 import { isMvuBusy } from "./mvu-controller.ts";
@@ -76,15 +78,16 @@ export function renderCandidateDock(session: ChatSession): string {
   const toolbar = `<div class="candidate-launchbar">
     <div class="candidate-launch-left">
       <button type="button" class="candidate-gen-btn" data-action="generate-candidates" ${busy || loading ? "disabled" : ""} title="用后台模型独立生成多方向行动候选，不修改正文">
-        <span aria-hidden="true">✦</span> ${loading ? "正在生成候选…" : "生成候选项"}
+        ${uiIcon("prompts")} ${loading ? "正在生成候选…" : "生成候选项"}
       </button>
-      <button type="button" class="candidate-sub-btn" data-action="regenerate" ${busy ? "disabled" : ""}>重新生成正文</button>
+      <button type="button" class="candidate-sub-btn" data-action="regenerate" ${busy ? "disabled" : ""}>${uiIcon("sync")} 重新生成正文</button>
     </div>
-    <div class="candidate-launch-right">
-      ${session.play?.mvuEnabled ? `<span class="mvu-mini-pill" title="MVU 变量由后台自动结算">MVU ${isMvuBusy(session.id) ? "结算中" : "已启用"}</span>` : ""}
-      <button type="button" class="candidate-link-btn" data-action="open-play-tab" data-tab="status">酒馆状态</button>
-      <button type="button" class="candidate-link-btn" data-action="open-play-tab" data-tab="play">本局设置</button>
-    </div>
+    <details class="reader-menu"><summary class="candidate-sub-btn">更多 ﹀</summary>
+      <div><button data-action="open-play-tab" data-tab="play">本局设置</button>
+      <button data-action="settings-tab" data-tab="story">剧情工坊</button>
+      <button data-action="settings-tab" data-tab="gallery">配图设置</button>
+      <button data-action="open-settings">全局设置</button></div>
+    </details>
   </div>`;
 
   if (!dock || (dock.status === "idle" && !dock.data)) return `<div class="candidate-dock">${toolbar}</div>`;
@@ -92,6 +95,7 @@ export function renderCandidateDock(session: ChatSession): string {
   const errorBanner = dock.status === "error"
     ? `<div class="candidate-error" role="alert">
         <div class="candidate-error-main"><span aria-hidden="true">⚠</span><span>这次没能生成选项，可以再点「生成候选项」</span></div>
+        <button class="tool" data-action="candidate-close" title="关闭错误">${uiIcon("close")}</button>
         <details class="candidate-error-detail"><summary>查看错误详情</summary><p>${escapeHtml(dock.error || "未知错误")}</p></details>
       </div>`
     : "";
@@ -109,10 +113,10 @@ export function renderCandidateDock(session: ChatSession): string {
         <button type="button" class="candidate-close" data-action="candidate-close" title="收起候选面板" aria-label="收起候选面板">×</button>
       </div>
       <div class="candidate-items">
-        ${items.map(item => `<div class="candidate-item">
-          <button type="button" class="candidate-text" data-action="candidate-pick" data-candidate-mode="${clickMode}" data-candidate-text="${escapeHtml(item)}" title="${clickMode === "send" ? "点击直接发送" : "点击填入输入框"}">${escapeHtml(item)}</button>
+        ${items.map(item => { const routeTag = dock.data ? matchCandidateRoute(dock.data, item) : undefined; return `<div class="candidate-item">
+          <button type="button" class="candidate-text" data-action="candidate-pick" data-candidate-mode="${clickMode}" data-candidate-text="${escapeHtml(item)}" title="${clickMode === "send" ? "点击直接发送" : "点击填入输入框"}">${routeTag ? `<span class="route-badge" title="绑定剧情罗盘路线">🧭 ${escapeHtml(routeTag.label)}</span>` : ""}${escapeHtml(item)}</button>
           <button type="button" class="candidate-send-btn" data-action="candidate-send" data-candidate-text="${escapeHtml(item)}" title="直接作为你的下一步行动发送" aria-label="直接发送该行动">↵</button>
-        </div>`).join("") || `<p class="candidate-empty">该分类暂无候选，切到「精选」看看。</p>`}
+        </div>`; }).join("") || `<p class="candidate-empty">该分类暂无候选，切到「精选」看看。</p>`}
       </div>
       <div class="candidate-foot">点击${clickMode === "send" ? "直接发送行动" : "填入输入框"} · 点右侧 ↵ 直接发送${loading ? " · 正在更新…" : ""}</div>
     </section>`;
@@ -121,7 +125,7 @@ export function renderCandidateDock(session: ChatSession): string {
   return `<div class="candidate-dock">${errorBanner}${panel}${toolbar}</div>`;
 }
 
-function modelOptions(selectedToken: string | undefined, noneLabel: string): string {
+export function modelOptions(selectedToken: string | undefined, noneLabel: string): string {
   const allModels: string[] = [];
   for (const p of state.providers) {
     for (const m of p.models) allModels.push(`${p.id}::${m}`);
@@ -220,6 +224,35 @@ export function renderPlaySettingsPanel(session: ChatSession): string {
         <button type="button" class="ghost small" data-action="open-play-tab" data-tab="status">打开酒馆状态面板 →</button>
       </div>
     </section>
+    <section class="settings-section play-section">
+      <div class="play-section-head"><h4>叙事阻尼器 · 自动检定 · 状态栏沙盒</h4><span class="tag muted">第一档</span></div>
+      ${switchRow("damperEnabled", "叙事阻尼器（生成前预审）", "后台模型预审玩家行动的合理性/OOC 冲突；超时或失败自动放行，绝不卡死对话", Boolean(play.damperEnabled))}
+      <label class="field">阻尼处置模式
+        <select data-play-field="damperMode">
+          <option value="loose" ${play.damperMode === "loose" ? "selected" : ""}>宽松：只拦严重越界/设定冲突</option>
+          <option value="standard" ${(play.damperMode ?? "standard") === "standard" ? "selected" : ""}>标准：拦截明显冲突（推荐）</option>
+          <option value="strict" ${play.damperMode === "strict" ? "selected" : ""}>严格：细纠状态/OOC 偏离</option>
+        </select>
+      </label>
+      ${switchRow("autoCheck", "骰子自动检定闭环", "识别正文 <Check d20+4 dc=15/> 标记：本地真掷骰→剥离标签写检定卡→带权威结果自动续写（最多连锁 3 层防循环）", Boolean(play.autoCheck))}
+      ${switchRow("beatAudit", "导演/罗盘正文推进核对", "每轮核对正文是否真正推进了 Guide 与锁定路线（不再只数轮数），未达成自动顺延 Guide", play.beatAudit !== false)}
+      ${switchRow("statusBarEnabled", "隔离 HTML 状态栏（statusbar:// 沙盒）", "把状态栏 HTML 交给独立源 iframe 渲染，卡片脚本读 postMessage 变量，不触碰主窗口", play.statusBarEnabled !== false)}
+    </section>
+
+    <section class="settings-section play-section">
+      <div class="play-section-head"><h4>原生操作与 STScript 脚本</h4><span class="tag muted">本地即时</span></div>
+      <div class="p2-actions-row wrap">
+        <button class="primary-btn small" data-action="continue-response" ${streaming ? "disabled" : ""}>⏩ 无缝续写（Continue）</button>
+        <button class="ghost small" data-action="impersonate-response" ${streaming ? "disabled" : ""}>✍ 代写玩家（Impersonate）</button>
+      </div>
+      <label class="field" style="margin-top:8px">STScript 本地脚本台（也可用输入框直接输入 /... 执行）</label>
+      <textarea id="play-stscript-input" class="field" rows="3" placeholder="/setvar mood 紧张&#10;/setvar hp 90&#10;/echo 当前心情是 {{getvar::mood}}"></textarea>
+      <div class="p2-actions-row wrap">
+        <button class="primary-btn small" data-action="stscript-run">在本地执行脚本（不调 LLM）</button>
+        <button class="ghost small" data-action="stscript-example" data-script="/setvar mood 紧张\n/setvar hp 75\n/echo 心情={{getvar::mood}} HP={{getvar::hp}}">填入示例脚本</button>
+      </div>
+      <p class="play-hint">支持 /setvar /getvar /addvar /incvar /decvar /deletevar /echo /if {…} /else {…} /return 与 {{getvar::变量}}、{{random:a,b}} 等宏；执行结果以系统本地消息展示且不进模型上下文。角色卡导入支持 .charx 压缩包（自动提取卡面、内嵌世界书与头像资产）。</p>
+    </section>
   </div>`;
 }
 
@@ -244,12 +277,23 @@ export function renderMvuStatusPanel(session: ChatSession): string {
     <button type="button" class="ghost small" data-action="open-world-editor">打开世界书 ↗</button>
   </div>`;
 
+  const card = state.characters.find(c => c.id === session.characterId);
+  const group = state.groups?.find(g => g.id === session.groupId);
+  const name = group?.name || card?.name || session.title || "当前游玩";
+  const profile = `<div class="mvu-time-block dossier"><small>游玩档案</small><strong>${escapeHtml(name)}</strong>
+    <span>${escapeHtml(fmtStart(session.createdAt))} 开局 · ${session.messages.length} 条消息</span></div>`;
   if (!enabled || !session.mvu) {
     return `<div class="mvu-panel">
       ${links}
+      <div class="mvu-notebook">
+        ${profile}
+        ${!group && card?.tags?.length ? `<div class="mvu-tag-pills">${card.tags.slice(0, 8).map(tag => `<span class="mvu-tag-pill">${escapeHtml(tag)}</span>`).join("")}</div>` : ""}
+        ${group ? `<section class="mvu-card"><h4 class="mvu-card-title">群聊成员</h4>${escapeHtml(state.characters.filter(c => group.memberIds.includes(c.id)).map(c => c.name).join("、"))}</section>` :
+          [["人物简介", card?.description], ["开场场景", card?.scenario]].map(([label, text]) => text ? `<section class="mvu-card"><h4 class="mvu-card-title">${label}</h4><p>${escapeHtml(text.slice(0, 240))}${text.length > 240 ? "…" : ""}</p></section>` : "").join("")}
+      </div>
       <section class="settings-section mvu-empty-card">
-        <h4>让剧情状态可追踪</h4>
-        <p>开启 MVU 后，每轮正文写完会由<strong>后台模型</strong>结算变量写入 <code>stat_data</code>，在这里渲染成状态卡片；回滚剧情或切换候选正文时自动恢复对应时点的变量。</p>
+        <h4>剧情状态 · 未初始化</h4>
+        <p>启用后，后台模型会在每轮对话后更新状态。回滚剧情时，状态也会随之恢复。</p>
         <div class="mvu-empty-actions">
           <button type="button" class="primary" data-action="mvu-enable">启用 MVU 并自动初始化</button>
         </div>
@@ -265,7 +309,12 @@ export function renderMvuStatusPanel(session: ChatSession): string {
   const vm = buildMvuStatusViewModel(session.mvu.statData, session.mvu.receipts);
   const matchesFilter = (text: string) => !filter || text.toLowerCase().includes(filter.toLowerCase());
   const groups = vm.groups.filter(g => {
-    if (!filter) return true;
+    if (!filter) {
+      const row = g.rows[0];
+      const duplicateTime = g.key === "__overview" && g.rows.length === 1 && !row.delta &&
+        /^(当前时间|时间|时间段|时段|星期|time|当前日期|日期|date)$/i.test(row.label) && row.valueText === vm.timeSummary;
+      return !duplicateTime;
+    }
     if (matchesFilter(g.title)) return true;
     return [...g.rows, ...g.subgroups.flatMap(s => s.rows)].some(r =>
       matchesFilter(r.label) || matchesFilter(r.valueText) || r.tags?.some(t => matchesFilter(t)));
@@ -290,9 +339,10 @@ export function renderMvuStatusPanel(session: ChatSession): string {
 
     <div class="mvu-notebook">
       <div class="mvu-time-block">
-        <div class="mvu-time-head"><span aria-hidden="true">⏰</span> ${escapeHtml(vm.timeSummary)}</div>
+        <div class="mvu-time-head"><small>TIME</small> ${escapeHtml(vm.timeSummary)}</div>
         <div class="mvu-time-sub">档案更新 ${session.mvu.receipts?.length ? `· 累计 ${session.mvu.receipts.length} 份回执` : "· 尚未结算"}${vm.changedCount ? ` · 上轮变动 ${vm.changedCount} 项` : ""}</div>
       </div>
+      ${profile}
       ${vm.tags.length ? `<div class="mvu-tag-pills">
         ${vm.tags.map(t => `<button type="button" class="mvu-tag-pill ${filter === t ? "selected" : ""}" data-action="mvu-filter-tag" data-tag="${escapeHtml(t)}">${escapeHtml(t)}</button>`).join("")}
       </div>` : ""}
@@ -301,7 +351,7 @@ export function renderMvuStatusPanel(session: ChatSession): string {
         <h4 class="mvu-card-title"><span class="mvu-pin" aria-hidden="true">${g.icon}</span>${escapeHtml(g.title)}</h4>
         ${g.rows.length ? `<div class="mvu-card-body">${renderMvuRows(g.rows)}</div>` : ""}
         ${g.subgroups.map(sg => `<div class="mvu-subgroup"><h5>${escapeHtml(sg.title)}</h5>${renderMvuRows(sg.rows)}</div>`).join("")}
-      </section>`).join("") : `<div class="mvu-empty-vars">${filter ? "没有符合筛选条件的变量。" : "变量树为空：可直接编辑下方 JSON 添加初始字段，或写一段剧情后点「立即结算」。"}</div>`}
+      </section>`).join("") : !filter && vm.groups.length ? "" : `<div class="mvu-empty-vars">${filter ? "没有符合筛选条件的变量。" : "变量树为空：可直接编辑下方 JSON 添加初始字段，或写一段剧情后点「立即结算」。"}</div>`}
     </div>
 
     <details class="mvu-details">

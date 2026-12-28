@@ -105,9 +105,10 @@ export interface ThemePreset {
   color: string;
 }
 
-export const DEFAULT_ACCENT = "#f43f6b";
+export const DEFAULT_ACCENT = "#ce9676";
 
 export const THEME_PRESETS: ThemePreset[] = [
+  { key: "copper", name: "暖铜", color: DEFAULT_ACCENT },
   { key: "rose", name: "玫瑰粉", color: "#f43f6b" },
   { key: "coral", name: "珊瑚橙", color: "#ff7a45" },
   { key: "amber", name: "琥珀黄", color: "#f0a020" },
@@ -294,10 +295,10 @@ export function defaultSettings(): AppSettings {
     deepThinking: false,
     thinkingMode: "effort",
     thinkingEffort: "medium",
-    dialogueStyle: "strong",
+    dialogueStyle: "accent",
     dialogueColor: DEFAULT_ACCENT,
     accent: DEFAULT_ACCENT,
-    themeMode: "system",
+    themeMode: "dark",
   };
 }
 
