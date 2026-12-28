@@ -1,6 +1,10 @@
-# Atelier Native（方案 B 原生 macOS 样品）
+# Atelier Native（方案 B 原生 macOS 版）
 
-这是 Atelier 的**纯 AppKit / SwiftUI 原生主界面**，不含 WKWebView、不使用 Tauri 网页壳，也不属于 Tauri 运行时打包指纹范围。当前样品已从「只读浏览」恢复为**可真实对话**的状态：使用本机配置的模型接口流式生成，并把消息原子写回当前会话分片。
+这是 Atelier 的**纯 AppKit / SwiftUI 原生主界面**，不含 WKWebView、不使用 Tauri 网页壳，当前已接管统一发布流程（默认发布目标 `native`）：使用本机配置的模型接口流式生成，并把消息原子写回当前会话分片。
+
+- 版本号唯一来源：`native-macos/VERSION`（`scripts/iterate_release.py` 自动升版并写入 Info.plist）。
+- 对外产物：外层 `Atelier.app`、`Atelier-<version>-macos-arm64.zip`、`README.md`、`SHA256SUMS`。
+- 旧 Tauri v0.7.0 源码保留，可用 `python3 scripts/iterate_release.py --target tauri` 走遗留打包链路。
 
 ## 设计目标
 
@@ -22,10 +26,19 @@
 ## 构建与运行
 
 ```bash
+# 开发构建（输出 build/AtelierNative.app，bundle id: com.atelier.native-sample）
 cd /Users/lew/Documents/Atelier/source/native-macos
-./scripts/build_app.sh            # swift build + 17 项自检（数据解析 + 提示词/SSE 单元检查）+ 组装并签名 build/AtelierNative.app
-open -n build/AtelierNative.app   # 独立 bundle id: com.atelier.native-sample
+./scripts/build_app.sh            # swift build + 17 项自检（数据解析 + 提示词/SSE 单元检查）+ 组装并签名
+open -n build/AtelierNative.app
+
+# 正式迭代发布（升版 → 编译自检 → 签名 → zip 解压复验 → 清理旧版）
+cd /Users/lew/Documents/Atelier/source
+python3 scripts/iterate_release.py
+python3 scripts/check_release_needed.py
+open -n ../Atelier.app
 ```
+
+发布成功后脚本会清理 `native-macos/build/` 开发副本，顶层只保留当前版本；旧 zip 归档到 `archive/`（默认保留最近 1 个回滚包，`--keep-archives 0` 全部清理）。
 
 测试/联调时可设置环境变量：
 - `ATELIER_DATA_DIR=/tmp/.../data`：指向一份临时数据副本（`shards/` + `media/`），避免改到真实存档；

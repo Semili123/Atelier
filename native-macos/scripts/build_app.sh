@@ -6,6 +6,11 @@ REPO="$(cd "$HERE/.." && pwd)"
 APP="$HERE/build/AtelierNative.app"
 BIN_DIR="$HERE/.build/release"
 ICON_SRC="$REPO/atelier-mac/src-tauri/icons/icon.icns"
+VERSION="$(tr -d '[:space:]' < "$HERE/VERSION")"
+if [[ -n "${ATELIER_NATIVE_VERSION:-}" && "${ATELIER_NATIVE_VERSION}" != "$VERSION" ]]; then
+  echo "VERSION mismatch: VERSION=$VERSION, ATELIER_NATIVE_VERSION=${ATELIER_NATIVE_VERSION}" >&2
+  exit 1
+fi
 
 cd "$HERE"
 echo "==> swift build -c release"
@@ -25,7 +30,7 @@ if [[ -f "$ICON_SRC" ]]; then
   cp "$ICON_SRC" "$APP/Contents/Resources/AppIcon.icns"
 fi
 
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -33,7 +38,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleDevelopmentRegion</key>
   <string>zh_CN</string>
   <key>CFBundleDisplayName</key>
-  <string>Atelier Native</string>
+  <string>Atelier</string>
   <key>CFBundleExecutable</key>
   <string>AtelierNative</string>
   <key>CFBundleIconFile</key>
@@ -43,13 +48,13 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>Atelier Native</string>
+  <string>Atelier</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>$VERSION</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>$VERSION</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>

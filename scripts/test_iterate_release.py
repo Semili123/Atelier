@@ -3,15 +3,35 @@
 from __future__ import annotations
 
 import json
+import plistlib
 from pathlib import Path
 import tempfile
 import unittest
 
-from iterate_release import REPO_ROOT, apply_version, bump_version, compute_source_sha256, release_status, sha256_file
+from iterate_release import (
+    REPO_ROOT,
+    TARGET_NATIVE,
+    TARGET_TAURI,
+    apply_version,
+    bump_version,
+    compute_source_sha256,
+    release_status,
+    sha256_file,
+)
 
 
 class ReleaseHelpersTest(unittest.TestCase):
     def make_fake_repo(self, root: Path) -> Path:
+        repo = root / "source"
+        (repo / "native-macos" / "Sources" / "AtelierNative").mkdir(parents=True)
+        (repo / "native-macos" / "scripts").mkdir(parents=True)
+        (repo / "native-macos" / "VERSION").write_text("0.1.0\n", encoding="utf-8")
+        (repo / "native-macos" / "Package.swift").write_text("// swift-tools-version:5.9\n", encoding="utf-8")
+        (repo / "native-macos" / "scripts" / "build_app.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        (repo / "native-macos" / "Sources" / "AtelierNative" / "App.swift").write_text("print(1)\n", encoding="utf-8")
+        return repo
+
+    def make_fake_tauri_repo(self, root: Path) -> Path:
         repo = root / "source"
         (repo / "atelier-mac" / "src").mkdir(parents=True)
         (repo / "atelier-core" / "src").mkdir(parents=True)
@@ -33,38 +53,45 @@ class ReleaseHelpersTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             bump_version("1.2", "patch")
 
-    def test_fingerprint_ignores_version_bump_but_detects_code_change(self) -> None:
+    def test_native_fingerprint_ignores_version_bump_but_detects_code_change(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = self.make_fake_repo(Path(tmp))
             before = compute_source_sha256(repo)
             apply_version(repo, "0.2.0")
-            self.assertEqual(compute_source_sha256(repo), before, "纯版本号升级不应让源码指纹失效")
-            # Cargo 依赖版本仍受指纹监控。
-            cargo = repo / "atelier-mac" / "src-tauri" / "Cargo.toml"
-            cargo.write_text(cargo.read_text().replace('serde = "1"', 'serde = "2"'))
+            self.assertEqual((repo / "native-macos" / "VERSION").read_text().strip(), "0.2.0")
+            self.assertEqual(compute_source_sha256(repo), before, "纯版本号升级不应让原生源码指纹失效")
+            (repo / "native-macos" / "Sources" / "AtelierNative" / "App.swift").write_text("print(2)\n")
             self.assertNotEqual(compute_source_sha256(repo), before)
             fp2 = compute_source_sha256(repo)
-            (repo / "atelier-mac" / "src" / "main.ts").write_text("console.log('v2')")
+            pkg = repo / "native-macos" / "Package.swift"
+            pkg.write_text(pkg.read_text() + "// changed\n")
             self.assertNotEqual(compute_source_sha256(repo), fp2)
 
-    def test_release_status_catches_stale_top_level_zip(self) -> None:
+    def test_tauri_fingerprint_still_tracks_legacy_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.make_fake_tauri_repo(Path(tmp))
+            before = compute_source_sha256(repo, TARGET_TAURI)
+            apply_version(repo, "0.2.0", TARGET_TAURI)
+            self.assertEqual(compute_source_sha256(repo, TARGET_TAURI), before)
+            (repo / "atelier-mac" / "src" / "main.ts").write_text("console.log('v2')\n")
+            self.assertNotEqual(compute_source_sha256(repo, TARGET_TAURI), before)
+
+    def test_release_status_catches_stale_top_level_zip_for_native(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = self.make_fake_repo(root)
             out = root / "out"
             out.mkdir()
             apply_version(repo, "0.2.0")
-            # 放置当前版本记录，但缺产物 -> 需要发布
-            state = {"version": "0.2.0", "sourceSha256": compute_source_sha256(repo)}
-            (repo / "RELEASE.json").write_text(json.dumps(state))
+            state = {"target": TARGET_NATIVE, "version": "0.2.0", "sourceSha256": compute_source_sha256(repo)}
+            (repo / "RELEASE.json").write_text(json.dumps(state), encoding="utf-8")
             self.assertTrue(release_status(repo, out))
-            # 伪造顶层当前 app/zip/README/SHA 及一个旧版本 zip，检查能识别旧 zip 残留
-            import plistlib
             (out / "Atelier.app" / "Contents").mkdir(parents=True)
             (out / "Atelier.app" / "Contents" / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "0.2.0"}))
             (out / "Atelier-0.2.0-macos-arm64.zip").write_bytes(b"fake-current")
             (out / "SHA256SUMS").write_text(f"{sha256_file(out / 'Atelier-0.2.0-macos-arm64.zip')}  Atelier-0.2.0-macos-arm64.zip\n")
-            # 在非 arm64 机器上 platform.machine() 不同，直接确认 contains 旧包名时 reason 包含它（arm64 环境完整走）。
+            self.assertEqual(release_status(repo, out), [])
+            # 在非 arm64 机器上 platform.machine() 不同，这里验证旧包残留会被明确列出。
             (out / "Atelier-0.1.0-macos-arm64-test.zip").write_bytes(b"old")
             reasons = release_status(repo, out)
             joined = " ".join(reasons)

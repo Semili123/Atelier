@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """Atelier 统一版本迭代、打包与旧版清理入口（模型 / Agent 无关）。
 
+当前默认发布目标为方案 B 原生 macOS 版（`native-macos/`，AppKit/SwiftUI，无 WKWebView）；
+旧 Tauri 版源码仍保留在仓库中，可用 `--target tauri` 走旧打包链路。
+
 默认 `--bump auto`：
-  - 代码/运行配置相对上次发布（RELEASE.json）有变化：自动升 patch；
+  - 发布目标从 tauri 切换为 native 时自动升 minor；
+  - 同一目标下源码/运行配置相对上次发布（RELEASE.json）有变化：自动升 patch；
   - 代码未变但产物缺失或存在旧版残留：保持当前版本，重新打包并清理；
   - 一切已是最新且无残留：直接退出，不重复构建、不重复升版本。
 
 产物位置（默认 `Atelier/` 主文件夹）：
   Atelier.app、Atelier-<version>-macos-<arch>.zip、README.md、SHA256SUMS。
-清理策略：新包通过全部测试、codesign 与 zip 解压复验后才替换顶层 Atelier.app；
-旧 zip 移入 `archive/`，默认最多保留 2 个历史回滚包（`--keep-archives 0` 可完全不保留）；
-清理 `source/releases/Atelier-*` 旧中间目录。绝不触碰用户数据与钥匙串。
+清理策略：新包通过编译、自检、codesign 与 zip 解压复验后才替换顶层 Atelier.app；
+旧 zip 移入 `archive/`，默认最多保留 1 个历史回滚包（`--keep-archives 0` 可完全不保留）；
+打包成功后清理 `native-macos/build/` 开发产物与 `source/releases/Atelier-*` 旧中间目录。
+绝不触碰用户数据与钥匙串。
 """
 from __future__ import annotations
 
@@ -33,18 +38,34 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MAC_DIR = REPO_ROOT / "atelier-mac"
+NATIVE_DIR = REPO_ROOT / "native-macos"
 DEFAULT_OUTPUT_DIR = REPO_ROOT.parent
 
+TARGET_NATIVE = "native"
+TARGET_TAURI = "tauri"
+DEFAULT_TARGET = TARGET_NATIVE
+
+# Native（默认目标）
+REL_NATIVE_VERSION = "native-macos/VERSION"
+NATIVE_RUNTIME_DIRS = ["native-macos/Sources"]
+NATIVE_RUNTIME_FILES = [
+    "native-macos/Package.swift",
+    "native-macos/scripts/build_app.sh",
+    REL_NATIVE_VERSION,
+    "atelier-mac/src-tauri/icons/icon.icns",
+]
+
+# Legacy Tauri 目标
 REL_PKG_JSON = "atelier-mac/package.json"
 REL_PKG_LOCK = "atelier-mac/package-lock.json"
 REL_TAURI_CONF = "atelier-mac/src-tauri/tauri.conf.json"
 REL_CARGO_TOML = "atelier-mac/src-tauri/Cargo.toml"
 REL_CARGO_LOCK = "atelier-mac/src-tauri/Cargo.lock"
 REL_STATE = "RELEASE.json"
-VERSION_REL_FILES = [REL_PKG_JSON, REL_PKG_LOCK, REL_TAURI_CONF, REL_CARGO_TOML, REL_CARGO_LOCK, REL_STATE]
-
-RUNTIME_DIRS = ["atelier-core/src", "atelier-mac/src", "atelier-mac/src-tauri/src"]
-RUNTIME_FILES = [
+TAURI_VERSION_REL_FILES = [REL_PKG_JSON, REL_PKG_LOCK, REL_TAURI_CONF, REL_CARGO_TOML, REL_CARGO_LOCK, REL_STATE]
+NATIVE_VERSION_REL_FILES = [REL_NATIVE_VERSION, REL_STATE]
+TAURI_RUNTIME_DIRS = ["atelier-core/src", "atelier-mac/src", "atelier-mac/src-tauri/src"]
+TAURI_RUNTIME_FILES = [
     "atelier-mac/index.html",
     REL_PKG_JSON,
     REL_CARGO_TOML,
@@ -105,11 +126,26 @@ def bump_version(current: str, kind: str) -> str:
     raise ValueError(f"不支持的 bump 类型：{kind}")
 
 
-def current_version(repo_root: Path = REPO_ROOT) -> str:
+def version_files(target: str) -> list[str]:
+    return NATIVE_VERSION_REL_FILES if target == TARGET_NATIVE else TAURI_VERSION_REL_FILES
+
+
+def state_target(state: dict[str, Any] | None) -> str | None:
+    if not state:
+        return None
+    return str(state.get("target") or TARGET_TAURI)
+
+
+def current_version(repo_root: Path = REPO_ROOT, target: str = DEFAULT_TARGET) -> str:
+    if target == TARGET_NATIVE:
+        p = repo_root / REL_NATIVE_VERSION
+        if not p.is_file():
+            return "0.0.0"
+        return p.read_text(encoding="utf-8").strip()
     return str(read_json(repo_root / REL_PKG_JSON)["version"])
 
 
-def _normalize_source(rel: str, raw: bytes) -> bytes:
+def _normalize_tauri_source(rel: str, raw: bytes) -> bytes:
     if rel in (REL_PKG_JSON, REL_TAURI_CONF):
         obj = json.loads(raw.decode("utf-8"))
         obj["version"] = ""
@@ -125,15 +161,26 @@ def _normalize_source(rel: str, raw: bytes) -> bytes:
     return raw
 
 
-def compute_source_sha256(repo_root: Path = REPO_ROOT) -> str:
+def _normalize_source(rel: str, raw: bytes, target: str = DEFAULT_TARGET) -> bytes:
+    if target == TARGET_NATIVE:
+        # VERSION 是纯版本号文件，升版本不应让源码指纹失效。
+        if rel == REL_NATIVE_VERSION:
+            return b""
+        return raw
+    return _normalize_tauri_source(rel, raw)
+
+
+def compute_source_sha256(repo_root: Path = REPO_ROOT, target: str = DEFAULT_TARGET) -> str:
+    dirs = NATIVE_RUNTIME_DIRS if target == TARGET_NATIVE else TAURI_RUNTIME_DIRS
+    files = NATIVE_RUNTIME_FILES if target == TARGET_NATIVE else TAURI_RUNTIME_FILES
     paths: set[Path] = set()
-    for rel_dir in RUNTIME_DIRS:
+    for rel_dir in dirs:
         base = repo_root / rel_dir
         if base.is_dir():
             for p in base.rglob("*"):
                 if p.is_file():
                     paths.add(p)
-    for rel_file in RUNTIME_FILES:
+    for rel_file in files:
         p = repo_root / rel_file
         if p.is_file():
             paths.add(p)
@@ -141,12 +188,11 @@ def compute_source_sha256(repo_root: Path = REPO_ROOT) -> str:
     for p in sorted(paths, key=lambda item: item.relative_to(repo_root).as_posix()):
         rel = p.relative_to(repo_root).as_posix()
         h.update(rel.encode("utf-8") + b"\0")
-        h.update(sha256_bytes(_normalize_source(rel, p.read_bytes())).encode("ascii") + b"\n")
+        h.update(sha256_bytes(_normalize_source(rel, p.read_bytes(), target)).encode("ascii") + b"\n")
     return h.hexdigest()
 
 
-def apply_version(repo_root: Path, version: str) -> None:
-    parse_version(version)
+def apply_tauri_version(repo_root: Path, version: str) -> None:
     pkg_path = repo_root / REL_PKG_JSON
     pkg = read_json(pkg_path)
     pkg["version"] = version
@@ -183,6 +229,14 @@ def apply_version(repo_root: Path, version: str) -> None:
     cargo_lock.write_text(lock_text, encoding="utf-8")
 
 
+def apply_version(repo_root: Path, version: str, target: str = DEFAULT_TARGET) -> None:
+    parse_version(version)
+    if target == TARGET_NATIVE:
+        (repo_root / REL_NATIVE_VERSION).write_text(version + "\n", encoding="utf-8")
+        return
+    apply_tauri_version(repo_root, version)
+
+
 def artifact_name(version: str, arch: str) -> str:
     return f"Atelier-{version}-macos-{arch}.zip"
 
@@ -214,20 +268,23 @@ def app_version(app_bundle: Path) -> str | None:
     return str(value) if value is not None else None
 
 
-def release_status(repo_root: Path = REPO_ROOT, output_dir: Path = DEFAULT_OUTPUT_DIR) -> list[str]:
+def release_status(repo_root: Path = REPO_ROOT, output_dir: Path = DEFAULT_OUTPUT_DIR, target: str = DEFAULT_TARGET) -> list[str]:
     """返回尚未完成迭代/清理的原因列表；空列表表示已完成。"""
     reasons: list[str] = []
     state_path = repo_root / REL_STATE
     state = read_json(state_path) if state_path.is_file() else None
-    ver = current_version(repo_root)
+    ver = current_version(repo_root, target)
     arch = platform.machine()
 
     if not state:
         reasons.append("缺少 RELEASE.json 发布记录")
     else:
+        prev_target = state_target(state)
+        if prev_target != target:
+            reasons.append(f"发布目标已从 {prev_target} 切换为 {target}")
         if state.get("version") != ver:
             reasons.append(f"版本号 {ver} 与发布记录 {state.get('version')} 不一致")
-        if state.get("sourceSha256") != compute_source_sha256(repo_root):
+        if state.get("sourceSha256") != compute_source_sha256(repo_root, target):
             reasons.append("运行源码或依赖/构建配置相对上次打包已变化")
 
     app = output_dir / "Atelier.app"
@@ -253,8 +310,32 @@ def release_status(repo_root: Path = REPO_ROOT, output_dir: Path = DEFAULT_OUTPU
     return reasons
 
 
-def write_readme(path: Path, version: str, arch: str, source_commit: str) -> None:
+def write_readme(path: Path, version: str, arch: str, source_commit: str, target: str = DEFAULT_TARGET) -> None:
     stamp = dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
+    if target == TARGET_NATIVE:
+        path.write_text(f"""# Atelier {version} macOS {arch}
+
+Atelier 的纯 AppKit / SwiftUI 原生版（方案 B，无 WKWebView，不依赖 Tauri 网页壳）。本包由统一迭代发布脚本生成于 {stamp}，对应 Git 提交 `{source_commit}`。
+
+## 当前能力
+- DSH 式三栏原生界面：`游玩 / 卡片` 侧栏、`对话 / 画廊` 中栏、`酒馆状态 / 本局设置` 右栏、独立 `⌘,` 设置窗口、`⌘K` 命令面板与 `⌘D` 原生骰子窗口
+- 真实流式对话（OpenAI 兼容 SSE；Ollama / Anthropic 为已编写但尚未真机联调的基础适配）
+- 提示词组装：预设、角色设定、玩家人格、世界书关键词/常驻与 6000 字预算、作者注、基础宏、历史裁剪
+- 消息操作：复制、重新生成、多版本切换（alternatives）、停止生成保留部分内容、默认/指定开场白
+- 会话原子写回当前进行中会话分片（保留未知字段）；归档会话只读；不修改人物卡、预设、媒体与正式版钥匙串
+- API Key：在「设置 → 模型与 API」保存到样品专属钥匙串（com.atelier.native-sample），或使用 ATELIER_API_KEY 环境变量；不读取正式版 com.atelier.mac 钥匙串
+
+## 使用
+解压后将 `Atelier.app` 拖入“应用程序”。这是未公证的本地开发版（ad-hoc 签名，SHA-256 与 codesign 校验见 `SHA256SUMS`），首次打开请右键选择“打开”。首次使用请先在「设置 → 模型与 API」填入对话 API Key。
+
+## 尚未移植
+MVU 后台结算与事件回执、剧情罗盘/故事导演/AI 检定联动、候选分支重写、记忆簿/RAG、改卡与体检、TTS/AI 配图写回、STScript 与正则脚本、多会话新建/分支管理、并发写锁与外部 mtime 冲突检测。完整的旧 Tauri 版 v0.7.0 压缩包保留在 `archive/` 中可回退。
+
+## 版本与清理规则
+主文件夹只保留当前版本；旧压缩包自动归档到 `archive/` 并限制保留数量，旧中间发布目录与开发构建副本自动清理。数据目录（用户聊天与配置）不受清理影响。
+""", encoding="utf-8")
+        return
+
     path.write_text(f"""# Atelier {version} macOS {arch}
 
 本地优先的 macOS 角色聊天客户端（Tauri 2）。本包由统一迭代发布脚本生成于 {stamp}，对应 Git 提交 `{source_commit}`。
@@ -294,7 +375,7 @@ def ensure_hooks_config(repo_root: Path) -> None:
 
 
 def ensure_current_artifact_clean(repo_root: Path, output_dir: Path) -> None:
-    """轻量清理：不重打包，只在已有正确产物时清掉残留目录与归档超量文件。"""
+    """轻量清理：清掉残留目录与归档超量文件。"""
     archive_dir = output_dir / "archive"
     archive_dir.mkdir(parents=True, exist_ok=True)
     releases_root = repo_root / "releases"
@@ -308,10 +389,124 @@ def ensure_current_artifact_clean(repo_root: Path, output_dir: Path) -> None:
             pass
 
 
-def build_and_package(repo_root: Path, output_dir: Path, version: str, keep_archives: int, skip_web_check: bool) -> dict[str, Any]:
+def install_staged_outputs(
+    stage: Path,
+    stage_app: Path,
+    stage_zip: Path,
+    output_dir: Path,
+    repo_root: Path,
+    zip_name: str,
+    keep_archives: int,
+) -> None:
+    """新包全部验证通过后，才归档旧 zip、替换顶层 App 并清理旧目录。"""
+    archive_dir = output_dir / "archive"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    for old_zip in sorted(output_dir.glob("Atelier-*.zip")):
+        if old_zip.name == zip_name:
+            continue
+        target = archive_dir / old_zip.name
+        if target.exists():
+            suffix = dt.datetime.now().strftime("%Y%m%d%H%M%S")
+            target = archive_dir / f"{old_zip.stem}-{suffix}{old_zip.suffix}"
+        shutil.move(str(old_zip), str(target))
+        log(f"旧 zip 已归档：archive/{target.name}")
+
+    archives = sorted(archive_dir.glob("Atelier-*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for stale in archives[max(0, keep_archives):]:
+        stale.unlink()
+        log(f"超出保留数量，清理旧归档：archive/{stale.name}")
+
+    dest_app = output_dir / "Atelier.app"
+    quarantine_app = stage / "_previous_Atelier.app"
+    had_old_app = dest_app.exists()
+    if had_old_app:
+        os.replace(dest_app, quarantine_app)
+    try:
+        os.replace(stage_app, dest_app)
+        for fname in (zip_name, "README.md", "SHA256SUMS"):
+            os.replace(stage / fname, output_dir / fname)
+    except Exception:
+        if had_old_app and quarantine_app.exists() and not dest_app.exists():
+            os.replace(quarantine_app, dest_app)
+        raise
+
+    # 顶层残留的非当前命名 zip 一律移除（已在上方循环归档过 Atelier-*.zip）。
+    for leftover in output_dir.glob("Atelier-*.zip"):
+        if leftover.name != zip_name:
+            leftover.unlink()
+
+    ensure_current_artifact_clean(repo_root, output_dir)
+
+
+def build_and_package_native(repo_root: Path, output_dir: Path, version: str, keep_archives: int) -> dict[str, Any]:
     arch = platform.machine()
     source_commit = capture(["git", "rev-parse", "HEAD"], repo_root) if (repo_root / ".git").exists() else "no-git"
-    fingerprint = compute_source_sha256(repo_root)
+    fingerprint = compute_source_sha256(repo_root, TARGET_NATIVE)
+    native_dir = repo_root / "native-macos"
+
+    log(f"1/5 原生 Swift release 编译、自检（SELF-TEST）与 ad-hoc 签名… v{version}")
+    env = dict(os.environ)
+    env["ATELIER_NATIVE_VERSION"] = version
+    run(["./scripts/build_app.sh"], cwd=native_dir, env=env)
+
+    bundle_app = native_dir / "build" / "AtelierNative.app"
+    if not bundle_app.is_dir():
+        raise RuntimeError(f"原生构建未产出 {bundle_app}")
+    if app_version(bundle_app) != version:
+        raise RuntimeError(f"构建产物 Info.plist 版本 {app_version(bundle_app)} 与目标 {version} 不一致")
+    run(["codesign", "--verify", "--deep", "--strict", str(bundle_app)], cwd=repo_root)
+
+    log("2/5 组装 Atelier.app 并做 codesign 与 zip 解压后的可执行文件哈希复验…")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    zip_name = artifact_name(version, arch)
+    with tempfile.TemporaryDirectory(prefix=".release-staging-", dir=str(output_dir)) as tmp:
+        stage = Path(tmp)
+        stage_app = stage / "Atelier.app"
+        run(["ditto", str(bundle_app), str(stage_app)], cwd=stage)
+        run(["codesign", "--verify", "--deep", "--strict", str(stage_app)], cwd=stage)
+        stage_zip = stage / zip_name
+        run(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(stage_app), str(stage_zip)], cwd=stage)
+
+        verify_extract = stage / "verify_extract"
+        run(["ditto", "-x", "-k", str(stage_zip), str(verify_extract)], cwd=stage)
+        extracted_app = verify_extract / "Atelier.app"
+        run(["codesign", "--verify", "--deep", "--strict", str(extracted_app)], cwd=stage)
+        orig_bin = sha256_file(stage_app / "Contents" / "MacOS" / "AtelierNative")
+        extracted_bin = sha256_file(extracted_app / "Contents" / "MacOS" / "AtelierNative")
+        if orig_bin != extracted_bin:
+            raise RuntimeError("zip 解压后的可执行文件哈希与原包不一致，已中止且未清理旧包")
+
+        log("3/5 写入 README 与 SHA256SUMS 并校验…")
+        write_readme(stage / "README.md", version, arch, source_commit, TARGET_NATIVE)
+        (stage / "SHA256SUMS").write_text(f"{sha256_file(stage_zip)}  {zip_name}\n", encoding="utf-8")
+        run(["shasum", "-a", "256", "-c", "SHA256SUMS"], cwd=stage)
+
+        log("4/5 替换顶层产物、归档并清理超量旧版本…")
+        install_staged_outputs(stage, stage_app, stage_zip, output_dir, repo_root, zip_name, keep_archives)
+
+    # 开发构建副本已被顶层 Atelier.app 取代，清除避免磁盘上残留旧版本 .app。
+    shutil.rmtree(native_dir / "build", ignore_errors=True)
+
+    state = {
+        "schema": 1,
+        "target": TARGET_NATIVE,
+        "version": version,
+        "arch": arch,
+        "artifact": zip_name,
+        "sourceSha256": fingerprint,
+        "sourceCommit": source_commit,
+        "packagedAt": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "keepArchives": keep_archives,
+    }
+    write_json(repo_root / REL_STATE, state)
+    log(f"5/5 已写入 RELEASE.json，顶层目录只保留原生 v{version}，旧归档最多保留 {keep_archives} 个。")
+    return state
+
+
+def build_and_package_tauri(repo_root: Path, output_dir: Path, version: str, keep_archives: int, skip_web_check: bool) -> dict[str, Any]:
+    arch = platform.machine()
+    source_commit = capture(["git", "rev-parse", "HEAD"], repo_root) if (repo_root / ".git").exists() else "no-git"
+    fingerprint = compute_source_sha256(repo_root, TARGET_TAURI)
 
     log(f"1/5 全量校验（tsc、前端测试、Rust 测试）… v{version}")
     run(["sh", "scripts/verify.sh"], cwd=repo_root)
@@ -351,52 +546,15 @@ def build_and_package(repo_root: Path, output_dir: Path, version: str, keep_arch
         if orig_bin != extracted_bin:
             raise RuntimeError("zip 解压后的可执行文件哈希与原包不一致，已中止且未清理旧包")
 
-        write_readme(stage / "README.md", version, arch, source_commit)
-        stage_sums = stage / "SHA256SUMS"
-        stage_sums.write_text(f"{sha256_file(stage_zip)}  {zip_name}\n", encoding="utf-8")
+        write_readme(stage / "README.md", version, arch, source_commit, TARGET_TAURI)
+        (stage / "SHA256SUMS").write_text(f"{sha256_file(stage_zip)}  {zip_name}\n", encoding="utf-8")
         run(["shasum", "-a", "256", "-c", "SHA256SUMS"], cwd=stage)
 
-        # 新包全部验证通过后，才开始归档旧 zip、替换当前 App 与清理旧目录。
-        archive_dir = output_dir / "archive"
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        for old_zip in sorted(output_dir.glob("Atelier-*.zip")):
-            if old_zip.name == zip_name:
-                continue
-            target = archive_dir / old_zip.name
-            if target.exists():
-                suffix = dt.datetime.now().strftime("%Y%m%d%H%M%S")
-                target = archive_dir / f"{old_zip.stem}-{suffix}{old_zip.suffix}"
-            shutil.move(str(old_zip), str(target))
-            log(f"旧 zip 已归档：archive/{target.name}")
-
-        archives = sorted(archive_dir.glob("Atelier-*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
-        for stale in archives[max(0, keep_archives):]:
-            stale.unlink()
-            log(f"超出保留数量，清理旧归档：archive/{stale.name}")
-
-        dest_app = output_dir / "Atelier.app"
-        quarantine_app = stage / "_previous_Atelier.app"
-        had_old_app = dest_app.exists()
-        if had_old_app:
-            os.replace(dest_app, quarantine_app)
-        try:
-            os.replace(stage_app, dest_app)
-            for fname in (zip_name, "README.md", "SHA256SUMS"):
-                os.replace(stage / fname, output_dir / fname)
-        except Exception:
-            if had_old_app and quarantine_app.exists() and not dest_app.exists():
-                os.replace(quarantine_app, dest_app)
-            raise
-
-        # 顶层残留的非当前命名 zip 一律移除（已在上方循环归档过 Atelier-*.zip）。
-        for leftover in output_dir.glob("Atelier-*.zip"):
-            if leftover.name != zip_name:
-                leftover.unlink()
-
-        ensure_current_artifact_clean(repo_root, output_dir)
+        install_staged_outputs(stage, stage_app, stage_zip, output_dir, repo_root, zip_name, keep_archives)
 
     state = {
         "schema": 1,
+        "target": TARGET_TAURI,
         "version": version,
         "arch": arch,
         "artifact": zip_name,
@@ -406,15 +564,28 @@ def build_and_package(repo_root: Path, output_dir: Path, version: str, keep_arch
         "keepArchives": keep_archives,
     }
     write_json(repo_root / REL_STATE, state)
-    log(f"5/5 已写入 RELEASE.json，顶层目录只保留 v{version}，旧归档最多保留 {keep_archives} 个。")
+    log(f"5/5 已写入 RELEASE.json，顶层目录只保留 Tauri v{version}，旧归档最多保留 {keep_archives} 个。")
     return state
 
 
-def commit_release_metadata(repo_root: Path, version: str) -> bool:
+def build_and_package(
+    repo_root: Path,
+    output_dir: Path,
+    version: str,
+    keep_archives: int,
+    skip_web_check: bool,
+    target: str = DEFAULT_TARGET,
+) -> dict[str, Any]:
+    if target == TARGET_NATIVE:
+        return build_and_package_native(repo_root, output_dir, version, keep_archives)
+    return build_and_package_tauri(repo_root, output_dir, version, keep_archives, skip_web_check)
+
+
+def commit_release_metadata(repo_root: Path, version: str, target: str = DEFAULT_TARGET) -> bool:
     if not (repo_root / ".git").exists():
         return False
     env = dict(os.environ, ATELIER_RELEASE_HOOK_DISABLE="1")
-    rel_files = VERSION_REL_FILES
+    rel_files = version_files(target)
     try:
         subprocess.run(["git", "add", "--", *rel_files], cwd=str(repo_root), env=env, check=True)
         subprocess.run(
@@ -428,9 +599,9 @@ def commit_release_metadata(repo_root: Path, version: str) -> bool:
         return False
 
 
-def git_snapshot(repo_root: Path) -> dict[str, bytes | None]:
+def git_snapshot(repo_root: Path, target: str = DEFAULT_TARGET) -> dict[str, bytes | None]:
     snap: dict[str, bytes | None] = {}
-    for rel in VERSION_REL_FILES:
+    for rel in version_files(target):
         p = repo_root / rel
         snap[rel] = p.read_bytes() if p.is_file() else None
     return snap
@@ -461,19 +632,22 @@ def ensure_git_identity(repo_root: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--target", choices=[TARGET_NATIVE, TARGET_TAURI], default=DEFAULT_TARGET,
+                        help="发布目标：native（默认，AppKit/SwiftUI）或 tauri（旧版遗留链路）")
     parser.add_argument("--bump", choices=["auto", "patch", "minor", "major", "none"], default="auto",
-                        help="auto（默认）：代码变化自动升 patch；显式 minor/major/patch 则强制升级对应段")
+                        help="auto（默认）：目标切换自动升 minor、代码变化自动升 patch；显式值强制升级对应段")
     parser.add_argument("--version", help="显式指定 X.Y.Z（优先于 --bump）")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR, help="产物输出主文件夹（默认 Atelier/ 顶层）")
-    parser.add_argument("--keep-archives", type=int, default=2, help="archive/ 最多保留的旧 zip 数（默认 2，设 0 则全清理）")
+    parser.add_argument("--keep-archives", type=int, default=1, help="archive/ 最多保留的旧 zip 数（默认 1，设 0 则全清理）")
     parser.add_argument("--commit", action="store_true", help="打包成功后单独提交版本元数据与 RELEASE.json（绝不卷入其他暂存文件）")
     parser.add_argument("--no-commit", action="store_true", help="（默认行为）不自动 git commit，留给正常提交流程")
     parser.add_argument("--force", action="store_true", help="即使没有源码变化也强制重新打包")
-    parser.add_argument("--skip-web-check", action="store_true", help="跳过 WKWebView 实机 CSP 验证（不建议）")
+    parser.add_argument("--skip-web-check", action="store_true", help="仅 Tauri 目标：跳过 WKWebView 实机 CSP 验证（不建议）")
     parser.add_argument("--from-hook", action="store_true", help="Git hook 调用标记（降低并发冲突噪音）")
     args = parser.parse_args()
 
     repo_root = REPO_ROOT
+    target = args.target
     output_dir = args.output_dir.expanduser().resolve()
     if args.keep_archives < 0:
         parser.error("--keep-archives 不能为负数")
@@ -493,30 +667,35 @@ def main() -> int:
 
     try:
         ensure_hooks_config(repo_root)
-        reasons = release_status(repo_root, output_dir)
+        reasons = release_status(repo_root, output_dir, target)
         explicit_bump = args.version is not None or args.bump in ("patch", "minor", "major")
         if not reasons and not args.force and not explicit_bump:
-            log(f"v{current_version(repo_root)} 已是最新打包状态，顶层无过时产物，跳过构建。")
+            log(f"v{current_version(repo_root, target)} 已是最新打包状态，顶层无过时产物，跳过构建。")
             return 0
 
-        old_ver = current_version(repo_root)
-        code_changed = not (repo_root / REL_STATE).is_file() or read_json(repo_root / REL_STATE).get("sourceSha256") != compute_source_sha256(repo_root)
+        old_ver = current_version(repo_root, target)
+        prev_state = read_json(repo_root / REL_STATE) if (repo_root / REL_STATE).is_file() else None
+        target_changed = prev_state is not None and state_target(prev_state) != target
+        code_changed = prev_state is None or prev_state.get("sourceSha256") != compute_source_sha256(repo_root, target)
         if args.version:
             new_ver = args.version
         elif args.bump == "auto":
-            new_ver = bump_version(old_ver, "patch") if code_changed else old_ver
+            if target_changed:
+                new_ver = bump_version(old_ver, "minor")
+            else:
+                new_ver = bump_version(old_ver, "patch") if code_changed else old_ver
         elif args.bump == "none":
             new_ver = old_ver
         else:
             new_ver = bump_version(old_ver, args.bump)
         parse_version(new_ver)
 
-        log(f"开始发布流程：{old_ver} -> {new_ver}（原因：{'; '.join(reasons) if reasons else '显式指定重新发布'}）")
-        snapshot = git_snapshot(repo_root)
+        log(f"开始发布流程（目标 {target}）：{old_ver} -> {new_ver}（原因：{'; '.join(reasons) if reasons else '显式指定重新发布'}）")
+        snapshot = git_snapshot(repo_root, target)
         swapped_or_built = False
         try:
-            apply_version(repo_root, new_ver)
-            build_and_package(repo_root, output_dir, new_ver, args.keep_archives, args.skip_web_check)
+            apply_version(repo_root, new_ver, target)
+            build_and_package(repo_root, output_dir, new_ver, args.keep_archives, args.skip_web_check, target)
             swapped_or_built = True
         except Exception as exc:
             if not swapped_or_built:
@@ -528,7 +707,7 @@ def main() -> int:
 
         ensure_git_identity(repo_root)
         if args.commit and not args.no_commit:
-            commit_release_metadata(repo_root, new_ver)
+            commit_release_metadata(repo_root, new_ver, target)
         log(f"完成：v{new_ver} 已放入 {output_dir}（Atelier.app 与 {artifact_name(new_ver, platform.machine())}）。")
         return 0
     finally:
