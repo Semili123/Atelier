@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// API Key 本地存储：保存在数据目录的 native-api-keys.json，权限 0600。
 /// 不再在启动/读模型/保存时访问系统钥匙串，避免 ad-hoc 签名更新后每次启动弹出钥匙串密码框。
@@ -69,13 +70,24 @@ final class Store: ObservableObject {
     @Published var providerName: String = "自定义"
     @Published var personaName: String = "玩家"
     @Published var contextLength: Int = 8192
+    @Published var quickPhrases: [QuickPhrase] = []
+    @Published var quickCommands: [QuickCommand] = []
     @Published var loadError: String? = nil
 
     // 界面选择状态
+    @Published var sidebarMode: SidebarMode = .play
+    @Published var mainTab: MainContentTab = .chat
+    @Published var inspectorTab: InspectorTab = .status
     @Published var sidebarSelection: String? = nil
     @Published var selectedSessionKey: String? = nil
     @Published var selectedCharacterId: String? = nil
     @Published var sidebarQuery: String = ""
+    @Published var cardDetailId: String? = nil
+    @Published var showInspector: Bool = true
+    @Published var showCommandPalette: Bool = false
+    @Published var showDiceSheet: Bool = false
+    @Published var settingsTab: String = "model"
+    @Published var focusMode: Bool = false
     @Published var statusBanner: String? = nil
 
     // 对话状态
@@ -96,6 +108,7 @@ final class Store: ObservableObject {
     @Published var fontSize: Double = 15
     @Published var useSerifFont: Bool = true
 
+    private var imageCache: [String: NSImage] = [:]
     private var rawFileDicts: [String: [String: Any]] = [:]
     private var sessionFilePathByKey: [String: String] = [:]
     private var generationTask: Task<Void, Never>?
@@ -143,13 +156,15 @@ final class Store: ObservableObject {
                 let pid = JSONField.string(p["id"])
                 guard !pid.isEmpty else { continue }
                 let pModels = JSONField.list(p["models"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
+                let pHidden = JSONField.list(p["hiddenModels"]).map { JSONField.string($0) }.filter { pModels.contains($0) }
                 for m in pModels where !modelSet.contains(m) { modelSet.append(m) }
                 parsedProviders.append(ProviderConfig(
                     id: pid,
                     name: JSONField.string(p["name"], default: "接口"),
                     protocolName: JSONField.string(p["protocol"], default: "openai"),
                     baseURL: JSONField.string(p["baseUrl"]),
-                    models: pModels
+                    models: pModels,
+                    hiddenModels: pHidden
                 ))
             }
             providers = parsedProviders
@@ -221,6 +236,27 @@ final class Store: ObservableObject {
                     worldEntries: worldEntries
                 )
             }
+            quickPhrases = JSONField.list(lib["quickPhrases"]).compactMap { raw in
+                guard let q = raw as? [String: Any] else { return nil }
+                let id = JSONField.string(q["id"])
+                guard !id.isEmpty else { return nil }
+                return QuickPhrase(id: id, name: JSONField.string(q["name"], default: "短语"), text: JSONField.string(q["text"]))
+            }
+            quickCommands = JSONField.list(lib["quickCommands"]).compactMap { raw in
+                guard let c = raw as? [String: Any] else { return nil }
+                let id = JSONField.string(c["id"])
+                guard !id.isEmpty else { return nil }
+                return QuickCommand(
+                    id: id,
+                    name: JSONField.string(c["name"], default: "指令"),
+                    mode: JSONField.string(c["mode"], default: "direct"),
+                    text: JSONField.string(c["text"]),
+                    prompt: JSONField.string(c["prompt"]),
+                    rewrite: JSONField.bool(c["rewrite"]),
+                    keepPrompt: JSONField.bool(c["keepPrompt"]),
+                    temporary: JSONField.bool(c["temporary"])
+                )
+            }
             let defaultPersonaId = JSONField.string(lib["defaultPersonaId"])
             let personas = JSONField.list(lib["userPersonas"]).compactMap { $0 as? [String: Any] }
             personaName = (personas.first(where: { JSONField.string($0["id"]) == defaultPersonaId }) ?? personas.first)
@@ -268,8 +304,12 @@ final class Store: ObservableObject {
                     personality: JSONField.string(dict["personality"]),
                     scenario: JSONField.string(dict["scenario"]),
                     firstMessage: JSONField.string(dict["firstMessage"]),
+                    alternateGreetings: JSONField.list(dict["alternateGreetings"]).map { JSONField.string($0) },
+                    tags: JSONField.list(dict["tags"]).map { JSONField.string($0) },
                     avatarURL: resolveMediaURL(JSONField.string(dict["avatarUrl"])),
-                    loreEntries: lore
+                    portraitURL: resolveMediaURL(JSONField.string(dict["portraitUrl"])),
+                    loreEntries: lore,
+                    creatorNotes: JSONField.string(src["creator_notes"])
                 ))
             }
             characters = loadedChars.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -348,6 +388,8 @@ final class Store: ObservableObject {
                 alternativeIndex: idx
             ))
         }
+        let mvu = JSONField.dict(s["mvu"])
+        let statData = JSONField.dict(mvu["statData"])
         return SessionItem(
             id: id,
             characterId: charId,
@@ -356,6 +398,7 @@ final class Store: ObservableObject {
             updatedAt: updated,
             messages: msgs,
             isArchived: archived,
+            mvuStatData: statData,
             modelId: JSONField.string(s["modelId"]),
             presetId: JSONField.string(s["presetId"])
         )
@@ -370,6 +413,15 @@ final class Store: ObservableObject {
         if raw.hasPrefix("file://") { return URL(string: raw) }
         if raw.hasPrefix("/") { return URL(fileURLWithPath: raw) }
         return nil
+    }
+
+    func cachedImage(for url: URL?, maxPixel: CGFloat = 640) -> NSImage? {
+        guard let url else { return nil }
+        let key = "\(url.path)#\(Int(maxPixel))"
+        if let cached = imageCache[key] { return cached }
+        let img = NSImage.loadResized(from: url, maxPixel: maxPixel)
+        if let img { imageCache[key] = img }
+        return img
     }
 
     var sessionsByCharacter: [String: [SessionItem]] {
@@ -462,6 +514,10 @@ final class Store: ObservableObject {
         UserDefaults.standard.set(enabled, forKey: streamEnabledDefaultsKey)
     }
 
+    var runnableQuickCommands: [QuickCommand] {
+        quickCommands.filter { $0.mode == "direct" || $0.mode == "fill" }
+    }
+
     var canSendDraft: Bool {
         guard let s = currentSession, !s.isArchived, !isGenerating else { return false }
         return !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -475,11 +531,28 @@ final class Store: ObservableObject {
         currentSession?.messages.last?.role == "assistant"
     }
 
+    func sessionForCharacter(_ card: CharacterCard) -> SessionItem? {
+        let own = sessions.filter { $0.characterId == card.id }
+        return own.first(where: { !$0.isArchived }) ?? own.first
+    }
+
     func selectSession(_ item: SessionItem) {
         if isGenerating { stopGenerating() }
         selectedCharacterId = item.characterId
         selectedSessionKey = item.key
         sidebarSelection = "sess:\(item.key)"
+        cardDetailId = nil
+        mainTab = .chat
+    }
+
+    func openCardDetail(_ card: CharacterCard) {
+        selectedCharacterId = card.id
+        if let own = sessionForCharacter(card), currentSession?.characterId != card.id {
+            selectedSessionKey = own.key
+            sidebarSelection = "sess:\(own.key)"
+        }
+        cardDetailId = card.id
+        showInspector = true
     }
 
     // MARK: - 对话引擎与存档写入
@@ -540,6 +613,12 @@ final class Store: ObservableObject {
                 d["protocol"] = p.protocolName
                 d["baseUrl"] = p.baseURL
                 d["models"] = p.models
+                let hidden = p.hiddenModels.filter { p.models.contains($0) }
+                if hidden.isEmpty {
+                    d.removeValue(forKey: "hiddenModels")
+                } else {
+                    d["hiddenModels"] = hidden
+                }
                 rawProviders.append(d)
             }
             meta["providers"] = rawProviders
@@ -561,12 +640,17 @@ final class Store: ObservableObject {
         let name = provider.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let base = provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let proto = provider.protocolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let models = provider.models.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        var models: [String] = []
+        for raw in provider.models {
+            let m = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !m.isEmpty && !models.contains(m) { models.append(m) }
+        }
         guard !provider.id.isEmpty, !name.isEmpty, !base.isEmpty, !proto.isEmpty, !models.isEmpty else {
             statusBanner = "请填写通道名称、Base URL、协议，以及至少一个模型。"
             return false
         }
-        let cleaned = ProviderConfig(id: provider.id, name: name, protocolName: proto, baseURL: base, models: models)
+        let hidden = provider.hiddenModels.filter { models.contains($0) }
+        let cleaned = ProviderConfig(id: provider.id, name: name, protocolName: proto, baseURL: base, models: models, hiddenModels: hidden)
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !key.isEmpty {
             guard NativeSecretFile.save(nativeSecretURL, account: "provider:\(cleaned.id)", secret: key) else {
@@ -586,7 +670,7 @@ final class Store: ObservableObject {
         let activeProvider = newProviders.first(where: { $0.id == newActiveId }) ?? newProviders[0]
         var newActiveModel = activeModel
         if makeActive || newActiveId != activeProviderId || newActiveModel.isEmpty || !activeProvider.models.contains(newActiveModel) {
-            newActiveModel = activeProvider.models.first ?? newActiveModel
+            newActiveModel = activeProvider.visibleModels.first ?? activeProvider.models.first ?? newActiveModel
         }
         guard persistProviders(newProviders, activeProviderId: newActiveId, activeModel: newActiveModel) else { return false }
         let activeChanged = newActiveId != activeProviderId
@@ -606,7 +690,7 @@ final class Store: ObservableObject {
     func setActiveProvider(_ providerId: String) -> Bool {
         guard let p = providers.first(where: { $0.id == providerId }) else { return false }
         guard p.id != activeProviderId else { return true }
-        let newModel = p.models.first ?? activeModel
+        let newModel = p.visibleModels.first ?? p.models.first ?? activeModel
         guard persistProviders(providers, activeProviderId: p.id, activeModel: newModel) else { return false }
         activeProviderId = p.id
         activeModel = newModel
@@ -618,8 +702,9 @@ final class Store: ObservableObject {
     }
 
     private func applyActiveProviderModelToCurrentSession(_ provider: ProviderConfig) {
-        guard let session = currentSession, !session.isArchived, !isGenerating, let first = provider.models.first else { return }
-        if !provider.models.contains(session.modelId), session.modelId != first {
+        guard let session = currentSession, !session.isArchived, !isGenerating,
+              let first = provider.visibleModels.first ?? provider.models.first else { return }
+        if !provider.models.contains(session.modelId) {
             setModelForCurrentSession(first)
         }
     }
@@ -638,7 +723,7 @@ final class Store: ObservableObject {
         let activeProvider = newProviders.first(where: { $0.id == newActiveId }) ?? newProviders[0]
         var newActiveModel = activeModel
         if newActiveId != activeProviderId || !activeProvider.models.contains(newActiveModel) {
-            newActiveModel = activeProvider.models.first ?? newActiveModel
+            newActiveModel = activeProvider.visibleModels.first ?? activeProvider.models.first ?? newActiveModel
         }
         guard persistProviders(newProviders, activeProviderId: newActiveId, activeModel: newActiveModel) else { return false }
         providers = newProviders
@@ -670,13 +755,38 @@ final class Store: ObservableObject {
         return (provider, model, key)
     }
 
+    func applyQuickPhrase(_ phrase: QuickPhrase) {
+        guard !isGenerating else { return }
+        draftText += phrase.text
+    }
+
+    func applyQuickCommand(_ command: QuickCommand) {
+        guard !isGenerating else { return }
+        if command.mode == "fill" {
+            let piece = command.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !piece.isEmpty {
+                draftText = draftText.isEmpty ? piece : draftText + "\n" + piece
+            }
+            return
+        }
+        if command.mode == "direct" {
+            if command.rewrite, isLastMessageAssistant {
+                regenerateLast(extraInstruction: command.prompt)
+                return
+            }
+            let text = command.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty || !command.name.isEmpty else { return }
+            sendMessage(text.isEmpty ? "（\(command.name)）" : text, extraInstruction: command.prompt)
+        }
+    }
+
     func sendCurrentDraft() {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         sendMessage(text)
     }
 
-    func sendMessage(_ rawText: String) {
+    func sendMessage(_ rawText: String, extraInstruction: String = "") {
         guard !isGenerating else { return }
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
@@ -711,7 +821,8 @@ final class Store: ObservableObject {
             preset: currentPreset,
             userName: personaName,
             history: updated.messages,
-            contextLength: contextLength
+            contextLength: contextLength,
+            extraInstruction: extraInstruction
         )
         beginGeneration(
             sessionKey: session.key,
@@ -723,7 +834,7 @@ final class Store: ObservableObject {
         )
     }
 
-    func regenerateLast() {
+    func regenerateLast(extraInstruction: String = "") {
         guard !isGenerating else { return }
         guard let session = currentSession, !session.isArchived else {
             statusBanner = "归档会话只读，无法重新生成。"
@@ -742,7 +853,8 @@ final class Store: ObservableObject {
             preset: currentPreset,
             userName: personaName,
             history: history,
-            contextLength: contextLength
+            contextLength: contextLength,
+            extraInstruction: extraInstruction
         )
         beginGeneration(
             sessionKey: session.key,
@@ -805,6 +917,12 @@ final class Store: ObservableObject {
         lastStreamPublish = .distantPast
         statusBanner = nil
         promptSummary = PromptSummary(
+            messageCount: prompt.messages.count,
+            systemPromptChars: prompt.systemPromptChars,
+            matchedLoreTitles: prompt.matchedLoreTitles,
+            droppedHistoryCount: prompt.droppedHistoryCount,
+            model: model,
+            generatedAt: FormattingHelpers.nowISO(),
             streamed: streaming,
             thinking: level == .off ? "关闭" : "\(level.rawValue)（\(reasoningMode ?? "-")）"
         )
@@ -1027,6 +1145,30 @@ final class Store: ObservableObject {
         }
     }
 
+    func openDataFolderInFinder() {
+        NSWorkspace.shared.open(dataDirectory)
+    }
+
+    func exportCardJSON(_ card: CharacterCard) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(card.name).json"
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let fileName = card.id.data(using: .utf8)?.map { String(format: "%02x", $0) }.joined() ?? ""
+        let src = shardsDirectory.appendingPathComponent("characters/\(fileName).json")
+        do {
+            let data = try Data(contentsOf: src)
+            try data.write(to: url, options: .atomic)
+            statusBanner = "已导出 \(card.name) 角色卡副本"
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "导出失败"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
+    }
+
 }
 
 enum SelfTest {
@@ -1062,8 +1204,9 @@ enum SelfTest {
         // 纯逻辑自检：宏、世界书触发、上下文组装、SSE 解析
         let fixtureCard = CharacterCard(
             id: "fixture-card", name: "阿雨", description: "{{user}}的朋友。", personality: "", scenario: "",
-            firstMessage: "", avatarURL: nil,
-            loreEntries: [LoreEntry(id: "lore-rain", title: "雨伞", keys: ["雨"], content: "{{char}}总带一把黑伞。", enabled: true, constant: false)]
+            firstMessage: "", alternateGreetings: [], tags: [], avatarURL: nil, portraitURL: nil,
+            loreEntries: [LoreEntry(id: "lore-rain", title: "雨伞", keys: ["雨"], content: "{{char}}总带一把黑伞。", enabled: true, constant: false)],
+            creatorNotes: ""
         )
         let fixturePreset = PresetInfo(
             id: "fixture-preset", name: "夹具", temperature: 0.8, topP: 0.95,
@@ -1111,6 +1254,13 @@ enum SelfTest {
         check((anthropicThinking?["budget_tokens"] as? Int) == 4096 && ((anthropicBody["max_tokens"] as? Int) ?? 0) >= 5120 && (anthropicBody["stream"] as? Bool) == true, "Anthropic 流式思考预算请求体")
         let completionData = "{\"choices\":[{\"message\":{\"content\":\"完整回复\"}}]}".data(using: .utf8) ?? Data()
         check((try? ChatEngine.parseOpenAICompletion(completionData)) == "完整回复", "OpenAI 非流式完整 JSON 解析")
+
+        // API 模型显示开关、快捷指令与恢复面板的数据自检
+        let visibilityProvider = ProviderConfig(id: "fixture-visibility", name: "夹具显示开关", protocolName: "openai", baseURL: "https://example.com/v1", models: ["z-model", "hidden-model", "a-model"], hiddenModels: ["hidden-model"])
+        check(visibilityProvider.visibleModels == ["z-model", "a-model"] && visibilityProvider.models == ["z-model", "hidden-model", "a-model"], "API 模型显示开关过滤隐藏模型且保留通道原始顺序")
+        let commandPromptBuilt = PromptBuilder.build(card: fixtureCard, preset: fixturePreset, userName: "龙飞", history: history, contextLength: 4096, extraInstruction: "自然推进剧情")
+        check((commandPromptBuilt.messages.first?.content ?? "").contains("[本轮指令]") && (commandPromptBuilt.messages.first?.content ?? "").contains("自然推进剧情"), "快捷指令的本轮指令进入系统提示词")
+        check(!store.quickPhrases.isEmpty && !store.runnableQuickCommands.isEmpty, "快捷短语与可运行快捷指令已从 library.json 解析（\(store.quickPhrases.count)/\(store.runnableQuickCommands.count)）")
 
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1

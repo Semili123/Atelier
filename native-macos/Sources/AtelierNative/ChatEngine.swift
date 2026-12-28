@@ -81,7 +81,8 @@ enum PromptBuilder {
         preset: PresetInfo?,
         userName: String,
         history: [ChatMessage],
-        contextLength: Int
+        contextLength: Int,
+        extraInstruction: String = ""
     ) -> Result {
         let charName = card?.name ?? "角色"
         let totalBudget = max(2400, contextLength * 2)
@@ -121,6 +122,11 @@ enum PromptBuilder {
 
         if let note = preset?.authorNote.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
             systemParts.append("[作者注]\n" + resolveMacros(note, charName: charName, userName: userName))
+        }
+
+        let extra = extraInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !extra.isEmpty {
+            systemParts.append("[本轮指令]\n" + resolveMacros(extra, charName: charName, userName: userName))
         }
 
         let system = systemParts.joined(separator: "\n\n")

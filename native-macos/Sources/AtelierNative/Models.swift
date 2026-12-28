@@ -17,8 +17,20 @@ struct CharacterCard: Identifiable, Hashable {
     let personality: String
     let scenario: String
     let firstMessage: String
+    let alternateGreetings: [String]
+    let tags: [String]
     let avatarURL: URL?
+    let portraitURL: URL?
     let loreEntries: [LoreEntry]
+    let creatorNotes: String
+
+    var allGreetings: [String] {
+        ([firstMessage] + alternateGreetings).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    var worldBookTitle: String {
+        "\(loreEntries.count) 条世界书"
+    }
 }
 
 struct ChatMessage: Identifiable, Hashable {
@@ -65,6 +77,7 @@ struct SessionItem: Identifiable, Hashable {
     var updatedAt: String
     var messages: [ChatMessage]
     let isArchived: Bool
+    let mvuStatData: [String: Any]
     var modelId: String
     let presetId: String
 
@@ -116,6 +129,44 @@ struct ProviderConfig: Identifiable, Hashable {
     let protocolName: String
     let baseURL: String
     let models: [String]
+    /// 在对话框模型菜单中隐藏的模型（仍保留在通道配置里，可随时重新勾选显示）。
+    let hiddenModels: [String]
+
+    init(
+        id: String,
+        name: String,
+        protocolName: String,
+        baseURL: String,
+        models: [String],
+        hiddenModels: [String] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.protocolName = protocolName
+        self.baseURL = baseURL
+        self.models = models
+        self.hiddenModels = hiddenModels
+    }
+
+    var hiddenModelSet: Set<String> { Set(hiddenModels) }
+    var visibleModels: [String] { models.filter { !hiddenModelSet.contains($0) } }
+}
+
+struct QuickPhrase: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let text: String
+}
+
+struct QuickCommand: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let mode: String
+    let text: String
+    let prompt: String
+    let rewrite: Bool
+    let keepPrompt: Bool
+    let temporary: Bool
 }
 
 /// 一轮对话送入模型的消息（纯值，便于自检与 SSE 区分层测试）
@@ -125,8 +176,29 @@ struct ChatTurnMessage: Codable, Equatable {
 }
 
 struct PromptSummary: Equatable {
+    let messageCount: Int
+    let systemPromptChars: Int
+    let matchedLoreTitles: [String]
+    let droppedHistoryCount: Int
+    let model: String
+    let generatedAt: String
     let streamed: Bool
     let thinking: String
+}
+
+enum SidebarMode: String, CaseIterable {
+    case play = "游玩"
+    case cards = "卡片"
+}
+
+enum MainContentTab: String, CaseIterable {
+    case chat = "对话"
+    case gallery = "画廊"
+}
+
+enum InspectorTab: String, CaseIterable {
+    case status = "酒馆状态"
+    case session = "本局设置"
 }
 
 /// 对话框内的思考等级：关闭 / 低 / 中 / 高。

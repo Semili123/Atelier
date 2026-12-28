@@ -18,6 +18,25 @@ struct SidebarView: View {
                 }
                 .padding(.horizontal, 4)
 
+                Picker("视图", selection: $store.sidebarMode) {
+                    Text("游玩").tag(SidebarMode.play)
+                    Text("卡片").tag(SidebarMode.cards)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                Button {
+                    store.sidebarMode = .cards
+                    if let card = store.currentCharacter ?? store.characters.first {
+                        store.openCardDetail(card)
+                    }
+                } label: {
+                    Label("选择人物卡 · 新开游玩", systemImage: "plus.circle")
+                        .font(.callout)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
             }
             .padding(.horizontal, 12)
             .padding(.top, 8)
@@ -39,7 +58,11 @@ struct SidebarView: View {
                 .background(Color.orange.opacity(0.12))
             }
 
-            historyList
+            if store.sidebarMode == .play {
+                historyList
+            } else {
+                cardsList
+            }
         }
         .searchable(text: $store.sidebarQuery, placement: .sidebar, prompt: "搜索角色或游玩记录")
         .safeAreaInset(edge: .bottom) {
@@ -92,6 +115,14 @@ struct SidebarView: View {
                                     .tag("sess:\(s.key)")
                                     .contextMenu {
                                         Button("打开会话") { store.selectSession(s) }
+                                        Button("查看本局设置") {
+                                            store.selectSession(s)
+                                            store.inspectorTab = .session
+                                            store.showInspector = true
+                                        }
+                                        Divider()
+                                        Button("打开人物卡详情") { store.openCardDetail(card) }
+                                        Button("导出该角色卡 JSON…") { store.exportCardJSON(card) }
                                     }
                             }
                         } label: {
@@ -107,7 +138,16 @@ struct SidebarView: View {
                     }
                 }
             } header: {
-                Text("游玩历史")
+                HStack {
+                    Text("游玩历史")
+                    Spacer()
+                    Button("管理") {
+                        store.sidebarMode = .cards
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .help("切换到人物卡库管理")
+                }
             }
         }
         .listStyle(.sidebar)
@@ -122,6 +162,55 @@ struct SidebarView: View {
             if let s = store.sessions.first(where: { $0.key == key }) {
                 store.selectSession(s)
             }
+        }
+    }
+
+    private var cardsList: some View {
+        List(selection: Binding(
+            get: { store.cardDetailId.map { "card:\($0)" } },
+            set: { newVal in
+                if let newVal, newVal.hasPrefix("card:") {
+                    let id = String(newVal.dropFirst(5))
+                    if let card = store.characters.first(where: { $0.id == id }) {
+                        store.openCardDetail(card)
+                    }
+                } else {
+                    store.cardDetailId = nil
+                }
+            }
+        )) {
+            Section("人物卡库 · \(filteredCards.count)") {
+                if filteredCards.isEmpty {
+                    Text("没有匹配的人物卡")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(filteredCards) { card in
+                    CardSidebarRow(card: card, image: store.cachedImage(for: card.avatarURL, maxPixel: 120))
+                        .tag("card:\(card.id)")
+                        .contextMenu {
+                            Button("查看卡片详情") { store.openCardDetail(card) }
+                            if let own = store.sessionForCharacter(card) {
+                                Button("打开会话") {
+                                    store.selectSession(own)
+                                }
+                            }
+                            Divider()
+                            Button("导出角色卡 JSON…") { store.exportCardJSON(card) }
+                        }
+                }
+            }
+        }
+        .listStyle(.sidebar)
+    }
+
+    private var filteredCards: [CharacterCard] {
+        let q = store.sidebarQuery.trimmingCharacters(in: .whitespaces)
+        if q.isEmpty { return store.characters }
+        return store.characters.filter { c in
+            c.name.localizedCaseInsensitiveContains(q)
+                || c.tags.joined(separator: " ").localizedCaseInsensitiveContains(q)
+                || c.description.localizedCaseInsensitiveContains(q)
         }
     }
 
@@ -158,6 +247,41 @@ struct SessionRow: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+struct CardSidebarRow: View {
+    let card: CharacterCard
+    let image: NSImage?
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Group {
+                if let image {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color.secondary.opacity(0.18))
+                        .overlay(Image(systemName: "person.fill").font(.caption).foregroundStyle(.secondary))
+                }
+            }
+            .frame(width: 34, height: 34)
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(card.name)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .lineLimit(1)
+                Text("\(card.worldBookTitle) · \(card.allGreetings.count) 个开场白")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
         }
         .padding(.vertical, 2)
     }

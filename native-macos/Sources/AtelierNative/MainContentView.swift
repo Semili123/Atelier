@@ -1,9 +1,11 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct RootSplitView: View {
     @EnvironmentObject var store: Store
     @State private var columnVisibility: NavigationSplitViewVisibility = .doubleColumn
+    @State private var galleryPreview: GalleryPreviewItem?
 
     private var windowSubtitle: String {
         guard let session = store.currentSession else { return "选择会话" }
@@ -19,26 +21,191 @@ struct RootSplitView: View {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 230, ideal: 256, max: 300)
         } detail: {
-            MainContentView()
+            MainContentView(openImagePreview: { galleryPreview = $0 })
                 .navigationTitle(store.currentCharacter?.name ?? "Atelier")
                 .navigationSubtitle(windowSubtitle)
+                .toolbar {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        Button {
+                            ReaderTextViewRegistry.openFindBar()
+                        } label: {
+                            Image(systemName: "magnifyingglass")
+                        }
+                        .help("在对话正文中查找 (⌥⌘F)")
+                        .disabled(store.mainTab != .chat)
+
+                        Button {
+                            store.showCommandPalette = true
+                        } label: {
+                            Image(systemName: "command")
+                        }
+                        .help("命令面板与快速跳转 (⌘K)")
+
+                        Button {
+                            withAnimation { store.showInspector.toggle() }
+                        } label: {
+                            Image(systemName: "sidebar.right")
+                        }
+                        .help(store.showInspector ? "隐藏右侧栏 (⌥⌘V)" : "显示右侧栏 (⌥⌘V)")
+
+                        Menu {
+                            Button("在访达中打开数据目录") { store.openDataFolderInFinder() }
+                            Button("重新读取磁盘分片") { store.reloadFromDisk() }
+                            Divider()
+                            if let card = store.currentCharacter {
+                                Button("打开「\(card.name)」卡片详情") { store.openCardDetail(card) }
+                                Button("导出当前人物卡 JSON…") { store.exportCardJSON(card) }
+                            }
+                            Divider()
+                            Button("命运骰子检定… (⌘D)") { store.showDiceSheet = true }
+                            Button("快速跳转与命令 (⌘K)") { store.showCommandPalette = true }
+                            Divider()
+                            Picker("外观模式", selection: $store.appearanceChoice) {
+                                Text("跟随系统").tag("跟随系统")
+                                Text("浅色").tag("浅色")
+                                Text("深色").tag("深色")
+                            }
+                            .onChange(of: store.appearanceChoice) { _, _ in store.applyAppearance() }
+                            Toggle("使用宋体衬线排版阅读", isOn: $store.useSerifFont)
+                            Divider()
+                            Toggle("专注阅读模式", isOn: $store.focusMode)
+                        } label: {
+                            Image(systemName: "ellipsis")
+                        }
+                        .help("更多操作")
+                    }
+                }
+                .inspector(isPresented: $store.showInspector) {
+                    InspectorPanelView()
+                        .inspectorColumnWidth(min: 290, ideal: 320, max: 400)
+                }
         }
         .navigationSplitViewStyle(.balanced)
         .onAppear {
             store.applyAppearance()
         }
+        .onChange(of: store.focusMode) { _, focused in
+            if focused {
+                store.showInspector = false
+                columnVisibility = .detailOnly
+            } else {
+                columnVisibility = .doubleColumn
+            }
+        }
+        .sheet(isPresented: $store.showCommandPalette) {
+            CommandPaletteView()
+                .environmentObject(store)
+        }
+        .sheet(isPresented: $store.showDiceSheet) {
+            DiceSheetView()
+                .environmentObject(store)
+        }
+        .sheet(item: $galleryPreview) { item in
+            VStack(spacing: 12) {
+                Image(nsImage: item.image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 720, maxHeight: 600)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                HStack(spacing: 10) {
+                    Button("关闭") { galleryPreview = nil }
+                    Spacer()
+                    Button("在访达中显示") {
+                        NSWorkspace.shared.activateFileViewerSelecting([item.url])
+                    }
+                    Button("导出原图…") { exportGalleryImage(item) }
+                        .buttonStyle(.borderedProminent)
+                }
+                .padding(.horizontal, 16)
+            }
+            .padding()
+            .frame(minWidth: 560)
+        }
     }
+
+    private func exportGalleryImage(_ item: GalleryPreviewItem) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = item.url.lastPathComponent
+        if let type = UTType(filenameExtension: item.url.pathExtension) {
+            panel.allowedContentTypes = [type]
+        }
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try Data(contentsOf: item.url)
+            try data.write(to: url, options: .atomic)
+            store.statusBanner = "已导出原图：\(item.url.lastPathComponent)"
+        } catch {
+            store.statusBanner = "导出原图失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+struct GalleryPreviewItem: Identifiable {
+    let id = UUID()
+    let url: URL
+    let image: NSImage
+}
+
+struct GalleryItem: Identifiable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let url: URL
 }
 
 struct MainContentView: View {
     @EnvironmentObject var store: Store
+    let openImagePreview: (GalleryPreviewItem) -> Void
 
     var body: some View {
         VStack(spacing: 0) {
-            chatPane
-            ComposerFooter()
+            tabBar
+            if store.mainTab == .chat {
+                chatPane
+                ComposerFooter()
+            } else {
+                galleryPane
+            }
             FooterView()
         }
+    }
+
+    // DSH 式下划线双页签：对话 / 画廊；右侧保留当前人物卡入口
+    private var tabBar: some View {
+        HStack(spacing: 24) {
+            ForEach(MainContentTab.allCases, id: \.self) { tab in
+                Button {
+                    store.mainTab = tab
+                } label: {
+                    VStack(spacing: 6) {
+                        Text(tab.rawValue)
+                            .font(.system(size: 13, weight: store.mainTab == tab ? .semibold : .regular))
+                            .foregroundStyle(store.mainTab == tab ? .primary : .secondary)
+                        Rectangle()
+                            .fill(store.mainTab == tab ? Color.accentColor : Color.clear)
+                            .frame(height: 2)
+                    }
+                    .frame(width: 64)
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer()
+            if let card = store.currentCharacter {
+                Button {
+                    store.openCardDetail(card)
+                } label: {
+                    Label("人物卡", systemImage: "person.crop.square")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("在右栏打开 \(card.name) 的详情")
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 6)
+        .overlay(alignment: .bottom) { Divider() }
     }
 
     @ViewBuilder
@@ -69,6 +236,12 @@ struct MainContentView: View {
                         .buttonStyle(.borderedProminent)
                         .help("把人物卡的默认开场白写入当前会话，然后就可以开始对话")
                     }
+                    if let card = store.currentCharacter {
+                        Button("查看人物卡详情") {
+                            store.openCardDetail(card)
+                        }
+                        .buttonStyle(.bordered)
+                    }
                 }
                 Spacer()
                 Spacer()
@@ -92,6 +265,102 @@ struct MainContentView: View {
         }
     }
 
+    // MARK: - 画廊
+
+    private var galleryItems: [GalleryItem] {
+        var items: [GalleryItem] = []
+        var seenPaths = Set<String>()
+        func append(url: URL?, id: String, title: String, subtitle: String) {
+            guard let url, FileManager.default.fileExists(atPath: url.path) else { return }
+            let path = url.path
+            guard !seenPaths.contains(path) else { return }
+            seenPaths.insert(path)
+            items.append(GalleryItem(id: id, title: title, subtitle: subtitle, url: url))
+        }
+        for card in store.characters {
+            append(url: card.portraitURL, id: "portrait-\(card.id)", title: "角色立绘 · \(card.name)", subtitle: "人物卡立绘")
+            append(url: card.avatarURL, id: "avatar-\(card.id)", title: "角色头像 · \(card.name)", subtitle: "人物卡头像")
+        }
+        for session in store.sessions {
+            let cardName = store.characters.first(where: { $0.id == session.characterId })?.name ?? "角色"
+            for msg in session.messages {
+                for url in msg.imageURLs {
+                    append(url: url, id: "msg-\(msg.id)-\(url.lastPathComponent)", title: "对话图片 · \(cardName)", subtitle: "\(session.displayTitle) · \(msg.role == "user" ? "玩家" : cardName)")
+                }
+            }
+        }
+        return items
+    }
+
+    private var galleryPane: some View {
+        let items = galleryItems
+        return Group {
+            if items.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "photo.on.rectangle")
+                        .font(.system(size: 30, weight: .light))
+                        .foregroundStyle(.secondary)
+                    Text("画廊还没有图片")
+                        .font(.headline)
+                    Text("人物卡立绘、头像与对话中引用的图片会显示在这里。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: .windowBackgroundColor))
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 16)], spacing: 16) {
+                        ForEach(items) { item in
+                            GalleryTile(item: item, store: store, openPreview: openImagePreview)
+                        }
+                    }
+                    .padding(20)
+                }
+                .background(Color(nsColor: .windowBackgroundColor))
+            }
+        }
+    }
+}
+
+struct GalleryTile: View {
+    let item: GalleryItem
+    let store: Store
+    let openPreview: (GalleryPreviewItem) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack {
+                Color.secondary.opacity(0.08)
+                if let img = store.cachedImage(for: item.url, maxPixel: 800) {
+                    Image(nsImage: img)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Text("图片无法读取").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 240)
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if let img = store.cachedImage(for: item.url, maxPixel: 1600) {
+                    openPreview(GalleryPreviewItem(url: item.url, image: img))
+                }
+            }
+
+            Text(item.title)
+                .font(.callout)
+                .lineLimit(1)
+            Text(item.subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .help("点击预览 \(item.url.lastPathComponent)")
+    }
 }
 
 struct ComposerFooter: View {
@@ -208,6 +477,7 @@ struct ComposerFooter: View {
 
     private var composerToolbar: some View {
         HStack(spacing: 6) {
+            quickMenuButton
             modelMenu
             thinkingMenu
             streamToggleButton
@@ -216,19 +486,61 @@ struct ComposerFooter: View {
         }
     }
 
+    private var quickMenuButton: some View {
+        Menu {
+            if !store.quickPhrases.isEmpty {
+                Section("快捷短语") {
+                    ForEach(store.quickPhrases) { phrase in
+                        Button(phrase.name == phrase.text ? phrase.name : phrase.name + "  " + phrase.text) {
+                            store.applyQuickPhrase(phrase)
+                            editorFocused = true
+                        }
+                    }
+                }
+            }
+            if !store.runnableQuickCommands.isEmpty {
+                Section("快捷指令") {
+                    ForEach(store.runnableQuickCommands) { cmd in
+                        Button(cmd.name + (cmd.rewrite ? "（重写上一条）" : "")) {
+                            store.applyQuickCommand(cmd)
+                            if !cmd.rewrite { editorFocused = true }
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button("清空输入草稿") { store.draftText = "" }
+                .disabled(store.draftText.isEmpty || store.isGenerating)
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 26, height: 26)
+                .background(Circle().fill(Color.primary.opacity(0.055)))
+                .overlay(Circle().stroke(Color(nsColor: .separatorColor).opacity(0.40), lineWidth: 0.75))
+                .contentShape(Circle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(store.isGenerating)
+        .help("快捷短语与快捷指令（来自 library.json）")
+    }
+
     private var orderedProviders: [ProviderConfig] {
         let active = store.providers.filter { $0.id == store.activeProviderId }
         return active + store.providers.filter { $0.id != store.activeProviderId }
     }
 
-    /// 当前会话模型置顶，其余按名称排序，减少长列表查找成本。
-    private func orderedModels(_ list: [String]) -> [String] {
+    /// 模型菜单只展示通道中已勾选“显示”的模型，并保持通道配置的原始顺序。
+    /// 如果当前会话正在使用一个后来被隐藏的模型，仍然保留它以免菜单失去当前项。
+    private func displayModels(for p: ProviderConfig) -> [String] {
+        var list = p.visibleModels
         let current = store.currentModelForSession
-        let rest = list.filter { $0 != current }.sorted {
-            $0.localizedStandardCompare($1) == .orderedAscending
+        if p.models.contains(current), p.hiddenModelSet.contains(current), !list.contains(current) {
+            list.append(current)
         }
-        if list.contains(current) { return [current] + rest }
-        return rest
+        return list
     }
 
     private var modelMenu: some View {
@@ -238,13 +550,23 @@ struct ComposerFooter: View {
                     .disabled(true)
             } else {
                 ForEach(orderedProviders) { p in
+                    let models = displayModels(for: p)
                     Section(p.id == store.activeProviderId ? "\(p.name)（当前通道）" : p.name) {
-                        ForEach(orderedModels(p.models), id: \.self) { model in
-                            Button {
-                                store.selectModel(model, providerId: p.id)
-                                editorFocused = true
-                            } label: {
-                                Text(model == store.currentModelForSession ? "✓ \(model)" : model)
+                        if models.isEmpty {
+                            Button("未显示任何模型") {
+                                store.settingsTab = "model"
+                                openNativeSettingsWindow()
+                            }
+                            .help("在设置 → 模型与 API 中勾选要显示的模型")
+                        } else {
+                            ForEach(models, id: \.self) { model in
+                                Button {
+                                    store.selectModel(model, providerId: p.id)
+                                    editorFocused = true
+                                } label: {
+                                    let suffix = p.hiddenModelSet.contains(model) ? "（已隐藏）" : ""
+                                    Text((model == store.currentModelForSession ? "✓ " : "") + model + suffix)
+                                }
                             }
                         }
                     }
@@ -257,7 +579,7 @@ struct ComposerFooter: View {
         .menuIndicator(.hidden)
         .fixedSize(horizontal: true, vertical: false)
         .disabled(store.isGenerating)
-        .help("选择本轮请求使用的模型（接口：\(store.selectedProvider?.name ?? store.providerName)）。切换会写回当前会话，不会改动其他会话。")
+        .help("选择本轮请求使用的模型（接口：\(store.selectedProvider?.name ?? store.providerName)）。显示/隐藏模型请在 设置 → 模型与 API 中勾选。")
     }
 
     private var thinkingMenu: some View {

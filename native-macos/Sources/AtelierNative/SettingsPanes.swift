@@ -4,8 +4,25 @@ struct NativeSettingsRootView: View {
     @EnvironmentObject var store: Store
 
     var body: some View {
-        ModelSettingsPane()
-            .frame(minWidth: 800, idealWidth: 900, minHeight: 580, idealHeight: 680)
+        TabView(selection: $store.settingsTab) {
+            ModelSettingsPane()
+                .tabItem { Label("模型与 API", systemImage: "cpu") }
+                .tag("model")
+            PromptSettingsPane()
+                .tabItem { Label("提示词", systemImage: "text.alignleft") }
+                .tag("prompts")
+            LoreSettingsPane()
+                .tabItem { Label("记忆与世界书", systemImage: "book.closed") }
+                .tag("memory")
+            AppearanceSettingsPane()
+                .tabItem { Label("外观", systemImage: "paintbrush") }
+                .tag("appearance")
+            DataSettingsPane()
+                .tabItem { Label("数据", systemImage: "externaldrive") }
+                .tag("data")
+        }
+        .padding(10)
+        .frame(minWidth: 820, idealWidth: 940, minHeight: 600, idealHeight: 720)
     }
 }
 
@@ -16,6 +33,7 @@ struct ModelSettingsPane: View {
     @State private var draftProtocol: String = "openai"
     @State private var draftBaseURL: String = ""
     @State private var draftModels: [String] = []
+    @State private var draftHiddenModels: [String] = []
     @State private var newModelName: String = ""
     @State private var modelFilter: String = ""
     @State private var draftKey: String = ""
@@ -161,7 +179,7 @@ struct ModelSettingsPane: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     HStack(spacing: 5) {
-                        Text("\(p.models.count) 个模型")
+                        Text("可见 \(p.visibleModels.count)/\(p.models.count)")
                         Text("·")
                         Text(status.text)
                             .foregroundStyle(status.color)
@@ -193,7 +211,7 @@ struct ModelSettingsPane: View {
             Button("删除通道…", role: .destructive) { pendingDelete = p }
                 .disabled(store.providers.count <= 1)
         }
-        .help("\(p.name) · \(protocolLabel(p.protocolName)) · \(p.models.count) 个模型")
+        .help("\(p.name) · \(protocolLabel(p.protocolName)) · 可见 \(p.visibleModels.count) / 共 \(p.models.count) 个模型")
     }
 
     // MARK: - 右侧编辑区
@@ -275,7 +293,7 @@ struct ModelSettingsPane: View {
                             .background(Capsule().fill(Color.accentColor.opacity(0.12)))
                     }
                 }
-                Text(isCreating ? "填写连接信息并保存后生效" : "\(protocolLabel(draftProtocol)) · \(draftModels.count) 个模型")
+                Text(isCreating ? "填写连接信息并保存后生效" : "\(protocolLabel(draftProtocol)) · 可见 \(visibleDraftModels.count) / 共 \(draftModels.count) 个模型")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -322,24 +340,27 @@ struct ModelSettingsPane: View {
                             .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
                     )
                     .frame(maxWidth: .infinity)
-                Button("A→Z 排序") {
-                    draftModels = sortedUnique(draftModels)
+                if !draftHiddenModels.isEmpty {
+                    Button("全部显示") {
+                        draftHiddenModels = []
+                    }
+                    .buttonStyle(.bordered)
+                    .help("重新显示该通道的全部模型")
                 }
-                .buttonStyle(.bordered)
-                .disabled(draftModels.count < 2)
                 Button("清空") {
                     draftModels = []
+                    draftHiddenModels = []
                     newModelName = ""
                 }
                 .buttonStyle(.bordered)
                 .disabled(draftModels.isEmpty)
             }
             HStack(spacing: 6) {
-                Text("共 \(draftModels.count) 个模型")
+                Text("共 \(draftModels.count) 个模型 · 显示 \(visibleDraftModels.count) 个")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if !modelFilter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text("· 筛选显示 \(filteredModels.count) 个")
+                    Text("· 筛选 \(filteredModels.count) 个")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -357,9 +378,15 @@ struct ModelSettingsPane: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
                         ForEach(filteredModels, id: \.self) { model in
+                            let visible = !draftHiddenModels.contains(model)
                             HStack(spacing: 8) {
+                                Image(systemName: visible ? "eye" : "eye.slash")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(visible ? Color.secondary : Color.secondary.opacity(0.45))
+                                    .frame(width: 14)
                                 Text(model)
                                     .font(.system(.callout, design: .monospaced))
+                                    .foregroundStyle(visible ? Color.primary : Color.secondary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                 if model == store.currentModelForSession && store.selectedProvider?.id == draftId {
@@ -367,15 +394,30 @@ struct ModelSettingsPane: View {
                                         .font(.caption2)
                                         .foregroundStyle(Color.accentColor)
                                 }
+                                if !visible {
+                                    Text("已隐藏")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
                                 Spacer(minLength: 8)
+                                Toggle("显示", isOn: Binding(
+                                    get: { !draftHiddenModels.contains(model) },
+                                    set: { setModelVisible(model, $0) }
+                                ))
+                                .toggleStyle(.checkbox)
+                                .controlSize(.small)
+                                .font(.caption)
+                                .fixedSize()
+                                .help(visible ? "在对话框模型菜单中显示 \(model)" : "已在对话框模型菜单中隐藏 \(model)")
                                 Button {
                                     draftModels.removeAll { $0 == model }
+                                    draftHiddenModels.removeAll { $0 == model }
                                 } label: {
                                     Image(systemName: "minus.circle")
                                         .foregroundStyle(.secondary)
                                 }
                                 .buttonStyle(.plain)
-                                .help("从列表移除 \(model)")
+                                .help("从 API 通道移除 \(model)")
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
@@ -487,6 +529,18 @@ struct ModelSettingsPane: View {
         return draftModels.filter { $0.localizedCaseInsensitiveContains(q) }
     }
 
+    private var visibleDraftModels: [String] {
+        draftModels.filter { !draftHiddenModels.contains($0) }
+    }
+
+    private func setModelVisible(_ model: String, _ visible: Bool) {
+        if visible {
+            draftHiddenModels.removeAll { $0 == model }
+        } else if draftModels.contains(model), !draftHiddenModels.contains(model) {
+            draftHiddenModels.append(model)
+        }
+    }
+
     private var headerTitle: String {
         let trimmed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
         if isCreating { return trimmed.isEmpty ? "新增 API 通道" : trimmed }
@@ -556,7 +610,8 @@ struct ModelSettingsPane: View {
         }
     }
 
-    private func sortedUnique(_ list: [String]) -> [String] {
+    /// 去重时保持 API 返回/用户维护的原始顺序，不做排序。
+    private func dedupedPreservingOrder(_ list: [String]) -> [String] {
         var seen = Set<String>()
         var out: [String] = []
         for raw in list {
@@ -566,7 +621,7 @@ struct ModelSettingsPane: View {
                 out.append(trimmed)
             }
         }
-        return out.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        return out
     }
 
     private func addDraftModel() {
@@ -596,6 +651,7 @@ struct ModelSettingsPane: View {
         draftProtocol = p.protocolName.lowercased().isEmpty ? "openai" : p.protocolName.lowercased()
         draftBaseURL = p.baseURL
         draftModels = p.models
+        draftHiddenModels = p.hiddenModels.filter { p.models.contains($0) }
         newModelName = ""
         modelFilter = ""
         draftKey = ""
@@ -611,6 +667,7 @@ struct ModelSettingsPane: View {
         draftProtocol = "openai"
         draftBaseURL = ""
         draftModels = []
+        draftHiddenModels = []
         newModelName = ""
         modelFilter = ""
         draftKey = ""
@@ -642,17 +699,20 @@ struct ModelSettingsPane: View {
     }
 
     private func saveDraft() {
-        let cleanedModels = sortedUnique(draftModels)
+        let cleanedModels = dedupedPreservingOrder(draftModels)
+        let cleanedHidden = dedupedPreservingOrder(draftHiddenModels).filter { cleanedModels.contains($0) }
         let provider = ProviderConfig(
             id: draftId,
             name: draftName,
             protocolName: draftProtocol,
             baseURL: draftBaseURL,
-            models: cleanedModels
+            models: cleanedModels,
+            hiddenModels: cleanedHidden
         )
         let ok = store.saveProvider(provider, apiKey: draftKey, makeActive: makeActiveOnSave)
         if ok {
             draftModels = cleanedModels
+            draftHiddenModels = cleanedHidden
             draftKey = ""
             notice = "已保存通道；当前通道：\(store.providerName)"
             noticeIsError = false
@@ -673,7 +733,8 @@ struct ModelSettingsPane: View {
             name: draftName.isEmpty ? "未命名通道" : draftName,
             protocolName: draftProtocol,
             baseURL: draftBaseURL,
-            models: draftModels
+            models: draftModels,
+            hiddenModels: draftHiddenModels
         )
         isProbing = true
         probeNotice = nil
@@ -681,8 +742,9 @@ struct ModelSettingsPane: View {
         Task { @MainActor in
             do {
                 let list = try await ChatEngine.fetchModels(provider: provider, apiKey: key)
-                draftModels = sortedUnique(list)
-                probeNotice = "连接成功，获取到 \(draftModels.count) 个模型并已填入列表。"
+                draftModels = dedupedPreservingOrder(list)
+                draftHiddenModels = draftHiddenModels.filter { draftModels.contains($0) }
+                probeNotice = "连接成功，获取到 \(draftModels.count) 个模型并已填入列表（显示 \(visibleDraftModels.count) 个）。"
                 probeIsError = false
             } catch {
                 probeNotice = "连接失败：\(error.localizedDescription)"
@@ -708,3 +770,258 @@ struct ModelSettingsPane: View {
         }
     }
 }
+
+// MARK: - 提示词
+
+struct PromptSettingsPane: View {
+    @EnvironmentObject var store: Store
+    @State private var inspectPresetId: String = ""
+
+    var body: some View {
+        let current = store.presets.first(where: { $0.id == inspectPresetId })
+            ?? store.presets.first(where: { $0.id == store.activePresetId })
+            ?? store.presets.first
+        Form {
+            Section("查看预设") {
+                Picker("预设", selection: Binding(
+                    get: { current?.id ?? "" },
+                    set: { inspectPresetId = $0 }
+                )) {
+                    ForEach(store.presets) { p in
+                        Text(p.name).tag(p.id)
+                    }
+                }
+                if let current {
+                    HStack {
+                        Text("预设默认温度")
+                        Spacer()
+                        Text(String(format: "%.2f", current.temperature))
+                            .foregroundStyle(.secondary)
+                    }
+                    if current.id == store.activePresetId {
+                        LabeledContent("状态") {
+                            Text("全局默认预设").foregroundStyle(.secondary)
+                        }
+                    }
+                    if !current.worldEntries.isEmpty {
+                        LabeledContent("预设世界书") {
+                            Text("\(current.worldEntries.count) 条").foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            if let current {
+                Section("系统提示词") {
+                    ScrollView {
+                        Text(current.systemPrompt.isEmpty ? "该预设未填写自定义系统提示词。" : current.systemPrompt)
+                            .font(.callout)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                            .padding(8)
+                    }
+                    .frame(minHeight: 170)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                }
+                if !current.authorNote.isEmpty {
+                    Section("作者注") {
+                        Text(current.authorNote).textSelection(.enabled)
+                    }
+                }
+            }
+            Section("提示词组装说明") {
+                Text("原生版发送消息时会组装：预设系统提示词 + 角色卡描述/性格/场景 + 玩家人格 + 命中的预设/角色世界书词条 + 作者注 + 快捷指令的本轮指令 + 最近上下文；{{char}} / {{user}} 等基础宏会被展开。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+// MARK: - 记忆与世界书
+
+struct LoreSettingsPane: View {
+    @EnvironmentObject var store: Store
+    @State private var query: String = ""
+    @State private var selectedCharId: String = ""
+    @State private var selectedPresetId: String = ""
+
+    var body: some View {
+        let char = store.characters.first(where: { $0.id == selectedCharId }) ?? store.currentCharacter ?? store.characters.first
+        let preset = store.presets.first(where: { $0.id == selectedPresetId })
+            ?? store.presets.first(where: { $0.id == store.activePresetId })
+            ?? store.presets.first
+        VStack(spacing: 0) {
+            Form {
+                Section("世界书来源") {
+                    Picker("角色内嵌世界书", selection: Binding(
+                        get: { char?.id ?? "" },
+                        set: { selectedCharId = $0 }
+                    )) {
+                        ForEach(store.characters) { c in
+                            Text("\(c.name)（\(c.loreEntries.count) 条）").tag(c.id)
+                        }
+                    }
+                    Picker("预设世界书", selection: Binding(
+                        get: { preset?.id ?? "" },
+                        set: { selectedPresetId = $0 }
+                    )) {
+                        ForEach(store.presets) { p in
+                            Text("\(p.name)（\(p.worldEntries.count) 条）").tag(p.id)
+                        }
+                    }
+                    TextField("筛选标题、触发词或正文…", text: $query)
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
+            .formStyle(.grouped)
+            .frame(height: 186)
+
+            List {
+                Section("角色 · \(char?.name ?? "未选择")（\(filteredLore(char?.loreEntries ?? []).count) 条）") {
+                    if filteredLore(char?.loreEntries ?? []).isEmpty {
+                        Text("没有匹配的角色世界书词条").font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(filteredLore(char?.loreEntries ?? [])) { entry in
+                        loreRow(entry)
+                    }
+                }
+                Section("预设 · \(preset?.name ?? "未选择")（\(filteredLore(preset?.worldEntries ?? []).count) 条）") {
+                    if filteredLore(preset?.worldEntries ?? []).isEmpty {
+                        Text("没有匹配的预设世界书词条").font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(filteredLore(preset?.worldEntries ?? [])) { entry in
+                        loreRow(entry)
+                    }
+                }
+            }
+            .listStyle(.inset)
+            .padding(.horizontal, 12)
+        }
+    }
+
+    private func loreRow(_ entry: LoreEntry) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(entry.title).font(.callout.weight(.medium))
+                Spacer()
+                if entry.constant {
+                    Text("常驻").font(.caption2).foregroundStyle(.blue)
+                }
+                Text(entry.enabled ? "启用" : "停用")
+                    .font(.caption2)
+                    .foregroundStyle(entry.enabled ? .green : .secondary)
+            }
+            if !entry.keys.isEmpty {
+                Text("触发词：" + entry.keys.prefix(6).joined(separator: "、"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Text(entry.content)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func filteredLore(_ list: [LoreEntry]) -> [LoreEntry] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        if q.isEmpty { return list }
+        return list.filter {
+            $0.title.localizedCaseInsensitiveContains(q)
+                || $0.keys.joined(separator: " ").localizedCaseInsensitiveContains(q)
+                || $0.content.localizedCaseInsensitiveContains(q)
+        }
+    }
+}
+
+// MARK: - 外观
+
+struct AppearanceSettingsPane: View {
+    @EnvironmentObject var store: Store
+    var body: some View {
+        Form {
+            Section("界面与阅读外观") {
+                Picker("外观模式", selection: $store.appearanceChoice) {
+                    Text("跟随系统").tag("跟随系统")
+                    Text("浅色").tag("浅色")
+                    Text("深色").tag("深色")
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: store.appearanceChoice) { _, _ in store.applyAppearance() }
+
+                HStack {
+                    Text("正文字号")
+                    Slider(value: $store.fontSize, in: 12...22, step: 1)
+                    Text("\(Int(store.fontSize)) pt").monospacedDigit().frame(width: 42)
+                }
+                Toggle("使用宋体衬线排版小说正文", isOn: $store.useSerifFont)
+            }
+            Section("排版实时预览") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(store.currentCharacter?.name ?? "角色")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text("来到异国的第一个月，风从街角吹过来，带着陌生的语言与气息。你抬起头，看见故事才刚刚翻开第一页。")
+                        .font(.system(size: store.fontSize, design: store.useSerifFont ? .serif : .default))
+                        .lineSpacing(4)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+// MARK: - 数据
+
+struct DataSettingsPane: View {
+    @EnvironmentObject var store: Store
+    var body: some View {
+        let visibleCount = store.providers.reduce(0) { $0 + $1.visibleModels.count }
+        let hiddenCount = store.providers.reduce(0) { $0 + $1.hiddenModels.count }
+        Form {
+            Section("本地数据（会话分片）") {
+                LabeledContent("数据目录") {
+                    Text(store.dataDirectory.path)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+                LabeledContent("存储方式") {
+                    Text("分片 JSON + media 原图").foregroundStyle(.secondary)
+                }
+                HStack(spacing: 10) {
+                    Button("在访达中打开…") { store.openDataFolderInFinder() }
+                    Button("重新读取磁盘分片") { store.reloadFromDisk() }
+                }
+                .buttonStyle(.bordered)
+                Text("发送消息后，原生版会把当前会话写回 sessions/<角色>.json 的 current 分片（原子写入，保留未知字段）；归档会话与人物卡分片保持只读。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Section("当前加载概况") {
+                LabeledContent("人物卡") { Text("\(store.characters.count) 张").foregroundStyle(.secondary) }
+                LabeledContent("会话") { Text("\(store.sessions.count) 个").foregroundStyle(.secondary) }
+                LabeledContent("预设") { Text("\(store.presets.count) 个").foregroundStyle(.secondary) }
+                LabeledContent("API 通道") { Text("\(store.providers.count) 个").foregroundStyle(.secondary) }
+                LabeledContent("模型") {
+                    Text("显示 \(visibleCount) / 共 \(store.models.count) 个" + (hiddenCount > 0 ? "（隐藏 \(hiddenCount) 个）" : ""))
+                        .foregroundStyle(.secondary)
+                }
+                LabeledContent("快捷短语 / 指令") { Text("\(store.quickPhrases.count) / \(store.runnableQuickCommands.count)").foregroundStyle(.secondary) }
+                LabeledContent("角色世界书") {
+                    Text("\(store.characters.reduce(0) { $0 + $1.loreEntries.count }) 条").foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
