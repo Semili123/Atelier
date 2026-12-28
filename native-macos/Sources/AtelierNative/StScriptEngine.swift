@@ -1,0 +1,494 @@
+import Foundation
+
+/// 快捷回复 / 输入框中可执行的 STScript 子集所产生的副作用指令。
+enum StScriptAction: Equatable {
+    case send(String)
+    case system(String)
+    case continueGeneration
+    case impersonate
+    case regenerate
+    case abort
+}
+
+struct StScriptContext {
+    var charName: String = "角色"
+    var userName: String = "玩家"
+    var description: String = ""
+    var personality: String = ""
+    var scenario: String = ""
+    var persona: String = ""
+    var systemPrompt: String = ""
+    var postHistory: String = ""
+    var examples: String = ""
+    var lastMessage: String = ""
+    var lastUserMessage: String = ""
+    var lastCharMessage: String = ""
+    var chatVariables: [String: String] = [:]
+    var globalVariables: [String: String] = [:]
+    var now: Date = Date()
+}
+
+struct StScriptResult {
+    var ok: Bool { errors.isEmpty }
+    let output: String
+    let pipe: String
+    let errors: [String]
+    let executed: Int
+    let chatVariables: [String: String]
+    let globalVariables: [String: String]
+    let actions: [StScriptAction]
+}
+
+/// 零 eval 的 STScript 解释器：变量读写与增减、/if 条件块、管道 | 与 {{pipe}}、常用斜杠命令（/send、/sys、/continue、/impersonate、/regenerate、/abort）。
+enum StScriptEngine {
+    static let maxSteps = 500
+
+    static let knownCommands: Set<String> = [
+        "/setvar", "/setlocalvar", "/setglobalvar", "/getvar", "/getlocalvar", "/getglobalvar",
+        "/addvar", "/addlocalvar", "/addglobalvar", "/subvar", "/incvar", "/incglobalvar", "/decvar", "/decglobalvar",
+        "/deletevar", "/deleteglobalvar", "/echo", "/if", "/else", "/pass", "/noop", "/return", "/comment", "/break",
+        "/send", "/sys", "/continue", "/continueas", "/impersonate", "/regenerate", "/abort"
+    ]
+
+    /// 判断输入框文本是否属于可本地执行的 STScript 命令（避免把普通 /笑 等聊天文本误吞）。
+    static func isStScriptInput(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return false }
+        let first = trimmed.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" || $0 == "|" }).first.map(String.init)?.lowercased() ?? ""
+        return knownCommands.contains(first)
+    }
+
+    // MARK: - Tokenizer
+
+    private enum TokenKind { case word(String), sym(Character) }
+
+    private static func tokenize(_ source: String) -> [TokenKind] {
+        var tokens: [TokenKind] = []
+        var buf = ""
+        var i = source.startIndex
+        var quote: Character?
+        func flush() {
+            if !buf.isEmpty {
+                tokens.append(.word(buf))
+                buf = ""
+            }
+        }
+        func pushSep() {
+            flush()
+            if let prev = tokens.last {
+                switch prev {
+                case .word: tokens.append(.sym(";"))
+                case .sym(let c) where c == "}": tokens.append(.sym(";"))
+                default: break
+                }
+            }
+        }
+        while i < source.endIndex {
+            let ch = source[i]
+            if let q = quote {
+                if ch == "\\", let next = source.index(i, offsetBy: 1, limitedBy: source.endIndex), next < source.endIndex {
+                    buf.append(source[next])
+                    i = source.index(after: next)
+                    continue
+                }
+                if ch == q { quote = nil; i = source.index(after: i); continue }
+                buf.append(ch)
+                i = source.index(after: i)
+                continue
+            }
+            if ch == "\"" || ch == "'" { quote = ch; i = source.index(after: i); continue }
+            if ch == "/", let next = source.index(i, offsetBy: 1, limitedBy: source.endIndex), next < source.endIndex, source[next] == "/" {
+                while i < source.endIndex && source[i] != "\n" { i = source.index(after: i) }
+                continue
+            }
+            if ch == "{", let next = source.index(i, offsetBy: 1, limitedBy: source.endIndex), next < source.endIndex, source[next] == "{" {
+                // 宏 {{...}} 整体保留在一个词内
+                if let close = source.range(of: "}}", range: next..<source.endIndex) {
+                    buf.append(String(source[i..<close.upperBound]))
+                    i = close.upperBound
+                    continue
+                }
+            }
+            if ch == "{" { flush(); tokens.append(.sym("{")); i = source.index(after: i); continue }
+            if ch == "}" { flush(); tokens.append(.sym("}")); i = source.index(after: i); continue }
+            if ch == "|" || ch == ";" || ch == "\n" {
+                pushSep()
+                i = source.index(after: i)
+                continue
+            }
+            if ch == " " || ch == "\t" || ch == "\r" {
+                flush()
+                i = source.index(after: i)
+                continue
+            }
+            buf.append(ch)
+            i = source.index(after: i)
+        }
+        flush()
+        return tokens
+    }
+
+    // MARK: - AST
+
+    private indirect enum Stmt {
+        case cmd(name: String, rawArgs: String)
+        case ifBlock(condTokens: [String], thenBlock: [Stmt], elseBlock: [Stmt])
+    }
+
+    private struct ParseFailure: Error { let message: String }
+
+    private static func parseStatements(_ tokens: [TokenKind], _ pos: inout Int, inBrace: Bool) throws -> [Stmt] {
+        var out: [Stmt] = []
+        while pos < tokens.count {
+            let tok = tokens[pos]
+            if case .sym(";") = tok { pos += 1; continue }
+            if case .sym("}") = tok {
+                guard inBrace else { throw ParseFailure(message: "STScript 中有多余的 }") }
+                pos += 1
+                return out
+            }
+            guard case .word(let word) = tok else {
+                if case .sym(let c) = tok { throw ParseFailure(message: "意外的符号 \(c)") }
+                continue
+            }
+            let lower = word.lowercased()
+            if lower == "/if" {
+                pos += 1
+                var condTokens: [String] = []
+                while pos < tokens.count {
+                    let t = tokens[pos]
+                    if case .sym("{") = t { break }
+                    if case .sym(";") = t { throw ParseFailure(message: "/if 条件后缺少 { 代码块") }
+                    if case .word(let v) = t { condTokens.append(v) }
+                    else if case .sym(let c) = t { condTokens.append(String(c)) }
+                    pos += 1
+                }
+                guard pos < tokens.count, case .sym("{") = tokens[pos] else { throw ParseFailure(message: "/if 条件后需要 { ... } 代码块") }
+                pos += 1
+                let thenBlock = try parseStatements(tokens, &pos, inBrace: true)
+                var look = pos
+                while look < tokens.count, case .sym(";") = tokens[look] { look += 1 }
+                var elseBlock: [Stmt] = []
+                if look < tokens.count, case .word(let v) = tokens[look], v.lowercased() == "/else" || v.lowercased() == "else" {
+                    pos = look + 1
+                    var braceLook = pos
+                    while braceLook < tokens.count, case .sym(";") = tokens[braceLook] { braceLook += 1 }
+                    guard braceLook < tokens.count, case .sym("{") = tokens[braceLook] else { throw ParseFailure(message: "/else 后需要 { ... } 代码块") }
+                    pos = braceLook + 1
+                    elseBlock = try parseStatements(tokens, &pos, inBrace: true)
+                } else {
+                    pos = look
+                }
+                out.append(.ifBlock(condTokens: condTokens, thenBlock: thenBlock, elseBlock: elseBlock))
+                continue
+            }
+            guard word.hasPrefix("/") else { throw ParseFailure(message: "无法识别的 STScript 语句「\(word)」（命令需以 / 开头）") }
+            pos += 1
+            var rawParts: [String] = []
+            while pos < tokens.count {
+                let t = tokens[pos]
+                if case .sym(";") = t { break }
+                if case .sym("}") = t { break }
+                if case .word(let v) = t { rawParts.append(v) }
+                else if case .sym(let c) = t { rawParts.append(String(c)) }
+                pos += 1
+            }
+            if lower != "/else" || !rawParts.isEmpty {
+                out.append(.cmd(name: lower, rawArgs: rawParts.joined(separator: " ")))
+            }
+        }
+        if inBrace { throw ParseFailure(message: "STScript 代码块缺少闭合的 }") }
+        return out
+    }
+
+    // MARK: - Helpers
+
+    private static func stripQuotes(_ s: String) -> String {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.count >= 2, let f = t.first, let l = t.last, f == l, f == "\"" || f == "'" {
+            return String(t.dropFirst().dropLast())
+        }
+        return t
+    }
+
+    private static func parseKeyValue(_ raw: String, pipe: String) -> (key: String, value: String) {
+        let s = stripQuotes(raw)
+        if let eq = s.firstIndex(of: "="), eq != s.startIndex {
+            var key = String(s[..<eq]).trimmingCharacters(in: .whitespaces)
+            key = stripQuotes(key)
+            let value = stripQuotes(String(s[s.index(after: eq)...]).trimmingCharacters(in: .whitespaces))
+            return (key, value)
+        }
+        let parts = s.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" })
+        if parts.count == 2 {
+            return (String(parts[0]), stripQuotes(String(parts[1])))
+        }
+        if let only = parts.first {
+            return (String(only), stripQuotes(pipe))
+        }
+        return ("", stripQuotes(pipe))
+    }
+
+    private static func truthy(_ v: String) -> Bool {
+        let t = v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !(t.isEmpty || t == "0" || t == "false" || t == "null" || t == "undefined")
+    }
+
+    private static func compareOperands(_ left: String, _ op: String, _ right: String) -> Bool {
+        let ln = Double(left.trimmingCharacters(in: .whitespacesAndNewlines))
+        let rn = Double(right.trimmingCharacters(in: .whitespacesAndNewlines))
+        let bothNum = !left.trimmingCharacters(in: .whitespaces).isEmpty && !right.trimmingCharacters(in: .whitespaces).isEmpty && ln != nil && rn != nil
+        switch op {
+        case "==", "=": return bothNum ? ln! == rn! : left.trimmingCharacters(in: .whitespaces) == right.trimmingCharacters(in: .whitespaces)
+        case "!=": return bothNum ? ln! != rn! : left.trimmingCharacters(in: .whitespaces) != right.trimmingCharacters(in: .whitespaces)
+        case ">": return bothNum ? ln! > rn! : left > right
+        case "<": return bothNum ? ln! < rn! : left < right
+        case ">=": return bothNum ? ln! >= rn! : left >= right
+        case "<=": return bothNum ? ln! <= rn! : left <= right
+        case "contains", "includes": return left.contains(right)
+        default: return false
+        }
+    }
+
+    // MARK: - Macros
+
+    /// 只做宏展开（用于普通快捷回复文本），不执行脚本。
+    static func expandMacros(_ raw: String, context: StScriptContext, pipe: String = "") -> String {
+        let replaced = replacePipeMacro(raw, pipe: pipe)
+        var merged = context.globalVariables.merging(context.chatVariables) { _, new in new }
+        var ctx = MacroContext(
+            charName: context.charName,
+            userName: context.userName,
+            description: context.description,
+            personality: context.personality,
+            scenario: context.scenario,
+            persona: context.persona,
+            systemPrompt: context.systemPrompt,
+            postHistory: context.postHistory,
+            examples: context.examples,
+            lastMessage: context.lastMessage,
+            lastUserMessage: context.lastUserMessage,
+            lastCharMessage: context.lastCharMessage,
+            variables: merged,
+            now: context.now
+        )
+        var body = MacroEngine.applyVariableDirectives(replaced, context: &ctx)
+        body = MacroEngine.resolve(body, context: &ctx)
+        return body
+    }
+
+    // MARK: - Run
+
+    static func run(_ source: String, context: StScriptContext) -> StScriptResult {
+        var chatVars = context.chatVariables
+        var globalVars = context.globalVariables
+        var localVars: [String: String] = [:]
+        var pipe = ""
+        var outputs: [String] = []
+        var errors: [String] = []
+        var actions: [StScriptAction] = []
+        var executed = 0
+        var halted = false
+
+        func expand(_ raw: String) -> String {
+            let replaced = replacePipeMacro(raw, pipe: pipe)
+            var merged = globalVars.merging(chatVars) { _, new in new }
+            for (k, v) in localVars { merged[k] = v }
+            var ctx = MacroContext(
+                charName: context.charName,
+                userName: context.userName,
+                description: context.description,
+                personality: context.personality,
+                scenario: context.scenario,
+                persona: context.persona,
+                systemPrompt: context.systemPrompt,
+                postHistory: context.postHistory,
+                examples: context.examples,
+                lastMessage: context.lastMessage,
+                lastUserMessage: context.lastUserMessage,
+                lastCharMessage: context.lastCharMessage,
+                variables: merged,
+                now: context.now
+            )
+            var body = MacroEngine.applyVariableDirectives(replaced, context: &ctx)
+            body = MacroEngine.resolve(body, context: &ctx)
+            return body
+        }
+
+        func storeSet(_ scope: String, _ key: String, _ value: String) {
+            if scope == "global" { globalVars[key] = value }
+            else if scope == "local" { localVars[key] = value }
+            else { chatVars[key] = value }
+        }
+        func storeGet(_ scope: String, _ key: String) -> String? {
+            if scope == "global" { return globalVars[key] }
+            if scope == "local" { return localVars[key] }
+            if let v = chatVars[key] { return v }
+            return localVars[key]
+        }
+        func storeDelete(_ scope: String, _ key: String) {
+            if scope == "global" { globalVars.removeValue(forKey: key) }
+            else if scope == "local" { localVars.removeValue(forKey: key) }
+            else { chatVars.removeValue(forKey: key) }
+        }
+
+        func evalCondition(_ condTokens: [String]) -> Bool {
+            let expanded = condTokens.map { expand($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            guard !expanded.isEmpty else { return false }
+            if expanded.count >= 3 {
+                let left = expanded[0], op = expanded[1].lowercased()
+                let right = stripQuotes(expanded.dropFirst(2).joined(separator: " "))
+                return compareOperands(left, op, right)
+            }
+            let joined = expanded.joined(separator: " ")
+            if let m = firstMatch(joined, pattern: #"^(.+?)\s*(==|!=|>=|<=|=|>|<|contains|includes)\s*([\s\S]+)$"#) {
+                return compareOperands(stripQuotes(m[1]), m[2].lowercased(), stripQuotes(m[3]))
+            }
+            if expanded.count == 2 { return truthy(expanded[0]) && truthy(expanded[1]) }
+            return truthy(joined)
+        }
+
+        func runBlock(_ stmts: [Stmt]) throws {
+            for st in stmts {
+                if halted { return }
+                if executed >= maxSteps { throw ParseFailure(message: "STScript 执行步数超过 \(maxSteps) 上限，已安全中止") }
+                switch st {
+                case .ifBlock(let condTokens, let thenBlock, let elseBlock):
+                    let cond = evalCondition(condTokens)
+                    try runBlock(cond ? thenBlock : elseBlock)
+                case .cmd(let cmd, let rawArgs):
+                    executed += 1
+                    let raw = expand(rawArgs).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rawTokens = raw.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" }).map(String.init)
+                    func readKey(_ fallback: String = "") -> String {
+                        guard let first = rawTokens.first else { return fallback }
+                        return stripQuotes(first)
+                    }
+                    switch cmd {
+                    case "/setvar", "/setlocalvar", "/setglobalvar":
+                        let scope = cmd == "/setglobalvar" ? "global" : (cmd == "/setlocalvar" ? "local" : "chat")
+                        let (key, value) = parseKeyValue(raw, pipe: pipe)
+                        guard !key.isEmpty else { throw ParseFailure(message: "\(cmd) 缺少变量名") }
+                        storeSet(scope, key, value)
+                        pipe = value
+                    case "/getvar", "/getlocalvar", "/getglobalvar":
+                        let scope = cmd == "/getglobalvar" ? "global" : (cmd == "/getlocalvar" ? "local" : "chat")
+                        let key = readKey()
+                        pipe = storeGet(scope, key) ?? ""
+                        outputs.append(pipe)
+                    case "/addvar", "/addlocalvar", "/addglobalvar", "/subvar":
+                        let scope = cmd == "/addglobalvar" ? "global" : (cmd == "/addlocalvar" ? "local" : "chat")
+                        let (key, value) = parseKeyValue(raw, pipe: pipe)
+                        guard !key.isEmpty else { throw ParseFailure(message: "\(cmd) 缺少变量名") }
+                        let cur = storeGet(scope, key)
+                        if let cur, let n1 = Double(cur), let n2 = Double(value) {
+                            let next = n1 + (cmd == "/subvar" ? -1 : 1) * n2
+                            let text: String
+                            if next == next.rounded() && !value.contains(".") && !cur.contains(".") {
+                                text = String(Int(next))
+                            } else {
+                                text = String(next)
+                            }
+                            storeSet(scope, key, text)
+                            pipe = text
+                        } else {
+                            let next = (cur ?? "") + value
+                            storeSet(scope, key, next)
+                            pipe = next
+                        }
+                    case "/incvar", "/incglobalvar", "/decvar", "/decglobalvar":
+                        let scope = cmd.hasSuffix("globalvar") ? "global" : "chat"
+                        let key = readKey()
+                        guard !key.isEmpty else { throw ParseFailure(message: "\(cmd) 缺少变量名") }
+                        let cur = Double(storeGet(scope, key) ?? "0") ?? 0
+                        let delta = rawTokens.count > 1 ? (Double(rawTokens[1]) ?? 1) : 1
+                        let next = cur + (cmd.hasPrefix("/dec") ? -delta : delta)
+                        let text = next == next.rounded() ? String(Int(next)) : String(next)
+                        storeSet(scope, key, text)
+                        pipe = text
+                    case "/deletevar", "/deleteglobalvar":
+                        let scope = cmd == "/deleteglobalvar" ? "global" : "chat"
+                        storeDelete(scope, readKey())
+                        pipe = ""
+                    case "/echo":
+                        pipe = stripQuotes(raw)
+                        outputs.append(pipe)
+                    case "/pass":
+                        break
+                    case "/noop", "/comment":
+                        break
+                    case "/return":
+                        if !raw.isEmpty {
+                            let v = stripQuotes(raw)
+                            outputs.append(v)
+                            pipe = v
+                        }
+                        halted = true
+                    case "/break":
+                        halted = true
+                    case "/send":
+                        let text = stripQuotes(raw.isEmpty ? pipe : raw)
+                        if !text.isEmpty { actions.append(.send(text)); pipe = text }
+                    case "/sys":
+                        let text = stripQuotes(raw.isEmpty ? pipe : raw)
+                        if !text.isEmpty { actions.append(.system(text)); pipe = text }
+                    case "/continue", "/impersonate", "/regenerate", "/abort":
+                        switch cmd {
+                        case "/continue": actions.append(.continueGeneration)
+                        case "/impersonate": actions.append(.impersonate)
+                        case "/regenerate": actions.append(.regenerate)
+                        default: actions.append(.abort)
+                        }
+                    default:
+                        throw ParseFailure(message: "暂不支持该 STScript 命令：\(cmd)（支持变量、加减、/if 条件块、/send、/sys、/continue、/impersonate、/regenerate、/abort、/echo、/return 与管道）")
+                    }
+                }
+            }
+        }
+
+        do {
+            let tokens = tokenize(source)
+            var pos = 0
+            let stmts = try parseStatements(tokens, &pos, inBrace: false)
+            try runBlock(stmts)
+        } catch let f as ParseFailure {
+            errors.append(f.message)
+        } catch {
+            errors.append(error.localizedDescription)
+        }
+
+        return StScriptResult(
+            output: outputs.joined(separator: "\n"),
+            pipe: pipe,
+            errors: errors,
+            executed: executed,
+            chatVariables: chatVars,
+            globalVariables: globalVars,
+            actions: actions
+        )
+    }
+
+    private static func replacePipeMacro(_ raw: String, pipe: String) -> String {
+        guard let re = try? NSRegularExpression(pattern: #"\{\{\s*pipe\s*\}\}"#, options: [.caseInsensitive]) else { return raw }
+        let ns = raw as NSString
+        let matches = re.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return raw }
+        var out = raw
+        for m in matches.reversed() {
+            if let r = Range(m.range, in: out) { out.replaceSubrange(r, with: pipe) }
+        }
+        return out
+    }
+
+    private static func firstMatch(_ text: String, pattern: String) -> [String]? {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        let ns = text as NSString
+        guard let m = re.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        var out: [String] = []
+        for i in 0..<m.numberOfRanges {
+            let r = m.range(at: i)
+            out.append(r.location == NSNotFound ? "" : ns.substring(with: r))
+        }
+        return out
+    }
+}

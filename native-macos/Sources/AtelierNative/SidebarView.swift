@@ -247,7 +247,7 @@ struct SidebarView: View {
 
     private func importCardFromSidebar() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.png, .json]
+        panel.allowedContentTypes = CardImportPanel.contentTypes
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url { _ = store.importCharacterCard(from: url) }

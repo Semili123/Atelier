@@ -170,6 +170,10 @@ extension Store {
         let name = JSONField.string(raw["name"]).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? fallbackName : JSONField.string(raw["name"])
         let temp = JSONField.double(raw["temperature"], default: 0.8)
         let topP = raw["topP"] != nil ? JSONField.double(raw["topP"], default: 0.95) : JSONField.double(raw["top_p"], default: 0.95)
+        // SillyTavern Chat Completion 预设中的高级采样字段
+        let rawSeed = raw["seed"] == nil ? nil : JSONField.int(raw["seed"], default: -1)
+        let parsedSeed: Int? = (rawSeed ?? -1) < 0 ? nil : rawSeed
+        let rawStops = JSONField.list(raw["stop"] ?? raw["stop_sequences"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
         let preset = PresetInfo(
             id: "preset-\(UUID().uuidString.prefix(8))",
             name: uniquePresetName(name),
@@ -180,7 +184,14 @@ extension Store {
             worldEntries: world,
             prompts: prompts,
             usePresetSampling: true,
-            contextBudgetRatio: max(0.1, min(0.7, JSONField.double(raw["contextBudgetRatio"], default: 0.35)))
+            contextBudgetRatio: max(0.1, min(0.7, JSONField.double(raw["contextBudgetRatio"], default: 0.35))),
+            topK: max(0, JSONField.int(raw["top_k"] ?? raw["topK"], default: 0)),
+            minP: max(0, min(1, JSONField.double(raw["min_p"] ?? raw["minP"], default: 0))),
+            frequencyPenalty: max(-2, min(2, JSONField.double(raw["frequency_penalty"] ?? raw["frequencyPenalty"], default: 0))),
+            presencePenalty: max(-2, min(2, JSONField.double(raw["presence_penalty"] ?? raw["presencePenalty"], default: 0))),
+            repetitionPenalty: max(0.5, min(2, JSONField.double(raw["repetition_penalty"] ?? raw["repetitionPenalty"], default: 1.0))),
+            seed: parsedSeed,
+            stopSequences: rawStops
         )
         presets.append(preset)
         _ = persistLibrary()
@@ -214,7 +225,7 @@ extension Store {
         let orderItems: [[String: Any]] = preset.prompts.enumerated().map { idx, item in
             ["identifier": item.identifier.isEmpty ? item.name : item.identifier, "enabled": item.enabled, "order": idx]
         }
-        let dict: [String: Any] = [
+        var dict: [String: Any] = [
             "name": preset.name,
             "temperature": preset.temperature,
             "top_p": preset.topP,
@@ -226,6 +237,13 @@ extension Store {
             "usePresetSampling": preset.usePresetSampling,
             "contextBudgetRatio": preset.contextBudgetRatio
         ]
+        if preset.topK > 0 { dict["top_k"] = preset.topK }
+        if preset.minP > 0 { dict["min_p"] = preset.minP }
+        if abs(preset.frequencyPenalty) > 0.0001 { dict["frequency_penalty"] = preset.frequencyPenalty }
+        if abs(preset.presencePenalty) > 0.0001 { dict["presence_penalty"] = preset.presencePenalty }
+        if abs(preset.repetitionPenalty - 1.0) > 0.0001 { dict["repetition_penalty"] = preset.repetitionPenalty }
+        if let seed = preset.seed { dict["seed"] = seed }
+        if !preset.effectiveStopSequences.isEmpty { dict["stop"] = preset.effectiveStopSequences }
         return try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
     }
 

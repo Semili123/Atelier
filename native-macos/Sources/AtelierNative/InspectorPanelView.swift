@@ -375,22 +375,61 @@ struct StatusContextForm: View {
                 }
             }
 
-            Section("剧情状态 · \(effectiveMvu.isEmpty ? "未初始化" : "已结算")") {
+            let mvuVM = MvuEngine.buildStatusViewModel(statData: effectiveMvu, receipts: store.currentSession?.mvuReceipts ?? [])
+            Section {
                 if effectiveMvu.isEmpty {
-                    Text("当前会话磁盘数据尚无已结算变量。")
+                    Text("当前会话尚无已结算变量。开场白含 <initvar> 或角色回复含 <UpdateVariable> / <JSONPatch> 时会自动初始化并本地结算。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(flatten(effectiveMvu), id: \.path) { item in
-                        LabeledContent(item.label) {
-                            Text(item.value)
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Label(mvuVM.timeSummary, systemImage: "clock")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        if mvuVM.changedCount > 0 {
+                            Text("上轮 \(mvuVM.changedCount) 项变更")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Brand.accent)
                         }
                     }
-                    Label("来自磁盘分片", systemImage: "externaldrive")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                    if !mvuVM.tags.isEmpty {
+                        Text(mvuVM.tags.map { "#\($0)" }.joined(separator: "  "))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let latest = store.currentSession?.mvuReceipts.last(where: { !$0.analysis.isEmpty }) {
+                        Text(latest.analysis)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let notice = store.mvuNotice, !notice.isEmpty {
+                        Text(notice)
+                            .font(.caption2)
+                            .foregroundStyle(notice.contains("失败") ? .orange : .secondary)
+                    }
+                    if mvuVM.groups.isEmpty {
+                        Text("变量树为空对象，等待下一次规则结算。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(mvuVM.groups) { group in
+                        MvuGroupView(group: group)
+                    }
+                }
+            } header: {
+                HStack(spacing: 6) {
+                    Text("剧情状态 · \(effectiveMvu.isEmpty ? "未初始化" : "已结算")")
+                    Spacer(minLength: 4)
+                    if !effectiveMvu.isEmpty, let key = store.currentSession?.key {
+                        Button("清空") { store.resetMvuState(sessionKey: key) }
+                            .buttonStyle(.plain)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .help("清空当前会话变量，之后会从开场白重新初始化")
+                    }
                 }
             }
 
@@ -430,22 +469,90 @@ struct StatusContextForm: View {
     private var effectiveMvu: [String: Any] {
         store.currentSession?.mvuStatData ?? [:]
     }
+}
 
-    private struct KVItem { let path: String; let label: String; let value: String }
+/// 原生 SwiftUI 变量状态卡分组（MVU 结算结果，替代旧版 HTML 状态栏）。
+struct MvuGroupView: View {
+    let group: MvuEngine.GroupCard
+    @State private var expanded: Bool = true
 
-    private func flatten(_ dict: [String: Any], prefix: String = "") -> [KVItem] {
-        var result: [KVItem] = []
-        for key in dict.keys.sorted() {
-            let full = prefix.isEmpty ? key : "\(prefix) / \(key)"
-            let val = dict[key]
-            if let sub = val as? [String: Any] {
-                result.append(contentsOf: flatten(sub, prefix: full))
-            } else {
-                let s: String = (val as? CustomStringConvertible)?.description ?? String(describing: val ?? "")
-                result.append(KVItem(path: full, label: key, value: s))
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 6) {
+                if !group.rows.isEmpty {
+                    ForEach(group.rows) { row in
+                        MvuRowView(row: row)
+                    }
+                }
+                ForEach(group.subgroups) { sub in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(sub.title)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(sub.rows) { row in
+                            MvuRowView(row: row, indented: true)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .padding(.vertical, 2)
+        } label: {
+            HStack(spacing: 5) {
+                Text(group.icon).font(.caption)
+                Text(group.title)
+                    .font(.caption.weight(.semibold))
+                Spacer(minLength: 4)
+                Text("\(group.rows.count + group.subgroups.reduce(0) { $0 + $1.rows.count })")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
             }
         }
-        return result
+    }
+}
+
+struct MvuRowView: View {
+    let row: MvuEngine.Row
+    var indented: Bool = false
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(row.label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.leading, indented ? 8 : 0)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if !row.tags.isEmpty {
+                Text(row.tags.prefix(4).map { "#\($0)" }.joined(separator: " "))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.trailing)
+            } else {
+                Text(row.valueText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.primary.opacity(0.86))
+                    .lineLimit(3)
+                    .multilineTextAlignment(.trailing)
+            }
+            if let delta = row.delta {
+                Text(delta)
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(deltaColor)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(deltaColor.opacity(0.14)))
+            }
+        }
+    }
+
+    private var deltaColor: Color {
+        switch row.deltaTone {
+        case "pos": return .green
+        case "neg": return .orange
+        default: return .secondary
+        }
     }
 }
 

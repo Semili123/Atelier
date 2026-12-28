@@ -218,7 +218,14 @@ extension Store {
             worldEntries: src.worldEntries,
             prompts: copiedBlocks,
             usePresetSampling: src.usePresetSampling,
-            contextBudgetRatio: src.contextBudgetRatio
+            contextBudgetRatio: src.contextBudgetRatio,
+            topK: src.topK,
+            minP: src.minP,
+            frequencyPenalty: src.frequencyPenalty,
+            presencePenalty: src.presencePenalty,
+            repetitionPenalty: src.repetitionPenalty,
+            seed: src.seed,
+            stopSequences: src.stopSequences
         )
         presets.append(copy)
         _ = persistLibrary()

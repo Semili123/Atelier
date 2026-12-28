@@ -1003,12 +1003,53 @@ struct MemoryRAGSettingsBody: View {
     @State private var ragContent = ""
     @State private var ragTags = ""
     @State private var newFact = ""
+    @State private var embeddingProviderDraft = ""
+    @State private var embeddingModelDraft = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Toggle("启用记忆增强（发送前按相似度召回记忆事实与长程历史片段）", isOn: $store.memoryEnhancement)
             Toggle("启用 RAG 文档注入", isOn: $store.ragEnabled)
-            Toggle("启用本地向量检索（特征哈希 384 维，无需外部 embedding）", isOn: $store.vectorSearchEnabled)
+            Toggle("启用向量检索（世界书 vectorized 条目与 RAG 文档）", isOn: $store.vectorSearchEnabled)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("向量嵌入来源").font(.caption.bold())
+                HStack(spacing: 8) {
+                    Picker("", selection: $embeddingProviderDraft) {
+                        Text("本地特征哈希（384 维 · 离线）").tag("")
+                        ForEach(store.providers.filter { p in
+                            let raw = p.protocolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            return raw.isEmpty || raw == "openai" || raw == "ollama"
+                        }) { p in
+                            Text("\(p.name)（\(p.protocolName.uppercased())）").tag(p.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 240)
+                    TextField("Embedding 模型（如 text-embedding-3-small / nomic-embed-text）", text: $embeddingModelDraft)
+                        .textFieldStyle(.plain)
+                        .settingsFieldBackground()
+                    Button(store.isVectorIndexing ? "索引更新中…" : "保存并重建索引") {
+                        store.updateEmbeddingSettings(providerId: embeddingProviderDraft, model: embeddingModelDraft)
+                    }
+                    .lmButton(.secondary, size: .small)
+                    .disabled(store.isVectorIndexing)
+                }
+                Text("当前索引：\(store.vectorIndexStatus)。选择提供商后使用其已保存的 API Key 调用 Embedding 接口（OpenAI 兼容 /embeddings、Ollama /api/embed），离线或失败时自动回退本地哈希。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .onAppear {
+                embeddingProviderDraft = store.embeddingProviderId
+                embeddingModelDraft = store.embeddingModel
+            }
+            .onChange(of: embeddingProviderDraft) { _, newValue in
+                guard !newValue.isEmpty, embeddingModelDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                if let p = store.providers.first(where: { $0.id == newValue }) {
+                    let proto = p.protocolName.lowercased()
+                    embeddingModelDraft = proto == "ollama" ? "nomic-embed-text" : "text-embedding-3-small"
+                }
+            }
             HStack(spacing: 10) {
                 Text("RAG 召回数量：\(store.ragTopK)")
                     .font(.callout.monospacedDigit())

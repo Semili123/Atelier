@@ -79,34 +79,101 @@ enum VectorWorldEngine {
     }
 }
 
+struct StoredVectorIndex {
+    let model: String
+    let dimension: Int
+    let vectors: [String: [Double]]
+}
+
 enum VectorIndexStore {
+    static let localModelKey = "local-hash-384"
+
     static func directory(for dataDirectory: URL) -> URL { dataDirectory.appendingPathComponent("vectors") }
 
-    static func save(namespace: String, items: [(key: String, text: String)], dataDirectory: URL, model: String = "local-hash-384") throws -> URL {
+    static func save(
+        namespace: String,
+        items: [(key: String, text: String)],
+        dataDirectory: URL,
+        model: String = localModelKey,
+        vectors inputVectors: [String: [Double]]? = nil,
+        dimension inputDimension: Int? = nil
+    ) throws -> URL {
         let url = directory(for: dataDirectory).appendingPathComponent("\(namespace).json")
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        var vectors: [String: [Double]] = [:]
-        for item in items { vectors[item.key] = VectorWorldEngine.embedLocal(item.text) }
-        let payload: [String: Any] = ["namespace": namespace, "model": model, "dimension": VectorWorldEngine.dimension, "vectors": vectors, "builtAt": isoNowString()]
+        let vectors: [String: [Double]]
+        let dimension: Int
+        if let inputVectors {
+            vectors = inputVectors
+            dimension = inputDimension ?? inputVectors.values.first?.count ?? 0
+            guard dimension > 0 else { throw EmbeddingEngineError.empty }
+        } else {
+            var built: [String: [Double]] = [:]
+            for item in items { built[item.key] = VectorWorldEngine.embedLocal(item.text) }
+            vectors = built
+            dimension = VectorWorldEngine.dimension
+        }
+        let payload: [String: Any] = ["namespace": namespace, "model": model, "dimension": dimension, "vectors": vectors, "builtAt": isoNowString()]
         let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
         try data.write(to: url, options: .atomic)
         return url
     }
 
-    static func load(namespace: String, dataDirectory: URL) -> [String: [Double]]? {
+    /// 用真实 Embedding API 构建并写入索引；失败时不覆盖旧索引。
+    static func saveEmbedded(
+        namespace: String,
+        items: [(key: String, text: String)],
+        dataDirectory: URL,
+        config: EmbeddingConfig
+    ) async throws -> URL {
+        guard !items.isEmpty else { throw EmbeddingEngineError.empty }
+        let texts = items.map { "\($0.key.isEmpty ? "" : $0.key)\n" + $0.text }
+        let vecs = try await EmbeddingEngine.embed(texts: texts, config: config)
+        guard vecs.count == items.count else { throw EmbeddingEngineError.invalidResponse("向量数量与条目数量不一致") }
+        var map: [String: [Double]] = [:]
+        for (i, item) in items.enumerated() { map[item.key] = vecs[i] }
+        return try save(
+            namespace: namespace,
+            items: items,
+            dataDirectory: dataDirectory,
+            model: config.modelKey,
+            vectors: map,
+            dimension: vecs.first?.count ?? 0
+        )
+    }
+
+    static func loadIndex(namespace: String, dataDirectory: URL) -> StoredVectorIndex? {
         let url = directory(for: dataDirectory).appendingPathComponent("\(namespace).json")
         guard let data = try? Data(contentsOf: url),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let raw = obj["vectors"] as? [String: [Any]] else { return nil }
-        return raw.reduce(into: [String: [Double]]()) { out, pair in
+        let vectors = raw.reduce(into: [String: [Double]]()) { out, pair in
             out[pair.key] = pair.value.map { JSONField.double($0, default: 0) }
         }
+        let model = JSONField.string(obj["model"], default: localModelKey)
+        let dim = JSONField.int(obj["dimension"], default: vectors.values.first?.count ?? VectorWorldEngine.dimension)
+        return StoredVectorIndex(model: model, dimension: dim, vectors: vectors)
     }
 
-    static func search(query: String, namespace: String, dataDirectory: URL, topK: Int = 4) -> [(key: String, score: Double)] {
-        guard let index = load(namespace: namespace, dataDirectory: dataDirectory) else { return [] }
-        let q = VectorWorldEngine.embedLocal(query)
-        return index.map { (key: $0.key, score: VectorWorldEngine.cosine(q, $0.value)) }
+    static func load(namespace: String, dataDirectory: URL) -> [String: [Double]]? {
+        loadIndex(namespace: namespace, dataDirectory: dataDirectory)?.vectors
+    }
+
+    static func search(
+        query: String,
+        namespace: String,
+        dataDirectory: URL,
+        topK: Int = 4,
+        queryEmbedding: [Double]? = nil
+    ) -> [(key: String, score: Double)] {
+        guard let index = loadIndex(namespace: namespace, dataDirectory: dataDirectory) else { return [] }
+        let q: [Double]
+        if let queryEmbedding, let anyVec = index.vectors.values.first, anyVec.count == queryEmbedding.count {
+            q = queryEmbedding
+        } else {
+            guard index.model == localModelKey else { return [] }
+            q = VectorWorldEngine.embedLocal(query)
+        }
+        return index.vectors.map { (key: $0.key, score: VectorWorldEngine.cosine(q, $0.value)) }
             .filter { $0.score > 0.08 }
             .sorted { $0.score > $1.score }
             .prefix(max(1, topK)).map { $0 }
@@ -134,14 +201,30 @@ enum MemoryEngine {
         return Array(out.prefix(limit))
     }
 
-    static func recallDocuments(_ docs: [RagDocument], query: String, topK: Int = 4, vectorEnabled: Bool = true) -> [RagDocument] {
+    static func recallDocuments(
+        _ docs: [RagDocument],
+        query: String,
+        topK: Int = 4,
+        vectorEnabled: Bool = true,
+        queryEmbedding: [Double]? = nil,
+        docEmbeddings: [String: [Double]] = [:]
+    ) -> [RagDocument] {
         let active = docs.filter { $0.enabled && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !active.isEmpty else { return [] }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return [] }
         let scored: [(doc: RagDocument, score: Double)] = active.map { doc in
             let text = doc.title + "\n" + doc.tags.joined(separator: " ") + "\n" + doc.content
-            let score = vectorEnabled ? VectorWorldEngine.similarity(query: q, text: text) : keywordOverlap(query: q, text: text)
+            let score: Double
+            if vectorEnabled {
+                if let queryEmbedding, let dv = docEmbeddings[doc.id], dv.count == queryEmbedding.count {
+                    score = VectorWorldEngine.cosine(queryEmbedding, dv)
+                } else {
+                    score = VectorWorldEngine.similarity(query: q, text: text)
+                }
+            } else {
+                score = keywordOverlap(query: q, text: text)
+            }
             return (doc, score)
         }.filter { $0.score > 0.12 }.sorted { $0.score > $1.score }
         return scored.prefix(max(1, topK)).map { $0.doc }

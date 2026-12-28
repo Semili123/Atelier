@@ -33,8 +33,13 @@ extension Store {
                 "id": p.id, "name": p.name, "temperature": p.temperature, "topP": p.topP,
                 "systemPrompt": p.systemPrompt, "authorNote": ["content": p.authorNote],
                 "worldInfo": p.worldEntries.map { loreToDict($0) },
-                "usePresetSampling": p.usePresetSampling, "contextBudgetRatio": p.contextBudgetRatio
+                "usePresetSampling": p.usePresetSampling, "contextBudgetRatio": p.contextBudgetRatio,
+                "topK": p.topK, "minP": p.minP,
+                "frequencyPenalty": p.frequencyPenalty, "presencePenalty": p.presencePenalty,
+                "repetitionPenalty": p.repetitionPenalty,
+                "stopSequences": p.stopSequences
             ]
+            if let seed = p.seed { d["seed"] = seed }
             d["prompts"] = p.prompts.map { item -> [String: Any] in
                 var pd: [String: Any] = [
                     "id": item.id, "identifier": item.identifier, "name": item.name, "role": item.role, "content": item.content,
@@ -105,6 +110,10 @@ extension Store {
         settings["ragEnabled"] = ragEnabled
         settings["ragTopK"] = ragTopK
         settings["vectorSearchEnabled"] = vectorSearchEnabled
+        settings["embeddingProviderId"] = embeddingProviderId
+        settings["embeddingModel"] = embeddingModel
+        settings["quickReplies"] = quickReplies.map { $0.toDict() }
+        settings["quickReplyBarVisible"] = quickReplyBarVisible
         settings["loreScanDepth"] = loreScanDepth
         settings["loreBudgetRatio"] = loreBudgetRatio
         settings["loreMaxEntries"] = loreMaxEntries

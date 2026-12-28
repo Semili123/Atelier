@@ -74,6 +74,13 @@ struct PromptSettingsPane: View {
     @State private var draftAuthorNote: String = ""
     @State private var draftUseSampling: Bool = true
     @State private var draftBudgetRatio: Double = 0.35
+    @State private var draftTopK: Int = 0
+    @State private var draftMinP: Double = 0
+    @State private var draftFrequencyPenalty: Double = 0
+    @State private var draftPresencePenalty: Double = 0
+    @State private var draftRepetitionPenalty: Double = 1.0
+    @State private var draftSeedText: String = ""
+    @State private var draftStopText: String = ""
     @State private var draftInjectStyleBlock: Bool = true
     @State private var editingItem: PresetPromptItem? = nil
     @State private var pendingDelete: PresetInfo? = nil
@@ -523,6 +530,57 @@ struct PromptSettingsPane: View {
                             .frame(width: 36, alignment: .trailing)
                     }
                 }
+                fieldRow("Top K") {
+                    HStack(spacing: 10) {
+                        Slider(value: Binding(get: { Double(draftTopK) }, set: { draftTopK = Int($0.rounded()) }), in: 0...100, step: 1)
+                        Text(draftTopK > 0 ? "\(draftTopK)" : "关闭")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 36, alignment: .trailing)
+                    }
+                }
+                fieldRow("Min P") {
+                    HStack(spacing: 10) {
+                        Slider(value: $draftMinP, in: 0...1, step: 0.01)
+                        Text(draftMinP > 0 ? String(format: "%.2f", draftMinP) : "关闭")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 36, alignment: .trailing)
+                    }
+                }
+                fieldRow("频率 / 存在惩罚") {
+                    HStack(spacing: 10) {
+                        Slider(value: $draftFrequencyPenalty, in: -2...2, step: 0.05)
+                        Text(String(format: "%.2f", draftFrequencyPenalty))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 36, alignment: .trailing)
+                        Slider(value: $draftPresencePenalty, in: -2...2, step: 0.05)
+                        Text(String(format: "%.2f", draftPresencePenalty))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 36, alignment: .trailing)
+                    }
+                }
+                fieldRow("重复惩罚") {
+                    HStack(spacing: 10) {
+                        Slider(value: $draftRepetitionPenalty, in: 0.5...2.0, step: 0.05)
+                        Text(String(format: "%.2f", draftRepetitionPenalty))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 36, alignment: .trailing)
+                    }
+                }
+                fieldRow("随机种子") {
+                    TextField("", text: $draftSeedText, prompt: Text("留空表示每次随机；填入整数固定种子"))
+                        .textFieldStyle(.plain)
+                        .settingsFieldBackground()
+                }
+                fieldRow("停止词") {
+                    TextField("", text: $draftStopText, prompt: Text("多个停止词用 | 或换行分隔"))
+                        .textFieldStyle(.plain)
+                        .settingsFieldBackground()
+                }
                 fieldRow("上下文预算") {
                     HStack(spacing: 10) {
                         Slider(value: $draftBudgetRatio, in: 0.15...0.70, step: 0.05)
@@ -532,8 +590,12 @@ struct PromptSettingsPane: View {
                             .frame(width: 36, alignment: .trailing)
                     }
                 }
-                Toggle("使用预设采样参数（温度 / Top P / 上下文预算）", isOn: $draftUseSampling)
+                Toggle("使用预设采样参数（温度 / Top P / 高级采样 / 上下文预算）", isOn: $draftUseSampling)
                     .font(.callout)
+                Text("高级采样（Top K / Min P / 惩罚 / 种子 / 停止词）仅在设为非默认值时发送；思考开启时按各协议规则省略采样字段。")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
                 VStack(alignment: .leading, spacing: 5) {
                     Text("系统提示词")
                         .font(.system(size: 12, weight: .medium))
@@ -806,14 +868,37 @@ struct PromptSettingsPane: View {
         draftAuthorNote = p.authorNote
         draftUseSampling = p.usePresetSampling
         draftBudgetRatio = p.contextBudgetRatio
+        draftTopK = p.topK
+        draftMinP = p.minP
+        draftFrequencyPenalty = p.frequencyPenalty
+        draftPresencePenalty = p.presencePenalty
+        draftRepetitionPenalty = p.repetitionPenalty
+        draftSeedText = p.seed.map(String.init) ?? ""
+        draftStopText = p.stopSequences.joined(separator: " | ")
         draftInjectStyleBlock = true
     }
 
+    private func parseStopSequences(_ raw: String) -> [String] {
+        raw.components(separatedBy: CharacterSet.newlines)
+            .flatMap { $0.components(separatedBy: "|") }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
     private func saveDraft(_ preset: PresetInfo) {
+        let seedTrimmed = draftSeedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedSeed: Int? = seedTrimmed.isEmpty ? nil : Int(seedTrimmed)
         let ok = store.updatePreset(preset.id) { p in
             p.name = draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? p.name : draftName.trimmingCharacters(in: .whitespacesAndNewlines)
             p.temperature = draftTemperature
             p.topP = draftTopP
+            p.topK = max(0, draftTopK)
+            p.minP = max(0, min(1, draftMinP))
+            p.frequencyPenalty = draftFrequencyPenalty
+            p.presencePenalty = draftPresencePenalty
+            p.repetitionPenalty = draftRepetitionPenalty
+            p.seed = parsedSeed
+            p.stopSequences = parseStopSequences(draftStopText)
             p.systemPrompt = draftSystemPrompt
             p.authorNote = draftAuthorNote
             p.usePresetSampling = draftUseSampling

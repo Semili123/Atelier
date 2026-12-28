@@ -13,6 +13,7 @@ extension Store {
         let persona = userPersonas.first(where: { $0.id == (session?.contextBinding?.personaId ?? defaultPersonaId) }) ?? userPersonas.first
         let bindingWorldIds = session?.contextBinding?.worldBookIds ?? []
         let effectiveBudgetRatio = (currentPreset?.usePresetSampling == true) ? currentPreset!.contextBudgetRatio : contextBudgetRatio
+        let embCtx = embeddingPromptContext(for: history)
         let result = PromptEngine.assemble(PromptEngine.Input(
             card: character,
             preset: currentPreset,
@@ -38,7 +39,11 @@ extension Store {
             loreScanDepth: loreScanDepth,
             loreBudgetRatio: loreBudgetRatio,
             loreMaxEntries: loreMaxEntries,
-            generationType: generationType
+            generationType: generationType,
+            mvuSnapshot: MvuEngine.buildContextPrompt(statData: session?.mvuStatData ?? [:]),
+            queryEmbedding: embCtx.query,
+            worldEmbeddings: embCtx.world,
+            ragEmbeddings: embCtx.rag
         ))
         let hooked = applyExtensionBeforePrompt(result, characterName: character.name, userName: persona?.name ?? personaName)
         promptDiagnostics = hooked.diagnostics
@@ -247,34 +252,109 @@ extension Store {
         return (worldItems, ragItems)
     }
 
+    /// 当前生效的 Embedding API 配置；未配置、模型为空或提供商不支持 Embedding 时返回 nil（回退本地特征哈希）。
+    var embeddingConfig: EmbeddingConfig? {
+        let pid = embeddingProviderId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = embeddingModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pid.isEmpty, !model.isEmpty, let p = providers.first(where: { $0.id == pid }) else { return nil }
+        let rawProto = p.protocolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let proto = rawProto.isEmpty ? "openai" : rawProto
+        guard proto == "openai" || proto == "ollama" else { return nil }
+        return EmbeddingConfig(providerId: p.id, protocolName: proto, baseURL: p.baseURL, apiKey: resolveAPIKey(for: p), model: model)
+    }
+
+    func refreshVectorIndexStatus() {
+        let idx = VectorIndexStore.loadIndex(namespace: "worldbook", dataDirectory: dataDirectory)
+            ?? VectorIndexStore.loadIndex(namespace: "rag", dataDirectory: dataDirectory)
+        guard let idx else {
+            vectorIndexStatus = "尚未建立索引（查询时使用本地特征哈希）"
+            return
+        }
+        if idx.model == VectorIndexStore.localModelKey {
+            vectorIndexStatus = "本地特征哈希（\(idx.dimension) 维，离线）"
+        } else if let model = idx.model.components(separatedBy: ":").last {
+            vectorIndexStatus = "远程 Embedding · \(model)（\(idx.dimension) 维）"
+        } else {
+            vectorIndexStatus = idx.model
+        }
+    }
+
+    /// 更新 Embedding 来源并后台重建索引。
+    func updateEmbeddingSettings(providerId: String, model: String) {
+        embeddingProviderId = providerId
+        embeddingModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        EmbeddingEngine.clearQueryCache()
+        _ = persistLibrary()
+        if !embeddingProviderId.isEmpty && embeddingConfig == nil {
+            memoryNotice = "Embedding 配置无效：请选择 OpenAI 兼容 / Ollama 提供商，并填写模型名。"
+        }
+        scheduleVectorRebuild(silent: false)
+    }
+
+    /// 组装提示词时获取查询向量及与当前模型匹配的索引向量；索引未重建或网络失败时回退本地哈希。
+    func embeddingPromptContext(for history: [ChatMessage]) -> (query: [Double]?, world: [String: [Double]], rag: [String: [Double]]) {
+        guard let cfg = embeddingConfig else { return (nil, [:], [:]) }
+        let modelKey = cfg.modelKey
+        var world: [String: [Double]] = [:]
+        var rag: [String: [Double]] = [:]
+        if let w = VectorIndexStore.loadIndex(namespace: "worldbook", dataDirectory: dataDirectory), w.model == modelKey { world = w.vectors }
+        if let r = VectorIndexStore.loadIndex(namespace: "rag", dataDirectory: dataDirectory), r.model == modelKey { rag = r.vectors }
+        guard !world.isEmpty || !rag.isEmpty else { return (nil, [:], [:]) }
+        let scanMessages = Array(history.filter { !$0.excludeFromContext && ($0.role == "user" || $0.role == "assistant") }.suffix(max(1, loreScanDepth)))
+        let scan = scanMessages.map { MessageTextSanitizer.displayText($0.content) }.joined(separator: "\n")
+        guard !scan.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return (nil, world, rag) }
+        guard let q = EmbeddingEngine.cachedQueryEmbedding(text: scan, config: cfg) else {
+            return (nil, [:], [:])
+        }
+        return (q, world, rag)
+    }
+
     /// 后台异步入队重建向量索引：RAG 增删切换与手动重建都不再阻塞主线程；
     /// 连续操作会以最新 generation 合并，只落盘最后一次结果。
+    /// 配置了真实 Embedding API 时调用远程接口（失败保留旧索引），否则用本地特征哈希。
     func scheduleVectorRebuild(silent: Bool = false) {
         vectorRebuildGeneration += 1
         let gen = vectorRebuildGeneration
         let payload = vectorIndexPayload()
         let dir = dataDirectory
+        let emb = embeddingConfig
         isVectorIndexing = true
-        if !silent { memoryNotice = "正在后台重建本地向量索引…" }
-        DispatchQueue.global(qos: .userInitiated).async {
+        if !silent {
+            memoryNotice = emb == nil ? "正在后台重建本地向量索引…" : "正在后台调用 Embedding API 重建向量索引（共 \(payload.world.count + payload.rag.count) 条）…"
+        }
+        Task.detached(priority: .userInitiated) {
             var errorMessage: String?
             do {
-                if !payload.world.isEmpty {
-                    _ = try VectorIndexStore.save(namespace: "worldbook", items: payload.world, dataDirectory: dir)
-                }
-                if !payload.rag.isEmpty {
-                    _ = try VectorIndexStore.save(namespace: "rag", items: payload.rag, dataDirectory: dir)
+                if let emb {
+                    if !payload.world.isEmpty {
+                        _ = try await VectorIndexStore.saveEmbedded(namespace: "worldbook", items: payload.world, dataDirectory: dir, config: emb)
+                    }
+                    if !payload.rag.isEmpty {
+                        _ = try await VectorIndexStore.saveEmbedded(namespace: "rag", items: payload.rag, dataDirectory: dir, config: emb)
+                    }
+                } else {
+                    if !payload.world.isEmpty {
+                        _ = try VectorIndexStore.save(namespace: "worldbook", items: payload.world, dataDirectory: dir)
+                    }
+                    if !payload.rag.isEmpty {
+                        _ = try VectorIndexStore.save(namespace: "rag", items: payload.rag, dataDirectory: dir)
+                    }
                 }
             } catch {
                 errorMessage = error.localizedDescription
             }
-            DispatchQueue.main.async { [weak self] in
+            await MainActor.run { [weak self] in
                 guard let self, self.vectorRebuildGeneration == gen else { return }
                 self.isVectorIndexing = false
+                self.refreshVectorIndexStatus()
                 if let errorMessage {
-                    self.memoryNotice = "重建向量索引失败：\(errorMessage)"
+                    self.memoryNotice = "重建向量索引失败（旧索引保留不变）：\(errorMessage)"
                 } else if !silent {
-                    self.memoryNotice = "已重建本地向量索引：\(payload.world.count) 条向量世界书、\(payload.rag.count) 条 RAG 文档。"
+                    if emb != nil {
+                        self.memoryNotice = "已用 Embedding API（\(emb?.model ?? "")）重建向量索引：\(payload.world.count) 条向量世界书、\(payload.rag.count) 条 RAG 文档。"
+                    } else {
+                        self.memoryNotice = "已重建本地向量索引：\(payload.world.count) 条向量世界书、\(payload.rag.count) 条 RAG 文档。"
+                    }
                 }
             }
         }

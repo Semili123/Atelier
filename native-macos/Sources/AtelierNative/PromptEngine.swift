@@ -324,7 +324,9 @@ private struct WorldEngine {
         tokenBudget: Int,
         maxEntries: Int = 24,
         messageCount: Int = 0,
-        generationType: String = "normal"
+        generationType: String = "normal",
+        queryEmbedding: [Double]? = nil,
+        entryEmbeddings: [String: [Double]] = [:]
     ) -> ResolvedWorld {
         var result = ResolvedWorld()
         var pool: [LoreEntry] = []
@@ -360,7 +362,12 @@ private struct WorldEngine {
                     checked.insert(e.id); continue
                 }
                 let matchedKey = matchesKeys(e, in: currentScan)
-                let vecHit = (e.vectorized && vectorEnabled) ? VectorWorldEngine.isRelevant(query: vectorQuery, text: e.content, threshold: 0.26) : false
+                let vecHit: Bool = (e.vectorized && vectorEnabled) ? {
+                    if let q = queryEmbedding, let ev = entryEmbeddings[e.id], ev.count == q.count {
+                        return VectorWorldEngine.cosine(q, ev) >= 0.30
+                    }
+                    return VectorWorldEngine.isRelevant(query: vectorQuery, text: e.content, threshold: 0.26)
+                }() : false
                 let isConstant = e.constant
                 guard isConstant || matchedKey || vecHit else {
                     if pass == 0 { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "关键词未命中")) }
@@ -518,6 +525,13 @@ enum PromptEngine {
         var loreMaxEntries: Int = 24
         /// normal / continue / impersonate / swipe / regenerate / quiet
         var generationType: String = "normal"
+        /// 已结算的 MVU 变量快照（由 MvuEngine.buildContextPrompt 生成）
+        var mvuSnapshot: String = ""
+        /// 真实 Embedding API 的查询向量（仅当索引与配置模型一致时提供）
+        var queryEmbedding: [Double]? = nil
+        /// 世界书条目 / RAG 文档的预计算向量（key 为条目或文档 id）
+        var worldEmbeddings: [String: [Double]] = [:]
+        var ragEmbeddings: [String: [Double]] = [:]
     }
 
     static func assemble(_ input: Input) -> PromptBuilder.Result {
@@ -591,7 +605,8 @@ enum PromptEngine {
         let world = WorldEngine.resolve(
             entries: pool, scanText: scanText, vectorQuery: scanText, vectorEnabled: input.vectorEnabled,
             tokenBudget: loreBudget, maxEntries: max(1, input.loreMaxEntries),
-            messageCount: cleanHistory.count, generationType: input.generationType
+            messageCount: cleanHistory.count, generationType: input.generationType,
+            queryEmbedding: input.queryEmbedding, entryEmbeddings: input.worldEmbeddings
         )
         let matchedTitles = world.selected.map { $0.title }
 
@@ -660,7 +675,10 @@ enum PromptEngine {
         }
         addSection("memory", "记忆（总结+事实簿）", memoryBlock)
 
-        let ragDocs = MemoryEngine.recallDocuments(input.ragDocuments, query: scanText, topK: min(4, input.ragTopK), vectorEnabled: input.vectorEnabled)
+        let ragDocs = MemoryEngine.recallDocuments(
+            input.ragDocuments, query: scanText, topK: min(4, input.ragTopK), vectorEnabled: input.vectorEnabled,
+            queryEmbedding: input.queryEmbedding, docEmbeddings: input.ragEmbeddings
+        )
         let ragBlock = ragDocs.isEmpty ? "" : "[知识库资料]\n" + ragDocs.map { "【\($0.title)】\(expand($0.content))" }.joined(separator: "\n")
         addSection("rag", "RAG 文档召回", ragBlock, detail: ragDocs.map { $0.title }.joined(separator: "、"))
 
@@ -677,6 +695,9 @@ enum PromptEngine {
         let extra = expand(input.extraInstruction.trimmingCharacters(in: .whitespacesAndNewlines))
         let extraBlock = extra.isEmpty ? "" : "[本轮指令]\n" + extra
         addSection("extra", "本轮指令", extraBlock)
+
+        let mvuBlock = input.mvuSnapshot.trimmingCharacters(in: .whitespacesAndNewlines)
+        addSection("mvu", "当前状态变量", mvuBlock)
 
         // 9) 历史窗口与长程召回：先按预算估算固定内容，再挑近聊，最后从被舍弃的旧消息里召回相关片段
         var presetTokenSource = legacyPresetParts.map { $0.text }.joined(separator: "\n")
@@ -726,6 +747,7 @@ enum PromptEngine {
             if !authorBlock.isEmpty { systemParts.append(authorBlock) }
             if !extText.isEmpty { systemParts.append(extText) }
             if !extraBlock.isEmpty { systemParts.append(extraBlock) }
+            if !mvuBlock.isEmpty { systemParts.append(mvuBlock) }
             for (idx, p) in legacyPresetParts.enumerated() {
                 sections.append(PromptSectionDiag(id: "preset-\(idx)", name: p.name, chars: p.text.count, tokens: TokenEstimator.estimate(p.text), included: true, detail: ""))
             }
@@ -828,6 +850,7 @@ enum PromptEngine {
             if !sawAuthor && !authorBlock.isEmpty { pushText(authorBlock) }
             if !extText.isEmpty { pushText(extText) }
             if !extraBlock.isEmpty { pushText(extraBlock) }
+            if !mvuBlock.isEmpty { pushText(mvuBlock) }
         }
 
         addSection("lore", "世界书设定", loreBefore, detail: matchedTitles.isEmpty ? "无命中" : "命中 \(matchedTitles.count) 条：\(matchedTitles.joined(separator: "、"))")

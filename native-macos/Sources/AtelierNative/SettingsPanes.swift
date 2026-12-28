@@ -418,7 +418,7 @@ struct ModelSettingsPane: View {
     }
 
     private var connectionCard: some View {
-        SettingsCard("连接配置", subtitle: "兼容 OpenAI / Anthropic / Ollama，API Key 仅保存在本机数据目录（0600），不写入系统钥匙串。", icon: "link") {
+        SettingsCard("连接配置", subtitle: "兼容 OpenAI / Anthropic / Ollama。API Key 保存在 macOS 系统钥匙串（仅本机可读）；旧版明文密钥文件会在启动时自动迁移并清理。", icon: "link") {
             VStack(alignment: .leading, spacing: 10) {
                 fieldRow("显示名称") {
                     TextField("", text: $draftName, prompt: Text("如 DeepSeek / 公司中转 / Ollama"))
@@ -775,8 +775,8 @@ struct ModelSettingsPane: View {
 
     private var draftKeyStatusText: String {
         let pending = draftKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !pending.isEmpty { return "保存时将写入新 Key（本机 0600 文件）" }
-        if draftKeyConfigured { return "Key 已配置（本机文件）" }
+        if !pending.isEmpty { return "保存时将写入 macOS 系统钥匙串" }
+        if draftKeyConfigured { return "Key 已配置（macOS 系统钥匙串）" }
         if draftProtocol == "ollama" || isLocalURL(draftBaseURL) { return "本地接口无需 API Key" }
         return "尚未配置 API Key"
     }
@@ -1160,9 +1160,13 @@ struct DataSettingsPane: View {
 
             SettingsCard("数据安全与同步", icon: "lock.shield.fill") {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label("所有数据、API Key 与备份都只写入本机，不经过灯下服务器。", systemImage: "checkmark.shield")
+                    Label("API Key 只保存在 macOS 系统钥匙串，不随备份导出；所有数据与备份都只写入本机，不经过灯下服务器。", systemImage: "checkmark.shield")
+                    Label("旧版数据目录里的 native-api-keys.json 会在启动时自动迁移进钥匙串并清理明文文件。", systemImage: "key.fill")
                     Label("会话分片写入前会校验外部修改，避免覆盖其他程序或手工编辑的内容。", systemImage: "checkmark.shield")
                     Label("备份包含分片与 media 原图；恢复与导入前会自动再做一份安全备份。", systemImage: "checkmark.shield")
+                    if let notice = store.secretStorageNotice, !notice.isEmpty {
+                        SettingsNotice(text: notice, isError: notice.contains("未能"))
+                    }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)

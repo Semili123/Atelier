@@ -3,60 +3,14 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// API Key 本地存储：保存在数据目录的 native-api-keys.json，权限 0600。
-/// 不再在启动/读模型/保存时访问系统钥匙串，避免 ad-hoc 签名更新后每次启动弹出钥匙串密码框。
-enum NativeSecretFile {
-    static let fileName = "native-api-keys.json"
-
-    static func url(in dataDirectory: URL) -> URL {
-        dataDirectory.appendingPathComponent(fileName)
-    }
-
-    private static func load(_ url: URL) -> [String: String] {
-        guard let data = try? Data(contentsOf: url),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
-        var out: [String: String] = [:]
-        for (k, v) in obj { if let s = v as? String { out[k] = s } }
-        return out
-    }
-
-    private static func persist(_ dict: [String: String], to url: URL) -> Bool {
-        do {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-            try data.write(to: url, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-            return true
-        } catch {
-            return false
-        }
-    }
-
-    static func read(_ url: URL, account: String) -> String? {
-        let secret = load(url)[account] ?? ""
-        return secret.isEmpty ? nil : secret
-    }
-
-    @discardableResult
-    static func save(_ url: URL, account: String, secret: String) -> Bool {
-        var dict = load(url)
-        dict[account] = secret
-        return persist(dict, to: url)
-    }
-
-    @discardableResult
-    static func delete(_ url: URL, account: String) -> Bool {
-        var dict = load(url)
-        guard dict.removeValue(forKey: account) != nil else { return true }
-        return persist(dict, to: url)
-    }
-}
-
 @MainActor
 final class Store: ObservableObject {
     let dataDirectory: URL
     var shardsDirectory: URL { dataDirectory.appendingPathComponent("shards") }
-    private var nativeSecretURL: URL { NativeSecretFile.url(in: dataDirectory) }
+    /// 密钥存储状态（系统钥匙串迁移成功/失败等）。
+    @Published var secretStorageNotice: String? = nil
+    /// 最近一次 MVU 变量结算提示。
+    @Published var mvuNotice: String? = nil
 
     // 磁盘分片数据
     @Published var characters: [CharacterCard] = []
@@ -109,6 +63,15 @@ final class Store: ObservableObject {
     @Published var ragEnabled: Bool = true
     @Published var ragTopK: Int = 6
     @Published var vectorSearchEnabled: Bool = true
+    /// 真实 Embedding API：留空表示使用本地特征哈希（384 维离线向量）
+    @Published var embeddingProviderId: String = ""
+    @Published var embeddingModel: String = ""
+    @Published var vectorIndexStatus: String = "尚未建立索引"
+    /// 快捷回复（Quick Reply）按钮与脚本
+    @Published var quickReplies: [QuickReplyItem] = []
+    @Published var quickReplyBarVisible: Bool = true
+    /// /sys 写入的待附带系统指令，在下次生成时消费
+    var pendingSystemInstruction: String = ""
     @Published var ttsAutoRead: Bool = false
     @Published var ttsSpeed: Double = 1.0
     /// system = macOS 本地系统语音；localModel = 导入的本地 TTS 模型
@@ -193,7 +156,9 @@ final class Store: ObservableObject {
 
     enum GenerationTarget {
         case append
+        case appendUser
         case regenerate(messageIndex: Int)
+        case continueLast(messageIndex: Int)
     }
 
     init() {
@@ -215,8 +180,20 @@ final class Store: ObservableObject {
         galleryStylePrompt = UserDefaults.standard.string(forKey: Store.galleryStyleDefaultsKey) ?? ""
         galleryNegativePrompt = UserDefaults.standard.string(forKey: Store.galleryNegativeDefaultsKey) ?? ""
         galleryAutoIllustrate = UserDefaults.standard.bool(forKey: Store.galleryAutoDefaultsKey)
+        migrateLegacySecretsIfNeeded()
         loadFromDisk()
         installBuiltInPresetsIfNeeded()
+    }
+
+    /// 把旧版本地明文 `native-api-keys.json` 迁移到 macOS 系统钥匙串，成功后移除明文文件。
+    private func migrateLegacySecretsIfNeeded() {
+        let result = NativeSecretStore.migrateLegacyFileIfNeeded(dataDirectory: dataDirectory)
+        if result.failed > 0 {
+            let reason = NativeSecretStore.lastErrorMessage ?? "钥匙串拒绝写入"
+            secretStorageNotice = "有 \(result.failed) 个 API Key 未能写入系统钥匙串（\(reason)）；旧密钥文件已保留，修复后重启会重试迁移。"
+        } else if result.migrated > 0 {
+            secretStorageNotice = "已将 \(result.migrated) 个 API Key 从旧明文文件迁移到 macOS 系统钥匙串，并清理旧文件。"
+        }
     }
 
     func reloadFromDisk() {
@@ -262,6 +239,10 @@ final class Store: ObservableObject {
             ragEnabled = JSONField.bool(settings["ragEnabled"], default: true)
             ragTopK = max(1, min(20, JSONField.int(settings["ragTopK"], default: 6)))
             vectorSearchEnabled = JSONField.bool(settings["vectorSearchEnabled"], default: true)
+            embeddingProviderId = JSONField.string(settings["embeddingProviderId"])
+            embeddingModel = JSONField.string(settings["embeddingModel"])
+            quickReplies = QuickReplyItem.parseList(settings["quickReplies"])
+            quickReplyBarVisible = JSONField.bool(settings["quickReplyBarVisible"], default: true)
             ttsAutoRead = JSONField.bool(settings["ttsAutoRead"])
             ttsSpeed = max(0.5, min(2.0, JSONField.double(settings["ttsSpeed"], default: 1.0)))
             ttsSystemVoice = JSONField.string(settings["ttsSystemVoice"])
@@ -344,7 +325,14 @@ final class Store: ObservableObject {
                     worldEntries: worldEntries,
                     prompts: ShardParsing.parsePresetPrompts(p["prompts"], presetId: pid),
                     usePresetSampling: JSONField.bool(p["usePresetSampling"]),
-                    contextBudgetRatio: max(0.1, min(0.7, JSONField.double(p["contextBudgetRatio"], default: 0.35)))
+                    contextBudgetRatio: max(0.1, min(0.7, JSONField.double(p["contextBudgetRatio"], default: 0.35))),
+                    topK: max(0, JSONField.int(p["topK"], default: 0)),
+                    minP: max(0, min(1, JSONField.double(p["minP"], default: 0))),
+                    frequencyPenalty: max(-2, min(2, JSONField.double(p["frequencyPenalty"], default: 0))),
+                    presencePenalty: max(-2, min(2, JSONField.double(p["presencePenalty"], default: 0))),
+                    repetitionPenalty: max(0.5, min(2, JSONField.double(p["repetitionPenalty"], default: 1.0))),
+                    seed: p["seed"] == nil ? nil : JSONField.int(p["seed"], default: 0),
+                    stopSequences: JSONField.list(p["stopSequences"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
                 )
             }
             worldBooks = JSONField.list(lib["worldBooks"]).compactMap { raw in
@@ -542,6 +530,7 @@ final class Store: ObservableObject {
             sessionFilePathByKey = newSessionPaths
             sessionFileMtimes = newMtimes
             sessions = loadedSessions.sorted { $0.createdAt > $1.createdAt }
+            hydrateAllMvuIfNeeded()
 
             let preferredChar = JSONField.string(meta["activeCharacterId"])
             let activeCands = sessions.filter { $0.characterId == preferredChar && !$0.isArchived }.sorted { $0.messages.count > $1.messages.count }
@@ -559,6 +548,7 @@ final class Store: ObservableObject {
                 sidebarSelection = selectedSessionKey.map { "sess:\($0)" }
             }
             ensureGalleryModelSelection()
+            refreshVectorIndexStatus()
             recordAutoBackupIfNeeded()
         } catch {
             loadError = error.localizedDescription
@@ -572,6 +562,7 @@ final class Store: ObservableObject {
         let msgs = ShardParsing.parseMessages(s["messages"], defaultCreated: created, resolveMedia: { [weak self] raw in self?.resolveMediaURL(raw) })
         let mvu = JSONField.dict(s["mvu"])
         let statData = JSONField.dict(mvu["statData"])
+        let receipts = MvuEngine.parseReceipts(mvu["receipts"])
         let bindingRaw = JSONField.dict(s["contextBinding"])
         let binding = bindingRaw.isEmpty ? nil : SessionContextBinding(
             personaId: JSONField.string(bindingRaw["personaId"]),
@@ -590,6 +581,7 @@ final class Store: ObservableObject {
             messages: msgs,
             isArchived: archived,
             mvuStatData: statData,
+            mvuReceipts: receipts,
             modelId: JSONField.string(s["modelId"]),
             presetId: JSONField.string(s["presetId"]),
             timeline: ShardParsing.parseTimeline(s["timeline"], defaultCreated: created, resolveMedia: { [weak self] raw in self?.resolveMediaURL(raw) }),
@@ -762,12 +754,12 @@ final class Store: ObservableObject {
 
     func hasStoredAPIKey(for providerId: String) -> Bool {
         if let env = ProcessInfo.processInfo.environment["ATELIER_API_KEY"], !env.isEmpty { return true }
-        return !(NativeSecretFile.read(nativeSecretURL, account: "provider:\(providerId)") ?? "").isEmpty
+        return !(NativeSecretStore.read(dataDirectory: dataDirectory, account: "provider:\(providerId)") ?? "").isEmpty
     }
 
     func apiKeyForProviderID(_ providerId: String) -> String {
         if let env = ProcessInfo.processInfo.environment["ATELIER_API_KEY"], !env.isEmpty { return env }
-        return NativeSecretFile.read(nativeSecretURL, account: "provider:\(providerId)") ?? ""
+        return NativeSecretStore.read(dataDirectory: dataDirectory, account: "provider:\(providerId)") ?? ""
     }
 
     func resolveAPIKey(for provider: ProviderConfig) -> String {
@@ -851,8 +843,8 @@ final class Store: ObservableObject {
         let cleaned = ProviderConfig(id: provider.id, name: name, protocolName: proto, baseURL: base, models: models, hiddenModels: hidden)
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !key.isEmpty {
-            guard NativeSecretFile.save(nativeSecretURL, account: "provider:\(cleaned.id)", secret: key) else {
-                statusBanner = "保存通道失败：无法写入本地 Key 文件。"
+            guard NativeSecretStore.save(dataDirectory: dataDirectory, account: "provider:\(cleaned.id)", secret: key) else {
+                statusBanner = "保存通道失败：无法写入系统钥匙串（\(NativeSecretStore.lastErrorMessage ?? "未知错误")）。"
                 return false
             }
         }
@@ -929,7 +921,7 @@ final class Store: ObservableObject {
         activeModel = newActiveModel
         providerName = activeProvider.name
         rebuildModels()
-        _ = NativeSecretFile.delete(nativeSecretURL, account: "provider:\(removed.id)")
+        _ = NativeSecretStore.delete(dataDirectory: dataDirectory, account: "provider:\(removed.id)")
         statusBanner = "已删除 API 通道：\(removed.name)"
         return true
     }
@@ -981,6 +973,11 @@ final class Store: ObservableObject {
     func sendCurrentDraft() {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        if StScriptEngine.isStScriptInput(text) {
+            draftText = ""
+            executeStScript(text)
+            return
+        }
         sendMessage(text)
     }
 
@@ -996,8 +993,9 @@ final class Store: ObservableObject {
             statusBanner = "归档会话只读，请选择进行中的会话再继续对话。"
             return
         }
+        let mergedExtra = consumePendingSystemInstruction(extraInstruction)
         if session.characterId.hasPrefix("group:") {
-            sendGroupMessage(rawText, extraInstruction: extraInstruction)
+            sendGroupMessage(rawText, extraInstruction: mergedExtra)
             return
         }
         guard let character = currentCharacter else {
@@ -1019,7 +1017,7 @@ final class Store: ObservableObject {
         guard let updated = sessions.first(where: { $0.key == session.key }) else { return }
         _ = persistSession(key: session.key)
         draftText = ""
-        let built = buildPromptForCurrent(character: character, session: updated, history: updated.messages, extraInstruction: extraInstruction)
+        let built = buildPromptForCurrent(character: character, session: updated, history: updated.messages, extraInstruction: mergedExtra)
         beginGeneration(
             sessionKey: session.key,
             target: .append,
@@ -1036,6 +1034,7 @@ final class Store: ObservableObject {
             statusBanner = "归档会话只读，无法重新生成。"
             return
         }
+        let extraInstruction = consumePendingSystemInstruction(extraInstruction)
         if session.characterId.hasPrefix("group:") {
             regenerateLastGroup(extraInstruction: extraInstruction)
             return
@@ -1053,6 +1052,81 @@ final class Store: ObservableObject {
         beginGeneration(
             sessionKey: session.key,
             target: .regenerate(messageIndex: assistantIndex),
+            prompt: built,
+            provider: provider,
+            model: model,
+            apiKey: key
+        )
+    }
+
+    /// 紧接最后一条角色回复继续续写（SillyTavern Continue）。
+    func continueLastMessage(extraInstruction: String = "") {
+        guard !isGenerating else { return }
+        guard let session = currentSession, !session.isArchived else {
+            statusBanner = "归档会话只读，无法续写。"
+            return
+        }
+        if session.characterId.hasPrefix("group:") {
+            statusBanner = "群聊暂不支持续写，请在单聊会话中使用。"
+            return
+        }
+        guard let idx = session.messages.lastIndex(where: { $0.role == "assistant" && !$0.excludeFromContext }) else {
+            statusBanner = "还没有角色回复可以续写。"
+            return
+        }
+        guard let character = currentCharacter else { return }
+        guard let (provider, model, key) = validateProviderAndKey() else { return }
+        captureAutoCheckpoint("续写前")
+        let baseInstruction = "请紧接上一条角色回复的结尾自然续写，保持角色口吻、时态与情境连贯；不要重复已经写过的内容，不要重新开场，也不要代替 {{user}} 发言或行动。只输出续写的正文。"
+        let combinedExtra = consumePendingSystemInstruction(extraInstruction)
+        let instruction = combinedExtra.isEmpty ? baseInstruction : baseInstruction + "\n\n[附加指令]\n" + combinedExtra
+        let built = buildPromptForCurrent(
+            character: character,
+            session: session,
+            history: session.messages,
+            extraInstruction: instruction,
+            generationType: "continue"
+        )
+        beginGeneration(
+            sessionKey: session.key,
+            target: .continueLast(messageIndex: idx),
+            prompt: built,
+            provider: provider,
+            model: model,
+            apiKey: key
+        )
+    }
+
+    /// 让 AI 以玩家身份写出下一条发言（SillyTavern Impersonate）。
+    func impersonateNext(extraInstruction: String = "") {
+        guard !isGenerating else { return }
+        guard let session = currentSession, !session.isArchived else {
+            statusBanner = "归档会话只读，无法扮演。"
+            return
+        }
+        if session.characterId.hasPrefix("group:") {
+            statusBanner = "群聊暂不支持代写玩家发言，请在单聊会话中使用。"
+            return
+        }
+        guard let character = currentCharacter else { return }
+        guard let (provider, model, key) = validateProviderAndKey() else { return }
+        let persona = userPersonas.first(where: { $0.id == (session.contextBinding?.personaId ?? defaultPersonaId) }) ?? userPersonas.first
+        let speaker = (persona?.name ?? personaName).trimmingCharacters(in: .whitespacesAndNewlines)
+        let who = speaker.isEmpty ? "玩家" : speaker
+        captureAutoCheckpoint("AI 代写玩家发言前")
+        let baseInstruction = "请以玩家「\(who)」的身份，写出下一条用户发言或行动。只输出该玩家消息的正文，不要代替角色回应，不要添加「\(who)：」之类的前缀，不要续写角色台词。"
+        let combinedExtra = consumePendingSystemInstruction(extraInstruction)
+        let instruction = combinedExtra.isEmpty ? baseInstruction : baseInstruction + "\n\n[附加指令]\n" + combinedExtra
+        let built = buildPromptForCurrent(
+            character: character,
+            session: session,
+            history: session.messages,
+            extraInstruction: instruction,
+            generationType: "impersonate"
+        )
+        beginGeneration(
+            sessionKey: session.key,
+            target: .appendUser,
             prompt: built,
             provider: provider,
             model: model,
@@ -1104,7 +1178,14 @@ final class Store: ObservableObject {
             stream: streaming,
             reasoningMode: reasoningMode,
             reasoningEffort: reasoningEffort,
-            thinkingBudget: thinkingBudget
+            thinkingBudget: thinkingBudget,
+            topK: usePresetSampling ? preset?.effectiveTopK : nil,
+            minP: usePresetSampling ? preset?.effectiveMinP : nil,
+            frequencyPenalty: usePresetSampling ? preset?.effectiveFrequencyPenalty : nil,
+            presencePenalty: usePresetSampling ? preset?.effectivePresencePenalty : nil,
+            repetitionPenalty: usePresetSampling ? preset?.effectiveRepetitionPenalty : nil,
+            seed: usePresetSampling ? preset?.seed : nil,
+            stopSequences: usePresetSampling ? (preset?.effectiveStopSequences ?? []) : []
         )
         isGenerating = true
         streamingText = ""
@@ -1221,6 +1302,29 @@ final class Store: ObservableObject {
                 ))
                 generatedMessageId = newId
                 didApply = true
+            case .appendUser:
+                let newId = "msg-\(UUID().uuidString.lowercased())"
+                s.messages.append(ChatMessage(
+                    id: newId,
+                    role: "user",
+                    content: cleaned,
+                    createdAt: now
+                ))
+                generatedMessageId = newId
+                didApply = true
+            case .continueLast(let messageIndex):
+                guard s.messages.indices.contains(messageIndex),
+                      s.messages[messageIndex].role == "assistant",
+                      !s.messages[messageIndex].excludeFromContext else { return }
+                var targetMsg = s.messages[messageIndex]
+                let merged = targetMsg.content + cleaned
+                targetMsg.content = merged
+                if !targetMsg.alternatives.isEmpty, targetMsg.alternatives.indices.contains(targetMsg.alternativeIndex) {
+                    targetMsg.alternatives[targetMsg.alternativeIndex] = merged
+                }
+                s.messages[messageIndex] = targetMsg
+                generatedMessageId = targetMsg.id
+                didApply = true
             case .regenerate(let messageIndex):
                 guard s.messages.indices.contains(messageIndex),
                       s.messages[messageIndex].role == "assistant",
@@ -1239,6 +1343,7 @@ final class Store: ObservableObject {
             s.updatedAt = now
         }
         guard didApply else { return }
+        settleMvu(sessionKey: sessionKey, messageId: generatedMessageId, persist: false)
         _ = persistSession(key: sessionKey)
         if stopped {
             statusBanner = "已停止生成，已保留已生成内容。"
@@ -1291,8 +1396,11 @@ final class Store: ObservableObject {
         let msg = ChatMessage(id: "msg-\(UUID().uuidString.lowercased())", role: "assistant", content: text, createdAt: now)
         mutateSession(key: s.key) { session in
             session.messages = [msg]
+            session.mvuStatData = [:]
+            session.mvuReceipts = []
             session.updatedAt = now
         }
+        settleMvu(sessionKey: s.key, messageId: msg.id, persist: false)
         _ = persistSession(key: s.key)
         statusBanner = "已载入开场白，可以开始对话了。"
         return true
@@ -1339,6 +1447,12 @@ final class Store: ObservableObject {
         if !session.memorySummary.isEmpty { current["memorySummary"] = session.memorySummary } else { current.removeValue(forKey: "memorySummary") }
         current["memoryBook"] = ShardParsing.memoryBookDicts(session.memoryBook)
         if let timeline = session.timeline { current["timeline"] = ShardParsing.timelineDict(timeline) } else { current.removeValue(forKey: "timeline") }
+        if !session.mvuStatData.isEmpty || !session.mvuReceipts.isEmpty {
+            var mvu = current["mvu"] as? [String: Any] ?? [:]
+            mvu["statData"] = session.mvuStatData
+            mvu["receipts"] = session.mvuReceipts.suffix(30).map { $0.toDict() }
+            current["mvu"] = mvu
+        }
         if !session.macroVariables.isEmpty { current["macroVariables"] = session.macroVariables } else { current.removeValue(forKey: "macroVariables") }
         if let binding = session.contextBinding {
             var bd: [String: Any] = ["personaId": binding.personaId, "worldBookIds": binding.worldBookIds, "promptOverrides": binding.promptOverrides]
@@ -2193,6 +2307,166 @@ enum SelfTest {
         let stAllOK = stInstallOK && stBeforeOK && stAfterOK
         check(stAllOK, "酒馆扩展目录导入、activate/file 钩子、setExtensionPrompt 注入与 MESSAGE_RECEIVED 改写回复\(stAllOK || stDetail.isEmpty ? "" : "（\(stDetail)）")")
 
+        // 0.8.13：钥匙串存储、采样参数透传、MVU、Embedding API、Charx、STScript 与快捷回复
+        let kcService = ProcessInfo.processInfo.environment["ATELIER_KEYCHAIN_SERVICE"] ?? ""
+        let kcIsolated = !kcService.isEmpty || ProcessInfo.processInfo.environment["ATELIER_DATA_DIR"]?.isEmpty == false
+        var kcOK = false
+        var kcMigrateOK = false
+        if kcIsolated {
+            let service = NativeSecretStore.activeService
+            let saved = NativeSecretStore.keychainSave(service: service, account: "selftest-key", secret: "sk-test-123")
+            let readBack = NativeSecretStore.keychainRead(service: service, account: "selftest-key")
+            let deleted = NativeSecretStore.keychainDelete(service: service, account: "selftest-key")
+            kcOK = saved == errSecSuccess && readBack.secret == "sk-test-123" && deleted == errSecSuccess
+
+            let legacyDir = tmpRoot.appendingPathComponent("legacy-secret-test", isDirectory: true)
+            try? FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+            let account = "selftest-legacy-\(UUID().uuidString.prefix(8))"
+            if let legacyData = try? JSONSerialization.data(withJSONObject: [account: "sk-legacy-777"]) {
+                try? legacyData.write(to: NativeSecretStore.legacyURL(in: legacyDir))
+            }
+            let mig = NativeSecretStore.migrateLegacyFileIfNeeded(dataDirectory: legacyDir)
+            let migratedRead = NativeSecretStore.keychainRead(service: service, account: account).secret
+            let legacyGone = !FileManager.default.fileExists(atPath: NativeSecretStore.legacyURL(in: legacyDir).path)
+            _ = NativeSecretStore.keychainDelete(service: service, account: account)
+            kcMigrateOK = mig.migrated == 1 && mig.failed == 0 && mig.removedLegacy && migratedRead == "sk-legacy-777" && legacyGone
+        }
+        check(kcOK, "API Key 写入 macOS 钥匙串并可读回/删除（隔离命名空间）")
+        check(kcMigrateOK, "旧明文 native-api-keys.json 自动迁移进钥匙串并清理旧文件")
+
+        let advCfg = ChatStreamConfig(
+            provider: fixtureProvider, apiKey: "k", model: "fixture-model", temperature: 0.8, topP: 0.9, maxTokens: nil,
+            stream: false, reasoningMode: nil, reasoningEffort: nil, thinkingBudget: nil,
+            topK: 40, minP: 0.05, frequencyPenalty: 0.3, presencePenalty: 0.2, repetitionPenalty: 1.1, seed: 42, stopSequences: ["END"]
+        )
+        let advBody = ChatEngine.buildOpenAIBody(config: advCfg, messages: fixtureMessages)
+        let advOK = (advBody["top_k"] as? Int) == 40 && (advBody["min_p"] as? Double) == 0.05
+            && (advBody["frequency_penalty"] as? Double) == 0.3 && (advBody["presence_penalty"] as? Double) == 0.2
+            && (advBody["repetition_penalty"] as? Double) == 1.1 && (advBody["seed"] as? Int) == 42
+            && (advBody["stop"] as? [String]) == ["END"] && nonStreamingBody["top_k"] == nil && nonStreamingBody["seed"] == nil
+        check(advOK, "ChatEngine 高级采样参数透传到 OpenAI 请求体（默认值不发送）")
+
+        let mvuOps = (try? MvuEngine.parseOperations(fromAny: [
+            ["op": "replace", "path": "/stat_data/角色/好感度", "value": 10],
+            ["op": "replace", "path": "/stat_data/时间", "value": "黄昏"],
+            ["op": "add", "path": "/stat_data/物品/-", "value": "旧钥匙"]
+        ])) ?? []
+        var mvuNext: [String: Any] = [:]
+        if case .success(let r) = MvuEngine.applyPatches(current: [:], operations: mvuOps) { mvuNext = r.next }
+        let mvuDeltaOps = (try? MvuEngine.parseOperations(fromAny: [["op": "delta", "path": "/stat_data/角色/好感度", "value": -3]])) ?? []
+        var mvuAfter: [String: Any] = [:]
+        if case .success(let r) = MvuEngine.applyPatches(current: mvuNext, operations: mvuDeltaOps) { mvuAfter = r.next }
+        let mvuBadOps = (try? MvuEngine.parseOperations(fromAny: [
+            ["op": "replace", "path": "/stat_data/时间", "value": "不应生效"],
+            ["op": "replace", "path": "/__proto__/x", "value": 2]
+        ])) ?? []
+        var mvuAtomic = false
+        if case .failure = MvuEngine.applyPatches(current: mvuAfter, operations: mvuBadOps) { mvuAtomic = true }
+        if case .failure = MvuEngine.applyPatches(current: mvuAfter, operations: mvuBadOps) {} else {
+            // 若原子失败但状态被修改则视为异常
+            if let t = mvuAfter["时间"] as? String, t == "不应生效" { mvuAtomic = false }
+        }
+        let mvuChar = mvuAfter["角色"] as? [String: Any]
+        let affinity = (mvuChar?["好感度"] as? Int).map(Double.init) ?? (mvuChar?["好感度"] as? Double) ?? -1
+        let items = mvuAfter["物品"] as? [Any]
+        let mvuMsg = "正文<Analysis>变化</Analysis><UpdateVariable><JSONPatch>[{\"op\":\"replace\",\"path\":\"/stat_data/时间\",\"value\":\"夜晚\"}]</JSONPatch></UpdateVariable>"
+        var mvuParseOK = false
+        var mvuAnalysis = ""
+        if case .success(let analysis, let ops) = MvuEngine.parsePatches(inMessage: mvuMsg) {
+            mvuParseOK = ops.count == 1 && MvuEngine.stripBlocks(mvuMsg).trimmingCharacters(in: .whitespacesAndNewlines) == "正文"
+            mvuAnalysis = analysis ?? ""
+        }
+        let mvuInit = MvuEngine.parseInitFromText("<initvar>{\"时间\":\"清晨\",\"角色\":{\"好感度\":5}}</initvar>")
+        let mvuVM = MvuEngine.buildStatusViewModel(statData: mvuAfter, receipts: [])
+        let mvuTimeKept = (mvuAfter["时间"] as? String) == "黄昏"
+        check(affinity == 7 && (items?.count ?? 0) == 1 && mvuAtomic && mvuTimeKept && mvuParseOK && mvuAnalysis == "变化" && mvuInit != nil && !mvuVM.groups.isEmpty, "MVU 引擎：Patch/delta 结算、非法路径原子回滚、标签解析与状态视图")
+
+        let oaResp = "{\"data\":[{\"embedding\":[0.1,0.2],\"index\":0},{\"embedding\":[0.3,0.4],\"index\":1}]}".data(using: .utf8)!
+        let oaVecs = (try? EmbeddingEngine.parseResponse(oaResp, protocolName: "openai")) ?? []
+        let olResp = "{\"embeddings\":[[0.5,0.6,0.7]]}".data(using: .utf8)!
+        let olVecs = (try? EmbeddingEngine.parseResponse(olResp, protocolName: "ollama")) ?? []
+        check(oaVecs.count == 2 && oaVecs[0] == [0.1, 0.2] && olVecs.first == [0.5, 0.6, 0.7], "Embedding API 响应解析（OpenAI /embeddings 与 Ollama /api/embed）")
+        let apiDir = tmpRoot.appendingPathComponent("api-vector-test", isDirectory: true)
+        let apiCfg = EmbeddingConfig(providerId: "p", protocolName: "openai", baseURL: "https://example.com/v1", apiKey: "k", model: "text-embedding-3-small")
+        let apiVecs: [String: [Double]] = ["a": [1.0, 0.0, 0.0], "b": [0.0, 1.0, 0.0]]
+        let apiSaved = try? VectorIndexStore.save(namespace: "news", items: [("a", "灯塔"), ("b", "球赛")], dataDirectory: apiDir, model: apiCfg.modelKey, vectors: apiVecs, dimension: 3)
+        let apiIdx = VectorIndexStore.loadIndex(namespace: "news", dataDirectory: apiDir)
+        let apiHit = VectorIndexStore.search(query: "任意", namespace: "news", dataDirectory: apiDir, topK: 1, queryEmbedding: [0.9, 0.1, 0.0])
+        let apiNoVectorLocalMiss = VectorIndexStore.search(query: "灯塔", namespace: "news", dataDirectory: apiDir, topK: 1)
+        let apiDocRecall = MemoryEngine.recallDocuments(ragDocsFixture, query: "任意", topK: 1, vectorEnabled: true, queryEmbedding: [1.0, 0.0], docEmbeddings: ["r1": [1.0, 0.0], "r2": [0.0, 1.0]])
+        check(apiSaved != nil && apiIdx?.model == apiCfg.modelKey && apiIdx?.dimension == 3 && apiHit.first?.key == "a" && apiNoVectorLocalMiss.isEmpty && apiDocRecall.first?.id == "r1", "真实 Embedding 索引保存/加载/按查询向量检索，维度不匹配回退本地")
+
+        // 0.8.13：.charx 解包
+        func le16(_ v: Int) -> [UInt8] { [UInt8(v & 0xff), UInt8((v >> 8) & 0xff)] }
+        func le32(_ v: UInt32) -> [UInt8] { [UInt8(v & 0xff), UInt8((v >> 8) & 0xff), UInt8((v >> 16) & 0xff), UInt8((v >> 24) & 0xff)] }
+        func makeStoredZip(_ files: [(name: String, data: Data)]) -> Data {
+            var out = Data()
+            var central = Data()
+            for f in files {
+                let name = Array(f.name.utf8)
+                let crc = CharxArchive.crc32(f.data)
+                let size = UInt32(f.data.count)
+                let localOffset = UInt32(out.count)
+                out.append(contentsOf: [0x50, 0x4B, 0x03, 0x04])
+                out.append(contentsOf: le16(20)); out.append(contentsOf: le16(0)); out.append(contentsOf: le16(0))
+                out.append(contentsOf: le16(0)); out.append(contentsOf: le16(0))
+                out.append(contentsOf: le32(crc)); out.append(contentsOf: le32(size)); out.append(contentsOf: le32(size))
+                out.append(contentsOf: le16(name.count)); out.append(contentsOf: le16(0))
+                out.append(contentsOf: name); out.append(f.data)
+
+                central.append(contentsOf: [0x50, 0x4B, 0x01, 0x02])
+                central.append(contentsOf: le16(20)); central.append(contentsOf: le16(20))
+                central.append(contentsOf: le16(0)); central.append(contentsOf: le16(0))
+                central.append(contentsOf: le16(0)); central.append(contentsOf: le16(0))
+                central.append(contentsOf: le32(crc)); central.append(contentsOf: le32(size)); central.append(contentsOf: le32(size))
+                central.append(contentsOf: le16(name.count)); central.append(contentsOf: le16(0)); central.append(contentsOf: le16(0))
+                central.append(contentsOf: le16(0)); central.append(contentsOf: le16(0)); central.append(contentsOf: le32(0))
+                central.append(contentsOf: le32(localOffset))
+                central.append(contentsOf: name)
+            }
+            let cdOffset = UInt32(out.count)
+            out.append(central)
+            out.append(contentsOf: [0x50, 0x4B, 0x05, 0x06])
+            out.append(contentsOf: le16(0)); out.append(contentsOf: le16(0))
+            out.append(contentsOf: le16(files.count)); out.append(contentsOf: le16(files.count))
+            out.append(contentsOf: le32(UInt32(central.count))); out.append(contentsOf: le32(cdOffset))
+            out.append(contentsOf: le16(0))
+            return out
+        }
+        let fakePNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x00])
+        let cardJSON = "{\"spec\":\"chara_card_v3\",\"spec_version\":\"3.0\",\"data\":{\"name\":\"夏洛特\",\"description\":\"灯塔看守人\",\"first_mes\":\"你好\",\"assets\":[{\"type\":\"icon\",\"uri\":\"embeded://assets/icon.png\",\"name\":\"main\",\"ext\":\"png\"}]}}".data(using: .utf8)!
+        let charxData = makeStoredZip([("card.json", cardJSON), ("assets/icon.png", fakePNG)])
+        var charxOK = false
+        var charxDetail = ""
+        do {
+            let pkg = try CharxArchive.extract(charxData)
+            let icon = CharxArchive.resolveAsset(uriOrPath: "embeded://assets/icon.png", in: pkg.assets)
+            let picked = CharxArchive.pickAvatarAndPortrait(package: pkg)
+            let badThrew: Bool
+            do { _ = try CharxArchive.extract(Data([1, 2, 3])); badThrew = false } catch { badThrew = true }
+            let charxName = ((pkg.cardJson["data"] as? [String: Any])?["name"] as? String) ?? (pkg.cardJson["name"] as? String) ?? ""
+            charxOK = charxName == "夏洛特" && icon?.data == fakePNG && picked.avatar?.path == "assets/icon.png" && badThrew
+            charxDetail = "name=\(charxName) icon=\(icon?.path ?? "nil") avatar=\(picked.avatar?.path ?? "nil") badThrew=\(badThrew) assets=\(pkg.assets.map { $0.path })"
+        } catch {
+            charxDetail = "throw: \(error.localizedDescription)"
+        }
+        _ = charxDetail
+        check(charxOK, ".charx（ZIP）解包 card.json / embeded:// 资产与异常包拒绝")
+
+        let qrJSON = "{\"version\":2,\"name\":\"测试集\",\"qrList\":[{\"label\":\"平静\",\"message\":\"/setvar mood 平静 | /echo {{getvar::mood}}\",\"title\":\"设为平静\"},{\"label\":\"续写\",\"message\":\"/continue\"}]}".data(using: .utf8)!
+        let qrParsed = try? QuickReplyItem.parseImport(qrJSON)
+        var qrRound: (name: String, items: [QuickReplyItem])? = nil
+        if let items = qrParsed?.items, let exported = try? QuickReplyItem.exportSet(name: "测试集", items: items) {
+            qrRound = try? QuickReplyItem.parseImport(exported)
+        }
+        check(qrParsed?.items.count == 2 && qrParsed?.name == "测试集" && qrRound?.items.count == 2 && qrRound?.items.first?.message.contains("{{getvar::mood}}") == true, "快捷回复 ST v2 JSON 导入/导出往返")
+
+        let script = "/setvar mood 平静 | /setglobalvar turns 2 | /incvar mood_count | /incvar mood_count 2 | /if {{getvar::mood}} == 平静 { /echo 安静 | /send 我推开门 } /else { /send 错误 }"
+        let sr = StScriptEngine.run(script, context: StScriptContext(userName: "龙飞"))
+        let sr2 = StScriptEngine.run("/sys 保持克制 | /continue", context: StScriptContext())
+        let sr3 = StScriptEngine.run("/echo 第一句 | /echo 管道:{{pipe}}", context: StScriptContext())
+        let srError = StScriptEngine.run("/unknown-command", context: StScriptContext())
+        check(sr.ok && sr.actions == [.send("我推开门")] && sr.chatVariables["mood"] == "平静" && sr.chatVariables["mood_count"] == "3" && sr.globalVariables["turns"] == "2" && sr.output == "安静" && sr2.actions == [.system("保持克制"), .continueGeneration] && sr3.output == "第一句\n管道:第一句" && !srError.ok, "STScript 子集：变量/条件块/管道/宏与 /send /sys /continue 动作")
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1
     }

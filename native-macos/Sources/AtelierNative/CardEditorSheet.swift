@@ -228,7 +228,7 @@ struct CardEditorSheet: View {
 
     private func importCard() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.png, .json]
+        panel.allowedContentTypes = CardImportPanel.contentTypes
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url, let c = store.importCharacterCard(from: url) {

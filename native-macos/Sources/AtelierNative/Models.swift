@@ -244,7 +244,8 @@ struct SessionItem: Identifiable, Hashable {
     var updatedAt: String
     var messages: [ChatMessage]
     var isArchived: Bool
-    let mvuStatData: [String: Any]
+    var mvuStatData: [String: Any]
+    var mvuReceipts: [MvuReceipt] = []
     var modelId: String
     var presetId: String
     var timeline: SessionTimeline?
@@ -395,6 +396,17 @@ struct PresetInfo: Identifiable, Hashable {
     var prompts: [PresetPromptItem]
     var usePresetSampling: Bool
     var contextBudgetRatio: Double
+    /// 酒馆 / 常见 OpenAI 兼容端点的高级采样参数。0 / 默认值表示不向下游发送。
+    var topK: Int = 0
+    var minP: Double = 0
+    var frequencyPenalty: Double = 0
+    var presencePenalty: Double = 0
+    /// 1.0 为中性；非 1.0 才发送（Ollama options.repeat_penalty / 兼容端点 repetition_penalty）。
+    var repetitionPenalty: Double = 1.0
+    /// nil 表示随机种子不固定。
+    var seed: Int? = nil
+    /// 停止词（OpenAI stop / Anthropic stop_sequences / Ollama options.stop）。
+    var stopSequences: [String] = []
 
     init(
         id: String,
@@ -406,7 +418,14 @@ struct PresetInfo: Identifiable, Hashable {
         worldEntries: [LoreEntry],
         prompts: [PresetPromptItem] = [],
         usePresetSampling: Bool = false,
-        contextBudgetRatio: Double = 0.35
+        contextBudgetRatio: Double = 0.35,
+        topK: Int = 0,
+        minP: Double = 0,
+        frequencyPenalty: Double = 0,
+        presencePenalty: Double = 0,
+        repetitionPenalty: Double = 1.0,
+        seed: Int? = nil,
+        stopSequences: [String] = []
     ) {
         self.id = id
         self.name = name
@@ -418,6 +437,24 @@ struct PresetInfo: Identifiable, Hashable {
         self.prompts = prompts
         self.usePresetSampling = usePresetSampling
         self.contextBudgetRatio = contextBudgetRatio
+        self.topK = topK
+        self.minP = minP
+        self.frequencyPenalty = frequencyPenalty
+        self.presencePenalty = presencePenalty
+        self.repetitionPenalty = repetitionPenalty
+        self.seed = seed
+        self.stopSequences = stopSequences
+    }
+}
+
+extension PresetInfo {
+    var effectiveTopK: Int? { topK > 0 ? topK : nil }
+    var effectiveMinP: Double? { minP > 0 ? minP : nil }
+    var effectiveFrequencyPenalty: Double? { abs(frequencyPenalty) > 0.0001 ? frequencyPenalty : nil }
+    var effectivePresencePenalty: Double? { abs(presencePenalty) > 0.0001 ? presencePenalty : nil }
+    var effectiveRepetitionPenalty: Double? { abs(repetitionPenalty - 1.0) > 0.0001 ? repetitionPenalty : nil }
+    var effectiveStopSequences: [String] {
+        stopSequences.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
     }
 }
 

@@ -1,5 +1,15 @@
 import AppKit
 import Foundation
+import UniformTypeIdentifiers
+
+enum CardImportPanel {
+    /// PNG / JSON 角色卡以及 .charx 角色包
+    static var contentTypes: [UTType] {
+        var types: [UTType] = [.png, .json]
+        if let charx = UTType(filenameExtension: "charx") { types.append(charx) }
+        return types
+    }
+}
 
 struct CardAuditIssue: Identifiable, Hashable {
     let id = UUID()
@@ -387,10 +397,15 @@ extension Store {
     func importCharacterCard(from url: URL) -> CharacterCard? {
         do {
             let data = try Data(contentsOf: url)
+            guard data.count <= 32 * 1024 * 1024 else {
+                throw CardToolsError.invalidFile("角色卡文件不能超过 32 MB。")
+            }
             let ext = url.pathExtension.lowercased()
             let img = NSImage(contentsOf: url)
             _ = img
             var card: CharacterCard
+            var charxAvatarData: Data?
+            var charxPortraitData: Data?
             if ext == "png" {
                 card = try CardTools.parsePNGCard(data)
             } else if ext == "json" {
@@ -403,26 +418,45 @@ extension Store {
                 }
                 card = parsed
             } else if ext == "charx" {
-                statusBanner = "暂不支持 .charx 直读；请先在旧版或 SillyTavern 导出为 PNG / JSON 再导入。"
-                return nil
+                let pkg = try CharxArchive.extract(data)
+                let sourceId = "char-\(UUID().uuidString.lowercased().prefix(8))"
+                guard let parsed = CardTools.parseCardDict(pkg.cardJson, fallbackId: sourceId) else {
+                    throw CardToolsError.noCard(".charx 的 card.json 中缺少角色卡字段（name）。")
+                }
+                card = parsed
+                let picked = CharxArchive.pickAvatarAndPortrait(package: pkg)
+                charxAvatarData = picked.avatar?.data
+                charxPortraitData = picked.portrait?.data
             } else {
-                throw CardToolsError.invalidFile("仅支持 PNG / JSON 角色卡文件。")
+                throw CardToolsError.invalidFile("仅支持 PNG / JSON / .charx 角色卡文件。")
             }
             var finalId = card.id
             if characters.contains(where: { $0.id == finalId }) {
                 finalId = "char-\(UUID().uuidString.lowercased().prefix(8))"
             }
-            // 把 PNG 作为头像保存到 media/，便于原生界面展示与再次导出。
-            var avatarURL: URL? = nil
+            // 把封面/头像保存到 media/，便于原生界面展示与再次导出。
+            var avatarURL: URL? = card.avatarURL
+            var portraitURL: URL? = card.portraitURL
+            let mediaDir = dataDirectory.appendingPathComponent("media")
+            try? FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)
             if ext == "png" {
-                let mediaDir = dataDirectory.appendingPathComponent("media")
-                try? FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)
                 let filename = "card-\(finalId).png"
                 let target = mediaDir.appendingPathComponent(filename)
                 if (try? data.write(to: target, options: .atomic)) != nil {
                     avatarURL = target
-                    card = CharacterCard(id: finalId, name: card.name, description: card.description, personality: card.personality, scenario: card.scenario, firstMessage: card.firstMessage, alternateGreetings: card.alternateGreetings, tags: card.tags, avatarURL: avatarURL, portraitURL: nil, loreEntries: card.loreEntries, creatorNotes: card.creatorNotes, systemPrompt: card.systemPrompt, postHistoryInstructions: card.postHistoryInstructions, exampleDialogues: card.exampleDialogues, depthPrompt: card.depthPrompt, depthPromptDepth: card.depthPromptDepth, depthPromptRole: card.depthPromptRole, characterVersion: card.characterVersion, sourceCharacterBookName: card.sourceCharacterBookName)
+                    portraitURL = nil
                 }
+            }
+            if ext == "charx" {
+                if let avatarData = charxAvatarData, let saved = saveCardImageAsset(avatarData, baseName: "card-\(finalId)", mediaDir: mediaDir) {
+                    avatarURL = saved
+                }
+                if let portraitData = charxPortraitData, let saved = saveCardImageAsset(portraitData, baseName: "portrait-\(finalId)", mediaDir: mediaDir) {
+                    portraitURL = saved
+                }
+            }
+            if finalId != card.id || avatarURL != card.avatarURL || portraitURL != card.portraitURL {
+                card = CharacterCard(id: finalId, name: card.name, description: card.description, personality: card.personality, scenario: card.scenario, firstMessage: card.firstMessage, alternateGreetings: card.alternateGreetings, tags: card.tags, avatarURL: avatarURL, portraitURL: portraitURL, loreEntries: card.loreEntries, creatorNotes: card.creatorNotes, systemPrompt: card.systemPrompt, postHistoryInstructions: card.postHistoryInstructions, exampleDialogues: card.exampleDialogues, depthPrompt: card.depthPrompt, depthPromptDepth: card.depthPromptDepth, depthPromptRole: card.depthPromptRole, characterVersion: card.characterVersion, sourceCharacterBookName: card.sourceCharacterBookName)
             }
             guard saveCharacterCard(card) else { return nil }
             reloadKeepingSelection(nil)
@@ -436,6 +470,24 @@ extension Store {
             statusBanner = "导入人物卡失败：\(error.localizedDescription)"
             return nil
         }
+    }
+
+    /// 将 charx 内嵌头像/立绘写入 media/：PNG/JPEG 原样保存，其余格式用 NSImage 转为 PNG。
+private func saveCardImageAsset(_ data: Data, baseName: String, mediaDir: URL) -> URL? {
+        let isPNG = data.count >= 8 && Array(data.prefix(8)) == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        let isJPEG = data.count >= 3 && Array(data.prefix(3)) == [0xFF, 0xD8, 0xFF]
+        if isPNG || isJPEG {
+            let target = mediaDir.appendingPathComponent("\(baseName).\(isPNG ? "png" : "jpg")")
+            if (try? data.write(to: target, options: .atomic)) != nil { return target }
+            return nil
+        }
+        guard let image = NSImage(data: data),
+              let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:]) else { return nil }
+        let target = mediaDir.appendingPathComponent("\(baseName).png")
+        guard (try? png.write(to: target, options: .atomic)) != nil else { return nil }
+        return target
     }
 
     func exportCardJSONToFile(_ card: CharacterCard, to url: URL) -> Bool {

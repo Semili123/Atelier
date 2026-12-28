@@ -103,6 +103,14 @@ struct ChatStreamConfig {
     let reasoningMode: String?
     let reasoningEffort: String?
     let thinkingBudget: Int?
+    // 高级采样参数（默认值表示不发送，保持既有请求体不变）
+    var topK: Int? = nil
+    var minP: Double? = nil
+    var frequencyPenalty: Double? = nil
+    var presencePenalty: Double? = nil
+    var repetitionPenalty: Double? = nil
+    var seed: Int? = nil
+    var stopSequences: [String] = []
 }
 
 enum ChatEngine {
@@ -196,6 +204,15 @@ enum ChatEngine {
         if reasoning == nil {
             body["temperature"] = config.temperature
             body["top_p"] = config.topP
+            // 高级采样参数仅在用户显式设置时发送，避免严格端点在默认状态下拒绝未知字段。
+            if let topK = config.topK, topK > 0 { body["top_k"] = topK }
+            if let minP = config.minP, minP > 0 { body["min_p"] = minP }
+            if let fp = config.frequencyPenalty, fp != 0 { body["frequency_penalty"] = fp }
+            if let pp = config.presencePenalty, pp != 0 { body["presence_penalty"] = pp }
+            if let rp = config.repetitionPenalty, abs(rp - 1.0) > 0.0001 { body["repetition_penalty"] = rp }
+            if let seed = config.seed { body["seed"] = seed }
+            let stops = config.stopSequences.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if !stops.isEmpty { body["stop"] = stops }
         }
         if let maxTokens = config.maxTokens {
             if reasoning == "effort" {
@@ -213,6 +230,14 @@ enum ChatEngine {
             "top_p": config.topP
         ]
         if let maxTokens = config.maxTokens { options["num_predict"] = maxTokens }
+        if let topK = config.topK, topK > 0 { options["top_k"] = topK }
+        if let minP = config.minP, minP > 0 { options["min_p"] = minP }
+        if let fp = config.frequencyPenalty, fp != 0 { options["frequency_penalty"] = fp }
+        if let pp = config.presencePenalty, pp != 0 { options["presence_penalty"] = pp }
+        if let rp = config.repetitionPenalty, abs(rp - 1.0) > 0.0001 { options["repeat_penalty"] = rp }
+        if let seed = config.seed { options["seed"] = seed }
+        let stops = config.stopSequences.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if !stops.isEmpty { options["stop"] = stops }
         var body: [String: Any] = [
             "model": config.model.trimmingCharacters(in: .whitespaces),
             "messages": messages.map { ["role": $0.role, "content": $0.content] },
@@ -242,7 +267,10 @@ enum ChatEngine {
             body["max_tokens"] = config.maxTokens ?? 2048
             body["temperature"] = min(max(config.temperature, 0.0), 1.0)
             body["top_p"] = min(max(config.topP, 0.0), 1.0)
+            if let topK = config.topK, topK > 0 { body["top_k"] = topK }
         }
+        let stops = config.stopSequences.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if !stops.isEmpty { body["stop_sequences"] = stops }
         return body
     }
 

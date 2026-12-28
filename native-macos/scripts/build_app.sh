@@ -32,7 +32,7 @@ if [[ "${SKIP_SELF_TEST:-0}" != "1" ]]; then
   if [[ -f "$REAL_DATA/native-api-keys.json" ]]; then
     cp "$REAL_DATA/native-api-keys.json" "$SELFTEST_DIR/native-api-keys.json"
   fi
-  ATELIER_DATA_DIR="$SELFTEST_DIR" "$BIN_DIR/AtelierNative" --self-test
+  ATELIER_DATA_DIR="$SELFTEST_DIR" ATELIER_KEYCHAIN_SERVICE="com.atelier.native.selftest.$$" "$BIN_DIR/AtelierNative" --self-test
   rm -rf "$SELFTEST_DIR"
   trap - EXIT
 fi

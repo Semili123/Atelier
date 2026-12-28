@@ -176,7 +176,7 @@ struct RootSplitView: View {
 
     private func importCardFromPanel() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.png, .json]
+        panel.allowedContentTypes = CardImportPanel.contentTypes
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url {
@@ -906,6 +906,7 @@ struct ComposerFooter: View {
 
     private func composerBox(_ session: SessionItem) -> some View {
         VStack(spacing: 5) {
+            QuickReplyBarView()
             messageActionBar
 
             VStack(spacing: 0) {
@@ -1209,6 +1210,24 @@ struct ComposerFooter: View {
                 .lmButton(.ghost, size: .mini)
                 .disabled(!store.isLastMessageAssistant)
                 .help("按当前上下文重新生成最后一条角色回复（保留旧版本，可左右切换）")
+
+                Button {
+                    store.continueLastMessage()
+                } label: {
+                    Label("续写", systemImage: "text.append")
+                }
+                .lmButton(.ghost, size: .mini)
+                .disabled(store.lastAssistantMessage == nil || store.currentSession?.isArchived == true)
+                .help("紧接最后一条角色回复继续写完（不重复已写内容）")
+
+                Button {
+                    store.impersonateNext()
+                } label: {
+                    Label("扮演我", systemImage: "person.wave.2")
+                }
+                .lmButton(.ghost, size: .mini)
+                .disabled(store.currentSession == nil || store.currentSession?.isArchived == true)
+                .help("让 AI 以你的身份写出下一条发言（Impersonate）")
 
                 if let last = store.lastAssistantMessage, last.versionCount > 1 {
                     HStack(spacing: 4) {

@@ -10,14 +10,123 @@ struct ExtensionSettingsPane: View {
     @State private var newPrompt = ""
     @State private var newScript = ""
     @State private var importMessage: String = ""
+    @State private var qrLabel = ""
+    @State private var qrMessage = ""
+    @State private var qrImportMessage = ""
 
     var body: some View {
-        SettingsPageScaffold("扩展系统", subtitle: "统一管理 SillyTavern 第三方扩展（manifest.json 目录 / zip 包）与灯下本地 JSON 扩展：按事件注入提示词、改写回复、附带世界书或脚本。") {
+        SettingsPageScaffold("扩展系统", subtitle: "统一管理 SillyTavern 第三方扩展（manifest.json 目录 / zip 包）、酒馆快捷回复 / STScript 按钮栏与灯下本地 JSON 扩展：按事件注入提示词、改写回复、附带世界书或脚本。") {
             importCard
+            quickReplyCard
             listCard
             localCard
         }
         .onDisappear { _ = store.persistLibrary() }
+    }
+
+    // MARK: 快捷回复与 STScript
+
+    private var quickReplyCard: some View {
+        SettingsCard("快捷回复栏与 STScript", subtitle: "兼容 SillyTavern 快捷回复集合 JSON（version 2 / qrList）导入导出；按钮文本可直接发送，也可写 STScript：变量读写/增减、/if 条件块、/send、/sys、/continue、/impersonate、/regenerate、/abort 与 | 管道、{{pipe}} 宏。也可在输入框直接输入 /setvar 等命令执行。", icon: "bolt.bubble.fill") {
+            VStack(alignment: .leading, spacing: 9) {
+                Toggle("在输入框上方显示快捷回复按钮栏", isOn: Binding(
+                    get: { store.quickReplyBarVisible },
+                    set: { store.setQuickReplyBarVisible($0) }
+                ))
+                HStack(spacing: 8) {
+                    Button {
+                        importQuickReplies()
+                    } label: {
+                        Label("导入酒馆快捷回复 JSON…", systemImage: "square.and.arrow.down")
+                    }
+                    .lmButton(.secondary, size: .small)
+                    Button {
+                        exportQuickReplies()
+                    } label: {
+                        Label("导出快捷回复 JSON…", systemImage: "square.and.arrow.up")
+                    }
+                    .lmButton(.secondary, size: .small)
+                    .disabled(store.quickReplies.isEmpty)
+                    Spacer()
+                }
+                if store.quickReplies.isEmpty {
+                    Text("还没有快捷回复。可在下方新增，或导入 SillyTavern 快捷回复集合 JSON。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    VStack(alignment: .leading, spacing: 7) {
+                        ForEach(store.quickReplies) { item in
+                            QuickReplyManageRow(item: item)
+                        }
+                    }
+                }
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("新增快捷回复").font(.caption.bold())
+                    TextField("按钮名称（留空自动取内容开头）", text: $qrLabel)
+                        .textFieldStyle(.plain)
+                        .settingsFieldBackground()
+                    TextField("消息内容或 STScript，例如 /setvar mood 平静 | /send 我推开门…", text: $qrMessage, axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .lineLimit(1...4)
+                        .settingsFieldBackground()
+                    HStack {
+                        Spacer()
+                        Button("添加快捷回复") {
+                            if store.addQuickReply(label: qrLabel, message: qrMessage) {
+                                qrLabel = ""; qrMessage = ""
+                            }
+                        }
+                        .lmButton(.primary, size: .small)
+                        .disabled(qrMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                if !qrImportMessage.isEmpty {
+                    SettingsNotice(text: qrImportMessage, isError: qrImportMessage.contains("失败") || qrImportMessage.contains("无效"))
+                }
+            }
+        }
+    }
+
+    private func importQuickReplies() {
+        let panel = NSOpenPanel()
+        panel.title = "导入 SillyTavern 快捷回复集合"
+        panel.message = "选择快捷回复集合 JSON（包含 qrList 字段，或快捷回复条目数组）"
+        panel.allowedContentTypes = [.json]
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        qrImportMessage = ""
+        do {
+            let data = try Data(contentsOf: url)
+            if let count = store.importQuickReplies(from: data) {
+                qrImportMessage = "已导入 \(count) 个快捷回复按钮。"
+            } else {
+                qrImportMessage = store.statusBanner ?? "导入失败。"
+            }
+        } catch {
+            qrImportMessage = "读取文件失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func exportQuickReplies() {
+        guard let data = store.exportQuickReplies() else {
+            qrImportMessage = store.statusBanner ?? "导出失败。"
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = "导出快捷回复集合"
+        panel.nameFieldStringValue = "atelier-quick-replies.json"
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try data.write(to: url, options: .atomic)
+            qrImportMessage = "已导出 \(store.quickReplies.count) 个快捷回复按钮到 \(url.lastPathComponent)。"
+        } catch {
+            qrImportMessage = "写入文件失败：\(error.localizedDescription)"
+        }
     }
 
     // MARK: 酒馆扩展导入
