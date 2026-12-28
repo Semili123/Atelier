@@ -321,7 +321,10 @@ private struct WorldEngine {
         scanText: String,
         vectorQuery: String,
         vectorEnabled: Bool,
-        tokenBudget: Int
+        tokenBudget: Int,
+        maxEntries: Int = 24,
+        messageCount: Int = 0,
+        generationType: String = "normal"
     ) -> ResolvedWorld {
         var result = ResolvedWorld()
         var pool: [LoreEntry] = []
@@ -336,7 +339,6 @@ private struct WorldEngine {
 
         var matching: [(LoreEntry, Int)] = []
         var checked = Set<String>()
-        var blockedByRecursion = Set<String>()
         var currentScan = scanText
         for pass in 0..<3 {
             var newMatches: [(LoreEntry, Int)] = []
@@ -345,6 +347,14 @@ private struct WorldEngine {
                 if pass > 0 && e.preventRecursion && matching.contains(where: { $0.0.id == e.id }) { continue }
                 let content = e.content.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !content.isEmpty else { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "内容为空")); checked.insert(e.id); continue }
+                if !matchesGeneration(e, generationType: generationType) {
+                    if pass == 0 { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "触发类型不匹配（\(generationType)）")) }
+                    checked.insert(e.id); continue
+                }
+                if e.delay > 0 && messageCount < e.delay {
+                    if pass == 0 { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "延迟触发（需至少 \(e.delay) 条消息）")) }
+                    checked.insert(e.id); continue
+                }
                 if e.position == 7 {
                     result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "outlet 位置（不注入）"))
                     checked.insert(e.id); continue
@@ -411,8 +421,8 @@ private struct WorldEngine {
         }
         var used = 0
         for (entry, _) in selected {
-            if result.selected.count >= 24 {
-                result.skipped.append(LoreSkipDiag(id: entry.id, title: entry.title, reason: "超过最多 24 条上限"))
+            if result.selected.count >= max(1, maxEntries) {
+                result.skipped.append(LoreSkipDiag(id: entry.id, title: entry.title, reason: "超过最多 \(max(1, maxEntries)) 条上限"))
                 continue
             }
             let cost = TokenEstimator.estimate(entry.content)
@@ -431,6 +441,17 @@ private struct WorldEngine {
 
     static func roleName(_ role: Int) -> String {
         switch role { case 1: return "user"; case 2: return "assistant"; default: return "system" }
+    }
+
+    static func matchesGeneration(_ entry: LoreEntry, generationType: String) -> Bool {
+        guard !entry.triggers.isEmpty else { return true }
+        let normalized = generationType.lowercased()
+        let map = ["normal": "0", "continue": "1", "impersonate": "2", "swipe": "3", "regenerate": "4", "quiet": "5"]
+        let needle = map[normalized] ?? normalized
+        return entry.triggers.contains { raw in
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return t == needle || t == normalized
+        }
     }
 
     static func matchesKeys(_ entry: LoreEntry, in text: String) -> Bool {
@@ -489,6 +510,14 @@ enum PromptEngine {
         let ragTopK: Int
         let vectorEnabled: Bool
         let sessionMessages: [ChatMessage]
+        /// 世界书扫描最近 N 条消息。
+        var loreScanDepth: Int = 12
+        /// 世界书 Token 预算占上下文上限的比例。
+        var loreBudgetRatio: Double = 0.25
+        /// 单轮最多注入的世界书条目数。
+        var loreMaxEntries: Int = 24
+        /// normal / continue / impersonate / swipe / regenerate / quiet
+        var generationType: String = "normal"
     }
 
     static func assemble(_ input: Input) -> PromptBuilder.Result {
@@ -498,7 +527,7 @@ enum PromptEngine {
         let totalBudget = max(2048, input.contextLength)
         let budgetRatio = min(0.85, max(0.15, input.contextBudgetRatio))
         let historyBudget = max(512, Int(Double(totalBudget) * budgetRatio))
-        let loreBudget = max(200, min(4000, Int(Double(totalBudget) * 0.25)))
+        let loreBudget = max(200, min(6000, Int(Double(totalBudget) * min(0.6, max(0.05, input.loreBudgetRatio)))))
 
         let cleanHistory = input.history.filter { !$0.excludeFromContext && ($0.role == "user" || $0.role == "assistant") }
         let latest = cleanHistory.last
@@ -532,18 +561,20 @@ enum PromptEngine {
             sections.append(PromptSectionDiag(id: id, name: name, chars: text.count, tokens: TokenEstimator.estimate(text), included: included && !text.isEmpty, detail: detail))
         }
 
-        // 1) 系统提示词：角色卡 system_prompt 可覆盖预设系统提示词
+        // 1) 基础系统提示词：角色卡 system_prompt 覆盖；其次酒馆式 main 提示词块；再次预设系统提示词；最后内置默认。
+        let enabledPrompts = (preset?.prompts ?? []).filter { $0.enabled }
+        let hasCustomPromptFlow = !enabledPrompts.isEmpty
+        let mainPromptRaw = enabledPrompts.first(where: { !$0.isMarker && ["main", "systemprompt"].contains($0.identifier.lowercased()) })?.content.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let presetBase = (preset?.systemPrompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let cardBase = (card?.systemPrompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseRaw = !cardBase.isEmpty ? cardBase : (!presetBase.isEmpty ? presetBase : PromptBuilder.defaultSystemPrompt)
+        let baseRaw = !cardBase.isEmpty ? cardBase : (!mainPromptRaw.isEmpty ? mainPromptRaw : (!presetBase.isEmpty ? presetBase : PromptBuilder.defaultSystemPrompt))
         let basePrompt = expand(baseRaw)
         addSection("base", cardBase.isEmpty ? "系统提示词（预设/默认）" : "系统提示词（角色卡覆盖）", basePrompt)
 
-        // 2) 预设条目（非 marker、启用）
-        var presetParts: [(name: String, text: String)] = []
-        for item in (preset?.prompts ?? []) where !item.marker && item.enabled && !item.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let content = expand(item.content)
-            presetParts.append(("预设条目 · \(item.name)", content))
+        // 2) 预设提示词块（旧式无 prompt 顺序的预设沿用原逻辑：全部非 marker 条目顺序加入系统提示词）
+        var legacyPresetParts: [(name: String, text: String)] = []
+        for item in enabledPrompts where !item.isMarker && !item.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            legacyPresetParts.append(("预设条目 · \(item.name)", expand(item.content)))
         }
 
         // 3) 世界书匹配（角色卡 + 预设 + 会话绑定世界书 + 扩展）
@@ -553,33 +584,54 @@ enum PromptEngine {
         }
         let extensionWorld = input.extensions.filter { $0.enabled }.flatMap { $0.worldEntries }
         let pool = (card?.loreEntries ?? []) + (preset?.worldEntries ?? []) + linked + extensionWorld
-        let scanMessages = Array(cleanHistory.suffix(12))
+        let scanDepth = max(1, input.loreScanDepth)
+        let scanMessages = Array(cleanHistory.suffix(scanDepth))
         let rawScan = scanMessages.map { MessageTextSanitizer.displayText($0.content) }.joined(separator: "\n")
         let scanText = applyPromptRules(rawScan, rules: input.textRules, depth: 0)
-        let world = WorldEngine.resolve(entries: pool, scanText: scanText, vectorQuery: scanText, vectorEnabled: input.vectorEnabled, tokenBudget: loreBudget)
+        let world = WorldEngine.resolve(
+            entries: pool, scanText: scanText, vectorQuery: scanText, vectorEnabled: input.vectorEnabled,
+            tokenBudget: loreBudget, maxEntries: max(1, input.loreMaxEntries),
+            messageCount: cleanHistory.count, generationType: input.generationType
+        )
         let matchedTitles = world.selected.map { $0.title }
 
-        // 位置分组：0 角色前 / 1 角色后 / 2 作者注顶 / 3 作者注底 / 4 深度注入 / 5 示例顶 / 6 示例底
-        func loreText(_ entries: [LoreEntry]) -> String { entries.map { "【\($0.title)】\(expand($0.content))" }.joined(separator: "\n") }
-        let loreBefore = loreText(world.selected.filter { ![4, 5, 6].contains($0.position) }.sorted { ($0.constant ? 0 : 1, $0.order) < ($1.constant ? 0 : 1, $1.order) })
-        let loreExampleTop = loreText(world.selected.filter { $0.position == 5 })
-        let loreExampleBottom = loreText(world.selected.filter { $0.position == 6 })
+        func loreText(_ entries: [LoreEntry]) -> String {
+            entries.map { "【\($0.title)】\(expand($0.content))" }.joined(separator: "\n")
+        }
+        func sortLore(_ entries: [LoreEntry]) -> [LoreEntry] {
+            entries.sorted { a, b in
+                if a.constant != b.constant { return a.constant && !b.constant }
+                if a.order != b.order { return a.order < b.order }
+                return a.title < b.title
+            }
+        }
+        func normPos(_ e: LoreEntry) -> Int { (0...7).contains(e.position) ? e.position : 0 }
+        // 酒馆 position：0 角色前 / 1 角色后 / 2 作者注顶 / 3 作者注底 / 4 深度注入 / 5 示例顶 / 6 示例底 / 7 outlet
+        let loreBeforeChar = loreText(sortLore(world.selected.filter { normPos($0) == 0 }))
+        let loreAfterChar = loreText(sortLore(world.selected.filter { normPos($0) == 1 }))
+        let loreANTop = loreText(sortLore(world.selected.filter { normPos($0) == 2 }))
+        let loreANBottom = loreText(sortLore(world.selected.filter { normPos($0) == 3 }))
+        let loreExampleTop = loreText(sortLore(world.selected.filter { normPos($0) == 5 }))
+        let loreExampleBottom = loreText(sortLore(world.selected.filter { normPos($0) == 6 }))
+        let loreBefore = loreText(sortLore(world.selected.filter { ![4, 5, 6].contains(normPos($0)) }))
 
         // 4) 角色设定
+        let descExpanded = expand(card?.description.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+        let personalityExpanded = expand(card?.personality.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+        let scenarioExpanded = expand(card?.scenario.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
         var cardLines: [String] = []
         if let card {
-            let desc = card.description.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !desc.isEmpty { cardLines.append("角色描述：\(desc)") }
-            if !card.personality.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cardLines.append("性格：\(card.personality)") }
-            if !card.scenario.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cardLines.append("背景场景：\(card.scenario)") }
+            if !card.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cardLines.append("角色描述：\(descExpanded)") }
+            if !card.personality.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cardLines.append("性格：\(personalityExpanded)") }
+            if !card.scenario.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cardLines.append("背景场景：\(scenarioExpanded)") }
         }
-        let cardBlock = cardLines.isEmpty ? "" : "[角色设定]\n" + expand(cardLines.joined(separator: "\n"))
+        let cardBlock = cardLines.isEmpty ? "" : "[角色设定]\n" + cardLines.joined(separator: "\n")
         addSection("card", "角色设定", cardBlock)
 
         // 5) 示例对话
-        var exampleText = card?.exampleDialogues.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !exampleText.isEmpty { exampleText = expand(exampleText) }
-        let exampleBlock = [loreExampleTop, exampleText.isEmpty ? "" : exampleText, loreExampleBottom].filter { !$0.isEmpty }.joined(separator: "\n")
+        let exampleRaw = card?.exampleDialogues.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let exampleExpanded = exampleRaw.isEmpty ? "" : expand(exampleRaw)
+        let exampleBlock = [loreExampleTop, exampleExpanded, loreExampleBottom].filter { !$0.isEmpty }.joined(separator: "\n")
         addSection("examples", "示例对话", exampleBlock)
 
         // 6) 玩家人格
@@ -612,8 +664,26 @@ enum PromptEngine {
         let ragBlock = ragDocs.isEmpty ? "" : "[知识库资料]\n" + ragDocs.map { "【\($0.title)】\(expand($0.content))" }.joined(separator: "\n")
         addSection("rag", "RAG 文档召回", ragBlock, detail: ragDocs.map { $0.title }.joined(separator: "、"))
 
-        // 历史窗口与长程召回：先按预算挑近聊，再从被舍弃的旧消息里召回相关片段
-        let systemPreTokens = sections.reduce(0) { $0 + $1.tokens } + TokenEstimator.estimate(presetParts.map { $0.text }.joined(separator: "\n")) + TokenEstimator.estimate(loreBefore)
+        // 8) 作者注 / 扩展提示词 / 本轮指令
+        let authorRaw = (preset?.authorNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let authorText = authorRaw.isEmpty ? "" : expand(authorRaw)
+        let authorBlock = authorText.isEmpty ? "" : "[作者注]\n" + authorText
+        addSection("author", "作者注", authorBlock)
+
+        let extText = input.extensions.filter { $0.enabled && !$0.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .map { "【扩展：\($0.name)】\n" + expand($0.prompt) }.joined(separator: "\n\n")
+        addSection("extensions", "扩展提示词", extText)
+
+        let extra = expand(input.extraInstruction.trimmingCharacters(in: .whitespacesAndNewlines))
+        let extraBlock = extra.isEmpty ? "" : "[本轮指令]\n" + extra
+        addSection("extra", "本轮指令", extraBlock)
+
+        // 9) 历史窗口与长程召回：先按预算估算固定内容，再挑近聊，最后从被舍弃的旧消息里召回相关片段
+        var presetTokenSource = legacyPresetParts.map { $0.text }.joined(separator: "\n")
+        if hasCustomPromptFlow {
+            presetTokenSource = enabledPrompts.filter { !$0.isMarker }.map { expand($0.content) }.joined(separator: "\n")
+        }
+        let systemPreTokens = sections.reduce(0) { $0 + $1.tokens } + TokenEstimator.estimate(presetTokenSource + "\n" + loreBefore + "\n" + cardBlock)
         let availableHistoryTokens = max(256, historyBudget - systemPreTokens)
 
         var keptReversed: [ChatMessage] = []
@@ -636,54 +706,146 @@ enum PromptEngine {
         let recallBlock = recalledSnippets.isEmpty ? "" : "[更早对话的相关片段]\n" + recalledSnippets.map { "- \(expand($0))" }.joined(separator: "\n")
         addSection("history-recall", "历史原文召回", recallBlock)
 
-        // 8) 作者注（预设 + 角色卡）
-        let authorRaw = (preset?.authorNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let authorText = authorRaw.isEmpty ? "" : "[作者注]\n" + expand(authorRaw)
-        let authorBlock = authorText.isEmpty ? "" : authorText
-        addSection("author", "作者注", authorBlock)
+        // 10) 组装 system 与聊天轮次
+        var systemParts: [String] = []
+        var preHistoryTurns: [ChatTurnMessage] = []
+        var postHistoryTurns: [ChatTurnMessage] = []
+        var depthBlocks: [InjectionBlock] = world.atDepth
 
-        // 9) 扩展提示词
-        let extText = input.extensions.filter { $0.enabled && !$0.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .map { "【扩展：\($0.name)】\n" + expand($0.prompt) }.joined(separator: "\n\n")
-        addSection("extensions", "扩展提示词", extText)
+        if !hasCustomPromptFlow {
+            // 旧式预设：保持既有顺序与文案，保证旧分片/旧测试完全兼容
+            systemParts = [basePrompt]
+            systemParts.append(contentsOf: legacyPresetParts.map { $0.text })
+            if !loreBefore.isEmpty { systemParts.append("[世界书设定]\n" + loreBefore) }
+            if !cardBlock.isEmpty { systemParts.append(cardBlock) }
+            if !exampleBlock.isEmpty { systemParts.append("[示例对话]\n" + exampleBlock) }
+            if !personaBlock.isEmpty { systemParts.append(personaBlock) }
+            if !memoryBlock.isEmpty { systemParts.append(memoryBlock) }
+            if !ragBlock.isEmpty { systemParts.append(ragBlock) }
+            if !recallBlock.isEmpty { systemParts.append(recallBlock) }
+            if !authorBlock.isEmpty { systemParts.append(authorBlock) }
+            if !extText.isEmpty { systemParts.append(extText) }
+            if !extraBlock.isEmpty { systemParts.append(extraBlock) }
+            for (idx, p) in legacyPresetParts.enumerated() {
+                sections.append(PromptSectionDiag(id: "preset-\(idx)", name: p.name, chars: p.text.count, tokens: TokenEstimator.estimate(p.text), included: true, detail: ""))
+            }
+        } else {
+            // 酒馆 / dsh-tavern 风格：按预设提示词块顺序组装，并按 chatHistory 标记切分前后历史。
+            var historySeen = false
+            var baseInserted = false
+            var sawWorldBefore = false
+            var sawWorldAfter = false
+            var sawCard = false
+            var sawExamples = false
+            var sawPersona = false
+            var sawAuthor = false
 
-        // 10) 本轮指令
-        let extra = expand(input.extraInstruction.trimmingCharacters(in: .whitespacesAndNewlines))
-        let extraBlock = extra.isEmpty ? "" : "[本轮指令]\n" + extra
-        addSection("extra", "本轮指令", extraBlock)
+            func pushText(_ text: String) {
+                let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { systemParts.append(t) }
+            }
+            func pushContent(_ text: String, role: String, name: String) {
+                let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !t.isEmpty else { return }
+                let r = role.lowercased()
+                if r == "user" || r == "assistant" {
+                    let turn = ChatTurnMessage(role: r, content: t)
+                    if historySeen { postHistoryTurns.append(turn) } else { preHistoryTurns.append(turn) }
+                } else if historySeen {
+                    postHistoryTurns.append(ChatTurnMessage(role: "system", content: t))
+                } else {
+                    pushText(t)
+                }
+                sections.append(PromptSectionDiag(id: "prompt-\(name)-\(sections.count)", name: "提示词块 · \(name)", chars: t.count, tokens: TokenEstimator.estimate(t), included: true, detail: historySeen ? "历史后" : "历史前"))
+            }
 
-        // 组装 system
-        var systemParts: [String] = [basePrompt]
-        systemParts.append(contentsOf: presetParts.map { $0.text })
-        if !loreBefore.isEmpty { systemParts.append("[世界书设定]\n" + loreBefore) }
-        if !cardBlock.isEmpty { systemParts.append(cardBlock) }
-        if !exampleBlock.isEmpty { systemParts.append("[示例对话]\n" + exampleBlock) }
-        if !personaBlock.isEmpty { systemParts.append(personaBlock) }
-        if !memoryBlock.isEmpty { systemParts.append(memoryBlock) }
-        if !ragBlock.isEmpty { systemParts.append(ragBlock) }
-        if !recallBlock.isEmpty { systemParts.append(recallBlock) }
-        if !authorBlock.isEmpty { systemParts.append(authorBlock) }
-        if !extText.isEmpty { systemParts.append(extText) }
-        if !extraBlock.isEmpty { systemParts.append(extraBlock) }
-        // 预设条目诊断逐条写入
-        for (idx, p) in presetParts.enumerated() {
-            sections.append(PromptSectionDiag(id: "preset-\(idx)", name: p.name, chars: p.text.count, tokens: TokenEstimator.estimate(p.text), included: true, detail: ""))
+            for item in (preset?.prompts ?? []) where item.enabled {
+                let ident = item.identifier.lowercased()
+                if item.isMarker {
+                    switch ident {
+                    case "chathistory", "chat_history":
+                        historySeen = true
+                    case "main", "systemprompt", "system_prompt":
+                        if !baseInserted { pushText(basePrompt); baseInserted = true }
+                    case "worldinfobefore", "world_info_before":
+                        sawWorldBefore = true
+                        pushText(loreBeforeChar.isEmpty ? loreBefore : loreBeforeChar)
+                    case "worldinfoafter", "world_info_after":
+                        sawWorldAfter = true
+                        pushText(loreAfterChar)
+                    case "worldinfodepth", "world_info_depth":
+                        break
+                    case "chardescription", "char_description":
+                        sawCard = true; pushText(descExpanded)
+                    case "charpersonality", "char_personality":
+                        sawCard = true; pushText(personalityExpanded)
+                    case "scenario":
+                        sawCard = true; pushText(scenarioExpanded)
+                    case "personadescription", "persona_description":
+                        sawPersona = true; pushText(personaBlock)
+                    case "dialogueexamples", "dialogue_examples":
+                        sawExamples = true; pushText(exampleBlock)
+                    case "authornote", "author_note", "authornotetop", "author_note_top", "authornotebottom", "author_note_bottom":
+                        sawAuthor = true; pushText(authorBlock)
+                    case "jailbreak":
+                        break
+                    default:
+                        break
+                    }
+                    continue
+                }
+                let expanded = expand(item.content).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !expanded.isEmpty else { continue }
+                if ["main", "systemprompt", "system_prompt"].contains(ident) {
+                    if !baseInserted { pushText(basePrompt); baseInserted = true }
+                    continue
+                }
+                if item.injectionPosition == 1 {
+                    let role = item.role.lowercased() == "user" || item.role.lowercased() == "assistant" ? item.role.lowercased() : "system"
+                    depthBlocks.append(InjectionBlock(content: expanded, depth: max(0, item.injectionDepth), role: role, name: item.name.isEmpty ? "预设块" : item.name))
+                    sections.append(PromptSectionDiag(id: "prompt-\(item.id)", name: "提示词块 · \(item.name)", chars: expanded.count, tokens: TokenEstimator.estimate(expanded), included: true, detail: "深度 \(item.injectionDepth) · \(role)"))
+                    continue
+                }
+                pushContent(expanded, role: item.role, name: item.name.isEmpty ? "未命名" : item.name)
+            }
+            if !baseInserted { systemParts.insert(basePrompt, at: 0) }
+
+            // 未被提示词块标记覆盖的内置内容仍然补齐，避免自定义预设意外丢失角色卡/世界书/记忆。
+            if !sawWorldBefore && !sawWorldAfter && !loreBefore.isEmpty { pushText("[世界书设定]\n" + loreBefore) }
+            else {
+                // 预设只含 worldInfoBefore 或 worldInfoAfter 其中一侧标记时，补齐另一侧与作者注位置，避免静默丢失词条。
+                if !sawWorldBefore && !loreBeforeChar.isEmpty { pushText(loreBeforeChar) }
+                if !sawWorldAfter && !loreAfterChar.isEmpty { pushText(loreAfterChar) }
+                if !loreANTop.isEmpty { pushText(loreANTop) }
+                if !loreANBottom.isEmpty { pushText(loreANBottom) }
+            }
+            if !sawCard && !cardBlock.isEmpty { pushText(cardBlock) }
+            if !sawExamples && !exampleBlock.isEmpty { pushText("[示例对话]\n" + exampleBlock) }
+            if !sawPersona && !personaBlock.isEmpty { pushText(personaBlock) }
+            if !memoryBlock.isEmpty { pushText(memoryBlock) }
+            if !ragBlock.isEmpty { pushText(ragBlock) }
+            if !recallBlock.isEmpty { pushText(recallBlock) }
+            if !sawAuthor && !authorBlock.isEmpty { pushText(authorBlock) }
+            if !extText.isEmpty { pushText(extText) }
+            if !extraBlock.isEmpty { pushText(extraBlock) }
         }
-        addSection("lore", "世界书设定", loreBefore, detail: matchedTitles.isEmpty ? "无命中" : "命中 \(matchedTitles.count) 条：\(matchedTitles.joined(separator: "、"))")
 
+        addSection("lore", "世界书设定", loreBefore, detail: matchedTitles.isEmpty ? "无命中" : "命中 \(matchedTitles.count) 条：\(matchedTitles.joined(separator: "、"))")
         let system = systemParts.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: "\n\n")
 
         // 聊天轮次
         var chatTurns: [ChatTurnMessage] = []
+        chatTurns.append(contentsOf: preHistoryTurns)
         for msg in keptMessages {
             let content = applyPromptRules(MessageTextSanitizer.displayText(msg.content), rules: input.textRules, depth: 0)
             guard !content.isEmpty else { continue }
             let display = msg.speakerName.isEmpty ? content : "【\(msg.speakerName)】\(content)"
             chatTurns.append(ChatTurnMessage(role: msg.role.lowercased(), content: display))
         }
+        chatTurns.append(contentsOf: postHistoryTurns)
 
-        // 深度注入：世界书 position=4、角色卡 depth prompt、postHistoryInstructions
-        var injections: [InjectionBlock] = world.atDepth
+        // 深度注入：世界书 position=4、预设 injection_position=1、角色卡 depth prompt、postHistoryInstructions
+        var injections: [InjectionBlock] = depthBlocks
         let cardDepth = card?.depthPrompt.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !cardDepth.isEmpty {
             injections.append(InjectionBlock(content: expand(cardDepth), depth: max(0, card?.depthPromptDepth ?? 4), role: WorldEngine.roleName(card?.depthPromptRole ?? 0), name: "角色卡深度提示"))

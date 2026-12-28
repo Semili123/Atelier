@@ -130,20 +130,20 @@ struct LamplitAmbientBackground: View {
 /// 全应用共用的动效曲线。交互反馈用短弹簧（按下 0.22s），面板/页签用中等弹簧（0.34s），
 /// 布局大变化用柔和弹簧（0.44s），所有自定义反馈都尊重「减弱动态效果」。
 enum Motion {
-    /// 按压/松开的弹性反馈
-    static let press = Animation.spring(response: 0.22, dampingFraction: 0.70)
-    /// 悬停过渡：快而稳，不抖动
-    static let hover = Animation.spring(response: 0.26, dampingFraction: 0.86)
-    /// 页签、折叠、气泡切换
-    static let snappy = Animation.spring(response: 0.34, dampingFraction: 0.82)
-    /// 侧栏/右栏等面板显隐
-    static let panel = Animation.spring(response: 0.44, dampingFraction: 0.86)
-    /// 提示条、内容淡入
-    static let gentle = Animation.spring(response: 0.58, dampingFraction: 0.88)
-    /// 需要一点俏皮感的小元素
-    static let bouncy = Animation.spring(response: 0.46, dampingFraction: 0.66)
-    /// 轻量淡入淡出
-    static let fade = Animation.easeOut(duration: 0.16)
+    /// 按压/松开的弹性反馈：短促、跟手。
+    static let press = Animation.spring(response: 0.15, dampingFraction: 0.80)
+    /// 悬停过渡：几乎即时，不产生拖尾。
+    static let hover = Animation.spring(response: 0.13, dampingFraction: 0.90)
+    /// 页签、折叠、气泡切换。
+    static let snappy = Animation.spring(response: 0.20, dampingFraction: 0.86)
+    /// 侧栏/右栏等面板显隐。
+    static let panel = Animation.spring(response: 0.24, dampingFraction: 0.90)
+    /// 提示条、内容淡入。
+    static let gentle = Animation.spring(response: 0.28, dampingFraction: 0.90)
+    /// 需要一点俏皮感的小元素。
+    static let bouncy = Animation.spring(response: 0.26, dampingFraction: 0.78)
+    /// 轻量淡入淡出。
+    static let fade = Animation.easeOut(duration: 0.10)
 
     @MainActor
     static var systemReduceMotion: Bool {

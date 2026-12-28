@@ -103,7 +103,7 @@ struct AtelierNativeApp: App {
                 .environmentObject(store)
                 .tint(Brand.accent)
         }
-        .defaultSize(width: 940, height: 720)
+        .defaultSize(width: 1120, height: 760)
     }
 
     private func previewExternalCard() {

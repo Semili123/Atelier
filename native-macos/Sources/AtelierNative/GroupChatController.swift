@@ -146,7 +146,8 @@ extension Store {
             sessionMacroVariables: session.macroVariables, globalMacroVariables: globalMacroVariables,
             extensions: extensions, textRules: textRules, model: currentModelForSession,
             contextBudgetRatio: max(0.5, contextBudgetRatio), ragTopK: ragTopK,
-            vectorEnabled: vectorSearchEnabled, sessionMessages: history
+            vectorEnabled: vectorSearchEnabled, sessionMessages: history,
+            loreScanDepth: loreScanDepth, loreBudgetRatio: loreBudgetRatio, loreMaxEntries: loreMaxEntries
         ))
     }
 

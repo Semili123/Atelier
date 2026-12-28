@@ -1,4 +1,5 @@
 import AVFoundation
+import AppKit
 import Foundation
 import JavaScriptCore
 
@@ -176,38 +177,21 @@ enum TTSEngineError: LocalizedError {
     case invalidInput(String)
     case http(status: Int, body: String)
     case server(String)
+    case modelUnavailable(String)
 
     var errorDescription: String? {
         switch self {
-        case .invalidURL(let raw): return "TTS 接口地址无效：\(raw)"
+        case .invalidURL(let raw): return "本地推理地址无效：\(raw)"
         case .invalidInput(let m): return m
-        case .http(let status, let body): return "TTS 返回 HTTP \(status)\(body.isEmpty ? "" : "：\(String(body.prefix(220)))")"
+        case .http(let status, let body): return "本地 TTS 返回 HTTP \(status)\(body.isEmpty ? "" : "：\(String(body.prefix(220)))")"
         case .server(let m): return m
+        case .modelUnavailable(let m): return m
         }
     }
 }
 
+/// 本地 TTS：macOS 系统语音 + 导入的本地模型（Piper ONNX / GPT-SoVITS / 本地 OpenAI 兼容）。
 enum TTSEngine {
-    static let voices = ["alloy", "echo", "fable", "onyx", "nova", "shimmer"]
-    static let formats = ["mp3", "wav", "opus", "aac", "flac"]
-
-    static func endpointURL(baseURL: String) throws -> URL {
-        var trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        while trimmed.hasSuffix("/") { trimmed.removeLast() }
-        for suffix in ["/chat/completions", "/completions", "/audio/speech"] {
-            if trimmed.lowercased().hasSuffix(suffix) {
-                trimmed = String(trimmed.dropLast(suffix.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            }
-        }
-        guard var comps = URLComponents(string: trimmed), let scheme = comps.scheme?.lowercased(), scheme == "http" || scheme == "https", let host = comps.host, !host.isEmpty else {
-            throw TTSEngineError.invalidURL(baseURL)
-        }
-        trimmed += "/audio/speech"
-        comps = URLComponents(string: trimmed) ?? comps
-        guard let url = comps.url else { throw TTSEngineError.invalidURL(baseURL) }
-        return url
-    }
-
     static func splitSegments(_ text: String, maxChars: Int = 380) -> [String] {
         let cleaned = MessageTextSanitizer.displayText(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return [] }
@@ -227,101 +211,435 @@ enum TTSEngine {
         return segments
     }
 
-    static func synthesize(provider: ProviderConfig, apiKey: String, model: String, voice: String, speed: Double, format: String, text: String) async throws -> Data {
+    static func systemVoices() -> [AVSpeechSynthesisVoice] {
+        AVSpeechSynthesisVoice.speechVoices().sorted { a, b in
+            let aZh = a.language.lowercased().hasPrefix("zh")
+            let bZh = b.language.lowercased().hasPrefix("zh")
+            if aZh != bZh { return aZh && !bZh }
+            if a.language != b.language { return a.language < b.language }
+            return a.name < b.name
+        }
+    }
+
+    private static func resolve(_ raw: String, base: URL) -> String {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return "" }
+        if t.hasPrefix("/") { return t }
+        if t.hasPrefix("~") { return (t as NSString).expandingTildeInPath }
+        return base.appendingPathComponent(t).standardizedFileURL.path
+    }
+
+    private static func normalizedKind(_ raw: String) -> String? {
+        let k = raw.lowercased()
+        if k.isEmpty { return nil }
+        if k.contains("piper") { return "piper" }
+        if k.contains("sovits") || k.contains("gpt-sovits") || k.contains("gpt_sovits") || k.contains("sovits4") { return "gpt-sovits" }
+        if k.contains("openai") || k.contains("kokoro") || k.contains("local-api") || k.contains("http") { return "openai-local" }
+        return nil
+    }
+
+    private static func manifestModel(dict: [String: Any], base: URL, fallbackName: String) -> LocalTTSModel? {
+        let engineRaw = JSONField.string(dict["engine"]).isEmpty ? JSONField.string(dict["kind"]) : JSONField.string(dict["engine"])
+        let kind = normalizedKind(engineRaw)
+            ?? (dict["model_path"] != nil || dict["modelPath"] != nil ? "piper" : nil)
+            ?? (dict["endpoint"] != nil || dict["base_url"] != nil || dict["api_url"] != nil ? "openai-local" : nil)
+            ?? (dict["ref_audio_path"] != nil || dict["reference_audio"] != nil || dict["referenceAudio"] != nil ? "gpt-sovits" : nil)
+        guard let kind else { return nil }
+        let name = JSONField.string(dict["name"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawModelPath = JSONField.string(dict["modelPath"]).isEmpty ? JSONField.string(dict["model_path"]) : JSONField.string(dict["modelPath"])
+        let modelPath = kind == "openai-local" && rawModelPath.hasPrefix("http") ? "" : resolve(rawModelPath, base: base)
+        let modelName = JSONField.string(dict["model"]).isEmpty ? JSONField.string(dict["modelName"]) : JSONField.string(dict["model"])
+        var endpoint = JSONField.string(dict["endpoint"])
+        if endpoint.isEmpty { endpoint = JSONField.string(dict["base_url"]) }
+        if endpoint.isEmpty { endpoint = JSONField.string(dict["api_url"]) }
+        if endpoint.isEmpty { endpoint = kind == "gpt-sovits" ? "http://127.0.0.1:9880" : (kind == "openai-local" ? "http://127.0.0.1:8880/v1" : "") }
+        let refRaw = JSONField.string(dict["referenceAudio"]).isEmpty ? JSONField.string(dict["ref_audio_path"]) : JSONField.string(dict["referenceAudio"])
+        if refRaw.isEmpty { _ = JSONField.string(dict["reference_audio"]) }
+        let refAudio = resolve(JSONField.string(dict["referenceAudio"]).isEmpty ? (JSONField.string(dict["ref_audio_path"]).isEmpty ? JSONField.string(dict["reference_audio"]) : JSONField.string(dict["ref_audio_path"])) : JSONField.string(dict["referenceAudio"]), base: base)
+        let refText = JSONField.string(dict["referenceText"]).isEmpty ? (JSONField.string(dict["prompt_text"]).isEmpty ? JSONField.string(dict["reference_text"]) : JSONField.string(dict["prompt_text"])) : JSONField.string(dict["referenceText"])
+        return LocalTTSModel(
+            name: name.isEmpty ? fallbackName : name,
+            kind: kind,
+            modelPath: modelPath,
+            modelName: modelName,
+            executablePath: resolve(JSONField.string(dict["executablePath"]).isEmpty ? JSONField.string(dict["executable"]) : JSONField.string(dict["executablePath"]), base: base),
+            endpoint: endpoint,
+            voice: JSONField.string(dict["voice"]),
+            referenceAudio: refAudio,
+            referenceText: refText,
+            promptLang: JSONField.string(dict["promptLang"]).isEmpty ? (JSONField.string(dict["prompt_lang"]).isEmpty ? "zh" : JSONField.string(dict["prompt_lang"])) : JSONField.string(dict["promptLang"]),
+            notes: JSONField.string(dict["notes"])
+        )
+    }
+
+    /// 从模型文件、模型目录或 manifest JSON 自动识别并生成可导入的本地 TTS 模型。
+    static func detectModel(at url: URL) -> LocalTTSModel? {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return nil }
+        let base = isDir.boolValue ? url : url.deletingLastPathComponent()
+        let folderName = base.lastPathComponent
+
+        if !isDir.boolValue {
+            let ext = url.pathExtension.lowercased()
+            if ext == "json" {
+                guard let data = try? Data(contentsOf: url),
+                      let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+                return manifestModel(dict: dict, base: base, fallbackName: folderName)
+            }
+            if ext == "onnx" {
+                let exe = executableCandidate(in: base)
+                return LocalTTSModel(name: folderName, kind: "piper", modelPath: url.path, executablePath: exe)
+            }
+            return nil
+        }
+
+        // 1) manifest 文件优先
+        let fileNames = (try? fm.contentsOfDirectory(atPath: url.path)) ?? []
+        for manifestName in ["tts-model.json", "model.json", "tts.json"] {
+            if fileNames.contains(manifestName), let data = try? Data(contentsOf: url.appendingPathComponent(manifestName)),
+               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let m = manifestModel(dict: dict, base: url, fallbackName: folderName) {
+                return m
+            }
+        }
+        if fileNames.contains("config.json"), let data = try? Data(contentsOf: url.appendingPathComponent("config.json")),
+           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let m = manifestModel(dict: dict, base: url, fallbackName: folderName) {
+            return m
+        }
+
+        // 2) Piper ONNX
+        if let onnx = fileNames.first(where: { $0.lowercased().hasSuffix(".onnx") && !$0.hasPrefix(".") && fm.fileExists(atPath: url.appendingPathComponent($0 + ".json").path) })
+            ?? fileNames.first(where: { $0.lowercased().hasSuffix(".onnx") && !$0.hasPrefix(".") }) {
+            let modelURL = url.appendingPathComponent(onnx)
+            return LocalTTSModel(name: folderName, kind: "piper", modelPath: modelURL.path, executablePath: executableCandidate(in: url))
+        }
+
+        // 3) GPT-SoVITS 权重 + 参考音频
+        if let ckpt = fileNames.first(where: { let e = URL(fileURLWithPath: $0).pathExtension.lowercased(); return (e == "ckpt" || e == "pth") && !$0.hasPrefix(".") }) {
+            let audioExts: Set<String> = ["wav", "mp3", "m4a", "flac", "ogg"]
+            let refAudio = fileNames.first(where: { audioExts.contains(URL(fileURLWithPath: $0).pathExtension.lowercased()) }).map { url.appendingPathComponent($0).path } ?? ""
+            var refText = ""
+            for txt in ["reference.txt", "prompt.txt", "ref.txt"] {
+                if let t = try? String(contentsOf: url.appendingPathComponent(txt), encoding: .utf8) {
+                    refText = t.trimmingCharacters(in: .whitespacesAndNewlines); break
+                }
+            }
+            return LocalTTSModel(
+                name: folderName, kind: "gpt-sovits",
+                modelPath: url.appendingPathComponent(ckpt).path,
+                endpoint: "http://127.0.0.1:9880",
+                referenceAudio: refAudio, referenceText: refText, promptLang: "zh",
+                notes: "导入 GPT-SoVITS 权重；需启动本地 GPT-SoVITS API（v2 /tts），参考音频与文本可在下方调整。"
+            )
+        }
+        return nil
+    }
+
+    private static func executableCandidate(in folder: URL) -> String {
+        let fm = FileManager.default
+        for rel in ["piper", "bin/piper", "piper/piper", "piper-tts"] {
+            let p = folder.appendingPathComponent(rel).path
+            if fm.isExecutableFile(atPath: p) { return p }
+        }
+        for p in ["/opt/homebrew/bin/piper", "/usr/local/bin/piper", "/opt/homebrew/bin/piper-tts", "/usr/local/bin/piper-tts"] {
+            if fm.isExecutableFile(atPath: p) { return p }
+        }
+        return ""
+    }
+
+    static func piperExecutable(for model: LocalTTSModel) -> String? {
+        let fm = FileManager.default
+        if !model.executablePath.isEmpty && fm.isExecutableFile(atPath: model.executablePath) { return model.executablePath }
+        if !model.modelPath.isEmpty {
+            let folder = URL(fileURLWithPath: model.modelPath).deletingLastPathComponent()
+            let found = executableCandidate(in: folder)
+            if !found.isEmpty { return found }
+        }
+        return nil
+    }
+
+    // MARK: - 本地推理
+
+    static func synthesizeLocal(model: LocalTTSModel, speed: Double, text: String) async throws -> Data {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { throw TTSEngineError.invalidInput("朗读文本为空。") }
         guard t.count <= 4096 else { throw TTSEngineError.invalidInput("单段朗读文本超过 4096 字上限。") }
-        let url = try endpointURL(baseURL: provider.baseURL)
+        switch model.kind.lowercased() {
+        case "piper": return try await synthesizePiper(model: model, speed: speed, text: t)
+        case "gpt-sovits": return try await synthesizeGptSoVITS(model: model, speed: speed, text: t)
+        case "openai-local": return try await synthesizeOpenAICompatible(model: model, speed: speed, text: t)
+        default: throw TTSEngineError.modelUnavailable("暂不支持的本地 TTS 模型类型：\(model.kind)")
+        }
+    }
+
+    private static func synthesizePiper(model: LocalTTSModel, speed: Double, text: String) async throws -> Data {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: model.modelPath) else { throw TTSEngineError.modelUnavailable("找不到 Piper 模型文件：\(model.modelPath)") }
+        guard let exe = piperExecutable(for: model) else {
+            throw TTSEngineError.modelUnavailable("未找到 piper 可执行文件。请把 piper 放入模型目录，或在模型设置里填写可执行文件路径。")
+        }
+        let outURL = fm.temporaryDirectory.appendingPathComponent("fablewick-piper-\(UUID().uuidString).wav")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: exe)
+        var args = ["--model", model.modelPath, "--output_file", outURL.path]
+        if abs(speed - 1.0) > 0.01 { args += ["--length_scale", String(format: "%.3f", 1.0 / max(0.25, min(3.0, speed)))] }
+        process.arguments = args
+        let stdin = Pipe(); let stderr = Pipe(); let stdout = Pipe()
+        process.standardInput = stdin; process.standardError = stderr; process.standardOutput = stdout
+        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+            process.terminationHandler = { proc in
+                let errData = stderr.fileHandleForReading.readDataToEndOfFile()
+                _ = stdout.fileHandleForReading.readDataToEndOfFile()
+                defer { try? fm.removeItem(at: outURL) }
+                guard proc.terminationStatus == 0 else {
+                    let msg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    cont.resume(throwing: TTSEngineError.server("Piper 合成失败（退出码 \(proc.terminationStatus)）：\(msg.isEmpty ? "未知错误" : String(msg.prefix(240)))"))
+                    return
+                }
+                guard let data = try? Data(contentsOf: outURL), !data.isEmpty else {
+                    cont.resume(throwing: TTSEngineError.server("Piper 没有生成音频文件。"))
+                    return
+                }
+                cont.resume(returning: data)
+            }
+            do {
+                try process.run()
+                if let data = (text + "\n").data(using: .utf8) {
+                    stdin.fileHandleForWriting.write(data)
+                }
+                try? stdin.fileHandleForWriting.close()
+            } catch {
+                try? fm.removeItem(at: outURL)
+                cont.resume(throwing: TTSEngineError.server("无法启动 Piper：\(error.localizedDescription)"))
+            }
+        }
+    }
+
+    private static func trimmedBase(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasSuffix("/") { s.removeLast() }
+        return s
+    }
+
+    private static func synthesizeGptSoVITS(model: LocalTTSModel, speed: Double, text: String) async throws -> Data {
+        let base = trimmedBase(model.endpoint.isEmpty ? "http://127.0.0.1:9880" : model.endpoint)
+        let urlString = base.lowercased().hasSuffix("/tts") ? base : base + "/tts"
+        guard let url = URL(string: urlString), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            throw TTSEngineError.invalidURL(urlString)
+        }
+        guard !model.referenceAudio.isEmpty else { throw TTSEngineError.modelUnavailable("GPT-SoVITS 本地模型需要填写参考音频路径。") }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 120
+        req.timeoutInterval = 180
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         let body: [String: Any] = [
-            "model": model.isEmpty ? "tts-1" : model,
-            "input": t,
-            "voice": voice.isEmpty ? "alloy" : voice,
-            "speed": max(0.25, min(4.0, speed)),
-            "response_format": format.isEmpty ? "mp3" : format
+            "text": text,
+            "text_lang": model.promptLang.isEmpty ? "zh" : model.promptLang,
+            "ref_audio_path": model.referenceAudio,
+            "prompt_text": model.referenceText,
+            "prompt_lang": model.promptLang.isEmpty ? "zh" : model.promptLang,
+            "text_split_method": "cut5",
+            "media_type": "wav",
+            "streaming_mode": false,
+            "speed_factor": max(0.5, min(2.0, speed))
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return try await performLocalTTS(req: req)
+    }
+
+    private static func synthesizeOpenAICompatible(model: LocalTTSModel, speed: Double, text: String) async throws -> Data {
+        var base = trimmedBase(model.endpoint.isEmpty ? "http://127.0.0.1:8880/v1" : model.endpoint)
+        let lower = base.lowercased()
+        for suffix in ["/chat/completions", "/completions"] where lower.hasSuffix(suffix) {
+            base = String(base.dropLast(suffix.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }
+        let urlString = base.lowercased().hasSuffix("/audio/speech") ? base : base + "/audio/speech"
+        guard let url = URL(string: urlString), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            throw TTSEngineError.invalidURL(urlString)
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 180
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "model": model.modelName.isEmpty ? "tts-1" : model.modelName,
+            "input": text,
+            "voice": model.voice.isEmpty ? "alloy" : model.voice,
+            "speed": max(0.25, min(4.0, speed)),
+            "response_format": "wav"
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return try await performLocalTTS(req: req)
+    }
+
+    private static func performLocalTTS(req: URLRequest) async throws -> Data {
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await URLSession.shared.data(for: req)
         } catch {
             if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }
-            throw TTSEngineError.server("TTS 请求失败：\(error.localizedDescription)")
+            throw TTSEngineError.server("本地 TTS 推理连接失败：\(error.localizedDescription)")
         }
-        guard let http = response as? HTTPURLResponse else { throw TTSEngineError.server("TTS 没有返回 HTTP 响应") }
+        guard let http = response as? HTTPURLResponse else { throw TTSEngineError.server("本地 TTS 没有返回 HTTP 响应") }
         guard (200..<300).contains(http.statusCode) else {
             throw TTSEngineError.http(status: http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
         }
-        guard !data.isEmpty else { throw TTSEngineError.server("TTS 返回空音频") }
+        guard !data.isEmpty else { throw TTSEngineError.server("本地 TTS 返回空音频") }
         return data
     }
 }
 
-final class TTSPlayerBox {
+final class TTSPlayerBox: NSObject, AVSpeechSynthesizerDelegate {
     static let shared = TTSPlayerBox()
     var player: AVAudioPlayer?
     var task: Task<Void, Never>?
+    var synthesizer: AVSpeechSynthesizer?
+    var onFinish: (() -> Void)?
+    var utteranceTotal = 0
+    var utteranceDone = 0
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.synthesizer === synthesizer else { return }
+            self.utteranceDone += 1
+            if self.utteranceDone >= self.utteranceTotal {
+                let cb = self.onFinish
+                self.onFinish = nil
+                cb?()
+            }
+        }
+    }
 }
 
 extension Store {
-    func stopSpeaking() {
+    func stopSpeaking(announce: Bool = true) {
         TTSPlayerBox.shared.task?.cancel()
         TTSPlayerBox.shared.task = nil
+        TTSPlayerBox.shared.synthesizer?.stopSpeaking(at: .immediate)
+        TTSPlayerBox.shared.synthesizer = nil
+        TTSPlayerBox.shared.onFinish = nil
+        TTSPlayerBox.shared.utteranceTotal = 0
+        TTSPlayerBox.shared.utteranceDone = 0
         TTSPlayerBox.shared.player?.stop()
         TTSPlayerBox.shared.player = nil
         isSpeaking = false
-        ttsNotice = "已停止朗读。"
+        if announce { ttsNotice = "已停止朗读。" }
     }
 
     private func ttsDirectories() -> (audio: URL, speech: URL) {
         (dataDirectory.appendingPathComponent("tts"), dataDirectory.appendingPathComponent("tts-speech"))
     }
 
-    /// 朗读一段文本（分段请求并顺序播放）；支持角色音色映射按角色名传 voice。
+    // MARK: 本地模型库
+
+    @discardableResult
+    func importLocalTTSModel(from url: URL) -> LocalTTSModel? {
+        guard let detected = TTSEngine.detectModel(at: url) else {
+            ttsNotice = "无法识别该文件或目录。支持 Piper 模型目录（.onnx + .onnx.json）、GPT-SoVITS 模型目录、或含 engine/endpoint 的 tts-model.json。"
+            return nil
+        }
+        if let idx = ttsLocalModels.firstIndex(where: { $0.kind == detected.kind && $0.modelPath == detected.modelPath && !detected.modelPath.isEmpty }) {
+            var merged = detected
+            merged = LocalTTSModel(
+                id: ttsLocalModels[idx].id, name: detected.name, kind: detected.kind, modelPath: detected.modelPath,
+                modelName: detected.modelName, executablePath: detected.executablePath.isEmpty ? ttsLocalModels[idx].executablePath : detected.executablePath,
+                endpoint: detected.endpoint, voice: detected.voice, referenceAudio: detected.referenceAudio.isEmpty ? ttsLocalModels[idx].referenceAudio : detected.referenceAudio,
+                referenceText: detected.referenceText, promptLang: detected.promptLang, notes: detected.notes, importedAt: detected.importedAt
+            )
+            ttsLocalModels[idx] = merged
+            ttsSelectedModelId = merged.id
+        } else {
+            ttsLocalModels.append(detected)
+            ttsSelectedModelId = detected.id
+        }
+        ttsEngineKind = "localModel"
+        _ = persistMetaSettings()
+        ttsNotice = "已导入本地 TTS 模型：\(detected.name)（\(detected.kindLabel)）。"
+        return detected
+    }
+
+    func updateLocalTTSModel(_ model: LocalTTSModel) {
+        guard let idx = ttsLocalModels.firstIndex(where: { $0.id == model.id }) else { return }
+        ttsLocalModels[idx] = model
+        _ = persistMetaSettings()
+    }
+
+    func removeLocalTTSModel(_ id: String) {
+        ttsLocalModels.removeAll { $0.id == id }
+        if ttsSelectedModelId == id { ttsSelectedModelId = ttsLocalModels.first?.id ?? "" }
+        if ttsLocalModels.isEmpty && ttsEngineKind == "localModel" { ttsEngineKind = "system" }
+        _ = persistMetaSettings()
+    }
+
+    var selectedLocalTTSModel: LocalTTSModel? {
+        ttsLocalModels.first(where: { $0.id == ttsSelectedModelId }) ?? ttsLocalModels.first
+    }
+
+    /// 朗读一段文本（分段合成并顺序播放）。系统语音与导入的本地模型都完全离线。
     func speakText(_ rawText: String, characterName: String = "", voice overrideVoice: String? = nil) {
         let segments = TTSEngine.splitSegments(rawText)
         guard !segments.isEmpty else { ttsNotice = "没有可朗读的文本。"; return }
-        stopSpeaking()
-        let model = currentModelForSession
-        guard let provider = providerForModel(model) else { ttsNotice = "没有可用 API 通道。"; return }
-        let key = resolveAPIKey(for: provider)
-        if provider.protocolName.lowercased() != "ollama" && key.isEmpty && !isLocalBaseURL(provider.baseURL) {
-            ttsNotice = "当前通道缺少 API Key，无法调用 TTS。"; return
-        }
-        let voice = overrideVoice ?? ttsVoice
-        let fmt = ttsFormat.isEmpty ? "mp3" : ttsFormat
-        let speed = ttsSpeed
-        let speechModel = ttsModel
-        let dirs = ttsDirectories()
-        isSpeaking = true
-        ttsNotice = "正在合成语音（\(segments.count) 段）…"
-        TTSPlayerBox.shared.task = Task { [weak self] in
-            do {
-                var urls: [URL] = []
-                try FileManager.default.createDirectory(at: dirs.speech, withIntermediateDirectories: true)
-                for (idx, seg) in segments.enumerated() {
-                    try Task.checkCancellation()
-                    let data = try await TTSEngine.synthesize(provider: provider, apiKey: key, model: speechModel, voice: voice, speed: speed, format: fmt, text: seg)
-                    let url = dirs.speech.appendingPathComponent("speech-\(UUID().uuidString.lowercased())-\(idx).\(fmt)")
-                    try data.write(to: url, options: .atomic)
-                    urls.append(url)
-                }
-                try await MainActor.run {
-                    guard let self else { return }
-                    self.ttsNotice = "正在播放（\(urls.count) 段）…"
-                    self.playTTSQueue(urls)
-                }
-            } catch is CancellationError {
-                await MainActor.run { self?.isSpeaking = false; self?.ttsNotice = "已取消朗读。" }
-            } catch {
-                await MainActor.run { self?.isSpeaking = false; self?.ttsNotice = "朗读失败：\(error.localizedDescription)" }
+        stopSpeaking(announce: false)
+
+        if ttsEngineKind == "localModel" {
+            guard let model = selectedLocalTTSModel else {
+                ttsNotice = "尚未导入本地 TTS 模型，请先在设置 → 扩展与语音中导入。"
+                return
             }
+            let speed = ttsSpeed
+            let dirs = ttsDirectories()
+            isSpeaking = true
+            ttsNotice = "正在使用本地模型「\(model.name)」合成语音（\(segments.count) 段）…"
+            TTSPlayerBox.shared.task = Task { [weak self] in
+                do {
+                    var urls: [URL] = []
+                    try FileManager.default.createDirectory(at: dirs.speech, withIntermediateDirectories: true)
+                    for (idx, seg) in segments.enumerated() {
+                        try Task.checkCancellation()
+                        let data = try await TTSEngine.synthesizeLocal(model: model, speed: speed, text: seg)
+                        let url = dirs.speech.appendingPathComponent("speech-\(UUID().uuidString.lowercased())-\(idx).wav")
+                        try data.write(to: url, options: .atomic)
+                        urls.append(url)
+                    }
+                    await MainActor.run {
+                        guard let self else { return }
+                        self.ttsNotice = "正在播放（\(urls.count) 段）…"
+                        self.playTTSQueue(urls)
+                    }
+                } catch is CancellationError {
+                    await MainActor.run { self?.isSpeaking = false; self?.ttsNotice = "已取消朗读。" }
+                } catch {
+                    await MainActor.run { self?.isSpeaking = false; self?.ttsNotice = "本地模型朗读失败：\(error.localizedDescription)" }
+                }
+            }
+            return
+        }
+
+        // 系统本地语音：AVSpeechSynthesizer 直接离线朗读，无需任何模型文件。
+        let voices = TTSEngine.systemVoices()
+        let chosen = voices.first(where: { $0.identifier == ttsSystemVoice })
+            ?? voices.first(where: { $0.language.lowercased().hasPrefix("zh") })
+            ?? voices.first
+        let synth = AVSpeechSynthesizer()
+        TTSPlayerBox.shared.synthesizer?.stopSpeaking(at: .immediate)
+        TTSPlayerBox.shared.synthesizer = synth
+        TTSPlayerBox.shared.utteranceTotal = segments.count
+        TTSPlayerBox.shared.utteranceDone = 0
+        TTSPlayerBox.shared.onFinish = { [weak self] in
+            self?.isSpeaking = false
+            self?.ttsNotice = "朗读完成。"
+        }
+        isSpeaking = true
+        ttsNotice = "正在使用本地系统语音朗读（\(segments.count) 段）…"
+        let rate = min(max(AVSpeechUtteranceDefaultSpeechRate * Float(max(0.5, min(2.0, ttsSpeed))), AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
+        for seg in segments {
+            let utterance = AVSpeechUtterance(string: seg)
+            utterance.voice = chosen
+            utterance.rate = rate
+            synth.speak(utterance)
         }
     }
 
@@ -331,9 +649,8 @@ extension Store {
             let player = try AVAudioPlayer(contentsOf: first)
             TTSPlayerBox.shared.player = player
             if player.play() {
-                // 顺序播放下一段：asyncAfter 简化；循环等待播放结束。
                 DispatchQueue.global().async { [weak self] in
-                    while player.isPlaying { Thread.sleep(forTimeInterval: 0.2) }
+                    while player.isPlaying { Thread.sleep(forTimeInterval: 0.08) }
                     Task { @MainActor [weak self] in
                         guard let self, self.isSpeaking else { return }
                         let rest = Array(urls.dropFirst())

@@ -7,10 +7,12 @@ extension Store {
         character: CharacterCard,
         session: SessionItem?,
         history: [ChatMessage],
-        extraInstruction: String = ""
+        extraInstruction: String = "",
+        generationType: String = "normal"
     ) -> PromptBuilder.Result {
         let persona = userPersonas.first(where: { $0.id == (session?.contextBinding?.personaId ?? defaultPersonaId) }) ?? userPersonas.first
         let bindingWorldIds = session?.contextBinding?.worldBookIds ?? []
+        let effectiveBudgetRatio = (currentPreset?.usePresetSampling == true) ? currentPreset!.contextBudgetRatio : contextBudgetRatio
         let result = PromptEngine.assemble(PromptEngine.Input(
             card: character,
             preset: currentPreset,
@@ -29,10 +31,14 @@ extension Store {
             extensions: extensions,
             textRules: textRules,
             model: currentModelForSession,
-            contextBudgetRatio: contextBudgetRatio,
+            contextBudgetRatio: effectiveBudgetRatio,
             ragTopK: ragTopK,
             vectorEnabled: vectorSearchEnabled,
-            sessionMessages: history
+            sessionMessages: history,
+            loreScanDepth: loreScanDepth,
+            loreBudgetRatio: loreBudgetRatio,
+            loreMaxEntries: loreMaxEntries,
+            generationType: generationType
         ))
         let hooked = applyExtensionBeforePrompt(result, characterName: character.name, userName: persona?.name ?? personaName)
         promptDiagnostics = hooked.diagnostics

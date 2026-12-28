@@ -17,29 +17,36 @@ enum ShardParsing {
             let rawId = JSONField.string(e["id"], default: key)
             let titleRaw = JSONField.string(e["comment"]).isEmpty ? JSONField.string(e["name"]).isEmpty ? JSONField.string(e["title"]) : JSONField.string(e["name"]) : JSONField.string(e["comment"])
             let title = titleRaw.isEmpty ? "条目 \(key)" : titleRaw
-            var keys = JSONField.list(e["keys"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
+            // SillyTavern World Info 使用 key / keysecondary（数组或逗号字符串），旧分片使用 keys。
+            let primaryKeyRaw: Any? = e["keys"] ?? e["key"]
+            var keys = JSONField.list(primaryKeyRaw).map { JSONField.string($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             if keys.isEmpty {
-                let single = JSONField.string(e["key"])
-                if !single.isEmpty { keys = single.split(whereSeparator: { $0 == "," || $0 == "\n" }).map { String($0.trimmingCharacters(in: .whitespaces)) }.filter { !$0.isEmpty } }
+                let single = JSONField.string(primaryKeyRaw)
+                if !single.isEmpty { keys = single.split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "\n" }).map { String($0.trimmingCharacters(in: .whitespaces)) }.filter { !$0.isEmpty } }
             }
             let secondary = JSONField.list(e["secondaryKeys"]).isEmpty ? JSONField.list(e["keysecondary"]).isEmpty ? JSONField.list(e["secondary_keys"]) : JSONField.list(e["keysecondary"]) : JSONField.list(e["secondaryKeys"])
+            let secondaryResolved: [Any] = secondary.isEmpty ? JSONField.string(e["keysecondary"]).split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "\n" }).map { String($0.trimmingCharacters(in: .whitespaces)) } : secondary
             let triggers = JSONField.list(e["triggers"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
-            let probabilityRaw = e["probability"] ?? e["useProbability"]
-            let probability = max(0, min(100, JSONField.int(probabilityRaw, default: 100)))
+            let probabilityRaw: Any? = e["useProbability"] == nil ? e["probability"] : (JSONField.bool(e["useProbability"]) ? e["probability"] : 100)
+            let probability = max(1, min(100, JSONField.int(probabilityRaw, default: 100)))
+            let enabled: Bool
+            if e["enabled"] != nil { enabled = JSONField.bool(e["enabled"], default: true) }
+            else if e["disable"] != nil { enabled = !JSONField.bool(e["disable"], default: false) }
+            else { enabled = true }
             return LoreEntry(
                 id: "\(prefix)-lore-\(rawId)",
                 title: title,
                 keys: keys,
                 content: content,
-                enabled: JSONField.bool(e["enabled"], default: true),
+                enabled: enabled,
                 constant: JSONField.bool(e["constant"], default: false),
-                secondaryKeys: secondary.map { JSONField.string($0) }.filter { !$0.isEmpty },
+                secondaryKeys: secondaryResolved.map { JSONField.string($0) }.filter { !$0.isEmpty },
                 selectiveLogic: JSONField.int(e["selectiveLogic"], default: 0),
                 position: JSONField.int(e["position"], default: 0),
                 depth: JSONField.int(e["depth"], default: 4),
                 role: JSONField.int(e["role"], default: 0),
                 order: JSONField.int(e["order"], default: JSONField.int(e["insertion_order"], default: 100)),
-                probability: probability == 0 ? 100 : probability,
+                probability: probability,
                 group: JSONField.string(e["group"]),
                 groupWeight: max(1, JSONField.int(e["groupWeight"], default: 100)),
                 sticky: max(0, JSONField.int(e["sticky"], default: 0)),
@@ -63,6 +70,7 @@ enum ShardParsing {
             let role = JSONField.string(p["role"], default: marker ? "marker" : "system").lowercased()
             return PresetPromptItem(
                 id: JSONField.string(p["id"], default: "\(presetId)-prompt-\(idx)"),
+                identifier: JSONField.string(p["identifier"]),
                 name: JSONField.string(p["name"], default: "条目 \(idx + 1)"),
                 role: role,
                 content: content,
@@ -204,5 +212,38 @@ enum ShardParsing {
         var d: [String: Any] = ["branchId": t.branchId, "revision": t.revision, "lastStoryChangeRevision": t.lastStoryChangeRevision, "checkpoints": t.checkpoints.map(cp)]
         if let undo = t.undo { d["undo"] = cp(undo) }
         return d
+    }
+
+    static func parseTTSModels(_ raw: Any?) -> [LocalTTSModel] {
+        JSONField.list(raw).compactMap { item in
+            guard let d = item as? [String: Any] else { return nil }
+            let name = JSONField.string(d["name"])
+            let kind = JSONField.string(d["kind"], default: "piper")
+            guard !name.isEmpty else { return nil }
+            return LocalTTSModel(
+                id: JSONField.string(d["id"], default: UUID().uuidString),
+                name: name,
+                kind: kind,
+                modelPath: JSONField.string(d["modelPath"]),
+                modelName: JSONField.string(d["modelName"]),
+                executablePath: JSONField.string(d["executablePath"]),
+                endpoint: JSONField.string(d["endpoint"]),
+                voice: JSONField.string(d["voice"]),
+                referenceAudio: JSONField.string(d["referenceAudio"]),
+                referenceText: JSONField.string(d["referenceText"]),
+                promptLang: JSONField.string(d["promptLang"], default: "zh"),
+                notes: JSONField.string(d["notes"]),
+                importedAt: JSONField.string(d["importedAt"], default: isoNowString())
+            )
+        }
+    }
+
+    static func ttsModelDict(_ m: LocalTTSModel) -> [String: Any] {
+        [
+            "id": m.id, "name": m.name, "kind": m.kind, "modelPath": m.modelPath, "modelName": m.modelName,
+            "executablePath": m.executablePath, "endpoint": m.endpoint, "voice": m.voice,
+            "referenceAudio": m.referenceAudio, "referenceText": m.referenceText,
+            "promptLang": m.promptLang, "notes": m.notes, "importedAt": m.importedAt
+        ]
     }
 }

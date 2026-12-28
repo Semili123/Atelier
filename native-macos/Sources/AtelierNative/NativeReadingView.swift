@@ -308,7 +308,7 @@ struct NativeReadingView: NSViewRepresentable {
             scrollToBottom(textView: tv, scrollView: scroll, animated: true)
         }
 
-        /// 贴底滚动：流式追加时用 0.16s easeOut 平滑追随，而不是每个 token 瞬移；
+        /// 贴底滚动：流式追加时以 60fps 节流、0.10s easeOut 平滑追随，而不是每个 token 瞬移；
         /// 离底部较远或系统开启「减弱动态效果」时保持瞬时定位。
         private func scrollToBottom(textView tv: NSTextView, scrollView scroll: NSScrollView? = nil, animated: Bool = false) {
             guard let scroll = scroll ?? tv.enclosingScrollView else { return }
@@ -317,10 +317,10 @@ struct NativeReadingView: NSViewRepresentable {
             let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             if animated && !reduceMotion {
                 let now = CACurrentMediaTime()
-                guard now - lastScrollAnimationTime >= 0.055 else { return }
+                guard now - lastScrollAnimationTime >= 1.0 / 60.0 else { return }
                 lastScrollAnimationTime = now
                 NSAnimationContext.runAnimationGroup({ ctx in
-                    ctx.duration = 0.17
+                    ctx.duration = 0.10
                     ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                     ctx.allowsImplicitAnimation = true
                     scroll.contentView.animator().setBoundsOrigin(target)

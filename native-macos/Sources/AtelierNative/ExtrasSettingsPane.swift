@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -14,202 +15,420 @@ struct ExtrasSettingsPane: View {
     @State private var extName = ""
     @State private var extPrompt = ""
     @State private var extScript = ""
-    @State private var ragTitle = ""
-    @State private var ragContent = ""
-    @State private var ragTags = ""
-    @State private var newFact = ""
     @State private var groupName = ""
     @State private var groupMembers: Set<String> = []
     @State private var regexNotice: String = ""
+    @State private var systemVoices: [AVSpeechSynthesisVoice] = []
+    @State private var editingTTS: LocalTTSModel? = nil
+    @State private var showingNewTTS = false
 
     var body: some View {
-        Form {
-            ttsSection
-            groupChatSection
-            regexSection
-            extensionSection
-            memoryRagSection
-            diagnosticsSection
+        SettingsPageScaffold("扩展与语音", subtitle: "语音朗读采用本机系统语音或导入本地 TTS 模型（Piper / GPT-SoVITS / 本地 OpenAI 兼容服务），可完全离线运行。记忆增强与 RAG 已合并至「世界书与记忆」，旧的提示词诊断与远程 TTS 入口已移除。") {
+            ttsCard
+            groupChatCard
+            regexCard
+            extensionCard
         }
-        .formStyle(.grouped)
+        .onAppear {
+            if systemVoices.isEmpty { systemVoices = TTSEngine.systemVoices() }
+        }
+        .onDisappear { _ = store.persistMetaSettings() }
+        .sheet(item: $editingTTS) { model in
+            LocalTTSModelEditorSheet(original: model) { saved in
+                store.updateLocalTTSModel(saved)
+                store.ttsSelectedModelId = saved.id
+                store.ttsEngineKind = "localModel"
+                _ = store.persistMetaSettings()
+            }
+        }
+        .sheet(isPresented: $showingNewTTS) {
+            LocalTTSModelEditorSheet(original: nil) { saved in
+                var m = saved
+                if m.name.trimmingCharacters(in: .whitespaces).isEmpty { m.name = "本地 TTS 服务" }
+                store.ttsLocalModels.append(m)
+                store.ttsSelectedModelId = m.id
+                store.ttsEngineKind = "localModel"
+                store.ttsNotice = "已添加本地 TTS 服务「\(m.name)」。"
+                _ = store.persistMetaSettings()
+            }
+        }
     }
 
-    // MARK: - TTS
+    // MARK: - 本地 TTS
 
-    private var ttsSection: some View {
-        Section("语音朗读（OpenAI 兼容 /audio/speech）") {
-            Toggle("回复完成后自动朗读（流式也按分句合成播放）", isOn: $store.ttsAutoRead)
-            Picker("TTS 模型", selection: $store.ttsModel) {
-                Text("tts-1").tag("tts-1")
-                Text("tts-1-hd").tag("tts-1-hd")
-                Text("gpt-4o-mini-tts").tag("gpt-4o-mini-tts")
-            }
-            Picker("音色", selection: $store.ttsVoice) {
-                ForEach(TTSEngine.voices, id: \.self) { v in Text(v).tag(v) }
-            }
-            Picker("格式", selection: $store.ttsFormat) {
-                ForEach(TTSEngine.formats, id: \.self) { f in Text(f).tag(f) }
-            }
-            HStack {
-                Text("语速 \(String(format: "%.2f", store.ttsSpeed))x")
-                Slider(value: $store.ttsSpeed, in: 0.5...2.0, step: 0.05)
-            }
-            HStack {
-                Button(store.isSpeaking ? "正在朗读…" : "朗读最后一条回复") {
-                    store.stopSpeaking()
-                    store.speakLastAssistantMessage()
+    private var ttsCard: some View {
+        SettingsCard("语音朗读 · 本地离线", subtitle: "回复完成后可按句切分、依次播放。系统语音使用 macOS 内置语音；导入模型后在模型列表中切换并测试。", icon: "speaker.wave.2.fill") {
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle("回复完成后自动朗读（流式也按句切分播放）", isOn: $store.ttsAutoRead)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("朗读引擎").font(.caption).foregroundStyle(.secondary)
+                    Picker("朗读引擎", selection: Binding(
+                        get: { store.ttsEngineKind },
+                        set: { v in
+                            store.ttsEngineKind = v
+                            if v == "localModel" {
+                                if store.ttsSelectedModelId.isEmpty { store.ttsSelectedModelId = store.ttsLocalModels.first?.id ?? "" }
+                                if store.ttsLocalModels.isEmpty { store.ttsNotice = "还没有导入本地 TTS 模型，请点击下方「导入模型目录…」。" }
+                            }
+                            _ = store.persistMetaSettings()
+                        }
+                    )) {
+                        Text("本机系统语音").tag("system")
+                        Text("导入本地模型").tag("localModel")
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 300)
                 }
-                .lmButton(.primary, size: .small)
-                .disabled(store.isSpeaking)
-                Button("停止朗读") { store.stopSpeaking() }
-                    .lmButton(.secondary, size: .small)
-                    .disabled(!store.isSpeaking)
+
+                if store.ttsEngineKind == "system" {
+                    systemVoiceBlock
+                } else {
+                    localModelBlock
+                }
+
+                HStack(spacing: 10) {
+                    Text("语速")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 56, alignment: .leading)
+                    Slider(value: $store.ttsSpeed, in: 0.5...2.0, step: 0.05)
+                    Text(String(format: "%.2fx", store.ttsSpeed))
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 46, alignment: .trailing)
+                }
+                .onChange(of: store.ttsSpeed) { _, _ in _ = store.persistMetaSettings() }
+
+                HStack(spacing: 8) {
+                    Button(store.isSpeaking ? "正在朗读…" : "测试朗读最后一条回复") {
+                        store.stopSpeaking(announce: false)
+                        if store.lastAssistantMessage == nil {
+                            store.speakText("灯下语音测试成功。这是当前本机语音的朗读效果。")
+                        } else {
+                            store.speakLastAssistantMessage()
+                        }
+                    }
+                    .lmButton(.primary, size: .small)
+                    Button("停止朗读") { store.stopSpeaking() }
+                        .lmButton(.secondary, size: .small)
+                        .disabled(!store.isSpeaking)
+                    Spacer()
+                }
+                if let notice = store.ttsNotice, !notice.isEmpty {
+                    SettingsNotice(text: notice, isError: notice.contains("失败") || notice.contains("无法") || notice.contains("尚未"))
+                }
             }
-            if let notice = store.ttsNotice, !notice.isEmpty {
-                Text(notice).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+        }
+    }
+
+    private var systemVoiceBlock: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Text("系统语音")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 64, alignment: .leading)
+                Picker("系统语音", selection: Binding(
+                    get: { store.ttsSystemVoice },
+                    set: { store.ttsSystemVoice = $0; _ = store.persistMetaSettings() }
+                )) {
+                    Text("跟随系统默认语音").tag("")
+                    ForEach(systemVoices, id: \.identifier) { voice in
+                        Text("\(voice.name) · \(voice.language)").tag(voice.identifier)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: 360)
+                Spacer()
             }
-            Text("TTS 复用当前会话所选 API 通道与密钥；本地 Ollama 通道未配置密钥时会提示不可用。请确认服务商支持 /audio/speech。")
-                .font(.caption2).foregroundStyle(.secondary)
+            Text("系统语音随 macOS 自带，不访问网络，也不上传任何文本。")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private var localModelBlock: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Text("本地 TTS 模型")
+                    .font(.system(size: 12, weight: .semibold))
+                SettingsTag(text: "\(store.ttsLocalModels.count) 个", color: .secondary)
+                Spacer()
+                Button {
+                    importTTSModelFromDisk()
+                } label: {
+                    Label("导入模型目录…", systemImage: "square.and.arrow.down")
+                }
+                .lmButton(.secondary, size: .small)
+                Button {
+                    showingNewTTS = true
+                } label: {
+                    Label("添加本地服务…", systemImage: "plus")
+                }
+                .lmButton(.secondary, size: .small)
+            }
+            if store.ttsLocalModels.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("还没有导入本地 TTS 模型。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("支持：① Piper 模型目录（.onnx + .onnx.json，可选同目录 piper 可执行文件）；② GPT-SoVITS 模型目录（.ckpt/.pth + 参考音频，填写本地推理服务地址后调用其 /tts）；③ 含 engine / endpoint 的 tts-model.json（本地 OpenAI 兼容 /audio/speech 服务，如 LM Studio、LocalAI、Kokoro-FastAPI）。")
+                        .font(.caption2).foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor).opacity(0.55)))
+            } else {
+                VStack(spacing: 5) {
+                    ForEach(store.ttsLocalModels) { model in
+                        ttsModelRow(model)
+                    }
+                }
+            }
+            if let selected = store.selectedLocalTTSModel {
+                Text("当前模型：\(selected.name) · \(selected.kindLabel)" + (selected.endpoint.isEmpty ? "" : " · \(selected.endpoint)"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private func ttsModelRow(_ model: LocalTTSModel) -> some View {
+        let selected = store.ttsSelectedModelId == model.id
+        let path = model.modelPath.isEmpty ? (model.endpoint.isEmpty ? "未设置路径或端点" : model.endpoint) : model.modelPath
+        return HStack(spacing: 9) {
+            Button {
+                store.ttsSelectedModelId = model.id
+                store.ttsEngineKind = "localModel"
+                _ = store.persistMetaSettings()
+            } label: {
+                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                    .font(.system(size: 13))
+                    .foregroundStyle(selected ? Brand.accent : .secondary)
+            }
+            .buttonStyle(.plain)
+            .help("设为当前朗读模型")
+
+            ZStack {
+                RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Brand.accent.opacity(0.11))
+                Image(systemName: model.kind == "piper" ? "waveform" : (model.kind == "gpt-sovits" ? "person.wave.2.fill" : "server.rack"))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Brand.accent)
+            }
+            .frame(width: 28, height: 28)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(model.name)
+                        .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                        .lineLimit(1)
+                    SettingsTag(text: model.kindLabel, color: model.kind == "piper" ? .blue : (model.kind == "gpt-sovits" ? .purple : .teal))
+                    if model.kind == "piper" && TTSEngine.piperExecutable(for: model) == nil {
+                        SettingsTag(text: "缺少 piper 可执行文件", color: .orange)
+                    }
+                    Spacer(minLength: 0)
+                }
+                Text(path)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Button("修改") { editingTTS = model }
+                .lmButton(.soft, size: .mini)
+            Button("删除") {
+                store.removeLocalTTSModel(model.id)
+            }
+            .lmButton(.ghost, size: .mini)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(selected ? Brand.accent.opacity(0.10) : Color(nsColor: .textBackgroundColor).opacity(0.62)))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(selected ? Brand.accent.opacity(0.38) : Color.primary.opacity(0.06), lineWidth: 1))
+    }
+
+    private func importTTSModelFromDisk() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.title = "选择本地 TTS 模型目录或配置文件"
+        panel.prompt = "导入"
+        if panel.runModal() == .OK, let url = panel.url {
+            _ = store.importLocalTTSModel(from: url)
         }
     }
 
     // MARK: - 群聊
 
-    private var groupChatSection: some View {
-        Section("群聊（多角色轮流 / 点名发言）") {
-            if store.characters.isEmpty {
-                Text("还没有人物卡，无法创建群聊。").font(.caption).foregroundStyle(.secondary)
-            } else {
-                TextField("群聊名称", text: $groupName)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("选择成员（至少 2 名）").font(.caption).foregroundStyle(.secondary)
-                    ForEach(store.characters) { c in
-                        Toggle(c.name, isOn: Binding(
-                            get: { groupMembers.contains(c.id) },
-                            set: { v in if v { groupMembers.insert(c.id) } else { groupMembers.remove(c.id) } }
-                        ))
-                    }
-                }
-                Button("创建群聊并打开") {
-                    let ordered = store.characters.map { $0.id }.filter { groupMembers.contains($0) }
-                    if let g = store.createGroup(name: groupName, memberIds: ordered) {
-                        groupName = ""; groupMembers = []
-                        store.openGroupSession(g)
-                        store.statusBanner = "已打开群聊「\(g.name)」。在对话输入框发送消息，可用 @角色名 点名。"
-                    }
-                }
-                .lmButton(.primary, size: .small)
-                .disabled(groupMembers.count < 2 || groupName.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
-            if !store.groups.isEmpty {
-                Divider()
-                ForEach(store.groups) { g in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text(g.name).font(.callout.bold())
-                            Text("(\(g.memberIds.count) 人)").font(.caption).foregroundStyle(.secondary)
-                            Spacer()
-                            Button("打开") { store.openGroupSession(g) }
-                                .lmButton(.soft, size: .mini)
-                            Button("删除", role: .destructive) { store.deleteGroup(g) }
-                                .lmButton(.danger, size: .mini)
+    private var groupChatCard: some View {
+        SettingsCard("群聊 · 多角色轮流 / 点名发言", subtitle: "每条回复会记录发言成员，侧栏与正文显示【成员名】；输入中 @成员名 可指定本轮发言者。", icon: "person.3.fill") {
+            VStack(alignment: .leading, spacing: 10) {
+                if store.characters.isEmpty {
+                    Text("还没有人物卡，无法创建群聊。").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    HStack(spacing: 8) {
+                        TextField("群聊名称", text: $groupName)
+                            .textFieldStyle(.plain)
+                            .settingsFieldBackground()
+                        Button("创建群聊并打开") {
+                            let ordered = store.characters.map { $0.id }.filter { groupMembers.contains($0) }
+                            if let g = store.createGroup(name: groupName, memberIds: ordered) {
+                                groupName = ""; groupMembers = []
+                                store.openGroupSession(g)
+                                store.statusBanner = "已打开群聊「\(g.name)」。在对话输入框发送消息，可用 @角色名 点名。"
+                            }
                         }
-                        HStack {
-                            Text("发言方式").font(.caption).foregroundStyle(.secondary)
-                            Picker("", selection: Binding(
-                                get: { g.speakingMode },
-                                set: { mode in var ng = g; ng.speakingMode = mode; store.updateGroup(ng) }
-                            )) {
-                                Text("轮流").tag("roundRobin")
-                                Text("手动点名").tag("manual")
-                            }.labelsHidden().frame(width: 160)
-                            Toggle("合并世界书", isOn: Binding(
-                                get: { g.combinedWorldBook },
-                                set: { v in var ng = g; ng.combinedWorldBook = v; store.updateGroup(ng) }
-                            ))
+                        .lmButton(.primary, size: .small)
+                        .disabled(groupMembers.count < 2 || groupName.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("选择成员（至少 2 名）").font(.caption).foregroundStyle(.secondary)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 8)], alignment: .leading, spacing: 6) {
+                            ForEach(store.characters) { c in
+                                Toggle(c.name, isOn: Binding(
+                                    get: { groupMembers.contains(c.id) },
+                                    set: { v in if v { groupMembers.insert(c.id) } else { groupMembers.remove(c.id) } }
+                                ))
+                                .toggleStyle(.checkbox)
+                                .lineLimit(1)
+                            }
                         }
                     }
-                    .padding(.vertical, 2)
+                }
+                if !store.groups.isEmpty {
+                    Divider()
+                    VStack(spacing: 6) {
+                        ForEach(store.groups) { g in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "bubble.left.and.bubble.right.fill")
+                                        .font(.system(size: 11)).foregroundStyle(Brand.accent)
+                                    Text(g.name).font(.system(size: 12.5, weight: .semibold))
+                                    Text("\(g.memberIds.count) 人").font(.caption).foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button("打开") { store.openGroupSession(g) }
+                                        .lmButton(.soft, size: .mini)
+                                    Button("删除", role: .destructive) { store.deleteGroup(g) }
+                                        .lmButton(.danger, size: .mini)
+                                }
+                                HStack(spacing: 10) {
+                                    Text("发言方式").font(.caption).foregroundStyle(.secondary)
+                                    Picker("", selection: Binding(
+                                        get: { g.speakingMode },
+                                        set: { mode in var ng = g; ng.speakingMode = mode; store.updateGroup(ng) }
+                                    )) {
+                                        Text("轮流").tag("roundRobin")
+                                        Text("手动点名").tag("manual")
+                                    }
+                                    .labelsHidden().frame(width: 140)
+                                    Toggle("合并世界书", isOn: Binding(
+                                        get: { g.combinedWorldBook },
+                                        set: { v in var ng = g; ng.combinedWorldBook = v; store.updateGroup(ng) }
+                                    ))
+                                    .font(.caption)
+                                    Spacer()
+                                }
+                            }
+                            .padding(10)
+                            .background(RoundedRectangle(cornerRadius: 9).fill(Color(nsColor: .textBackgroundColor).opacity(0.65)))
+                        }
+                    }
                 }
             }
-            Text("群聊会话的每条回复会记录发言成员，侧栏和正文会显示【成员名】；在输入中 @成员名 可指定本轮发言者。")
-                .font(.caption2).foregroundStyle(.secondary)
         }
     }
 
     // MARK: - 正则规则
 
-    private var regexSection: some View {
-        Section("正则文本规则（仅影响显示/提示词，不改磁盘原文）") {
-            if store.textRules.isEmpty {
-                Text("还没有正则规则。可导入 SillyTavern 正则脚本 JSON。").font(.caption).foregroundStyle(.secondary)
-            }
-            ForEach(store.textRules) { rule in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Toggle("", isOn: Binding(
-                            get: { rule.enabled },
-                            set: { v in store.updateTextRule(rule.id) { $0.enabled = v } }
-                        )).labelsHidden()
-                        Text(rule.name.isEmpty ? "未命名规则" : rule.name).font(.callout.bold())
-                        Spacer()
-                        Button("删除", role: .destructive) { store.deleteTextRule(rule.id) }
-                    }
-                    if !rule.pattern.isEmpty {
-                        Text("/\(rule.pattern)/\(rule.flags) → \(rule.replacement)")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                    HStack {
-                        Picker("作用", selection: Binding(
-                            get: { rule.scope },
-                            set: { v in store.updateTextRule(rule.id) { $0.scope = v } }
-                        )) {
-                            Text("助手").tag("assistant"); Text("用户").tag("user"); Text("两者").tag("both")
-                        }.frame(width: 180)
-                        Toggle("提示词生效", isOn: Binding(
-                            get: { rule.runOnPrompt },
-                            set: { v in store.updateTextRule(rule.id) { $0.runOnPrompt = v } }
-                        ))
-                        Toggle("显示生效", isOn: Binding(
-                            get: { rule.runOnDisplay },
-                            set: { v in store.updateTextRule(rule.id) { $0.runOnDisplay = v } }
-                        ))
-                    }
+    private var regexCard: some View {
+        SettingsCard("正则文本规则", subtitle: "仅影响显示/提示词，不改磁盘原文；可导入/导出 SillyTavern 正则脚本 JSON（作用范围、提示词/显示开关、flags）。", icon: "curlybraces") {
+            VStack(alignment: .leading, spacing: 9) {
+                if store.textRules.isEmpty {
+                    Text("还没有正则规则。可导入 SillyTavern 正则脚本 JSON，或在下方新增。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                .padding(.vertical, 2)
-            }
-            DisclosureGroup("新增规则") {
-                VStack(alignment: .leading, spacing: 6) {
-                    TextField("名称", text: $ruleName)
-                    TextField("正则表达式", text: $rulePattern)
-                    TextField("替换文本（支持 $1、{{match}}）", text: $ruleReplacement)
-                    HStack {
-                        TextField("flags（g/i/m/s）", text: $ruleFlags).frame(width: 120)
-                        Picker("作用", selection: $ruleScope) {
-                            Text("助手").tag("assistant"); Text("用户").tag("user"); Text("两者").tag("both")
-                        }.frame(width: 160)
-                        Toggle("提示词", isOn: $ruleRunPrompt)
-                        Toggle("显示", isOn: $ruleRunDisplay)
+                ForEach(store.textRules) { rule in
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Toggle("", isOn: Binding(
+                                get: { rule.enabled },
+                                set: { v in store.updateTextRule(rule.id) { $0.enabled = v } }
+                            )).labelsHidden()
+                            Text(rule.name.isEmpty ? "未命名规则" : rule.name).font(.system(size: 12.5, weight: .semibold))
+                            Spacer()
+                            Button("删除", role: .destructive) { store.deleteTextRule(rule.id) }
+                                .lmButton(.ghost, size: .mini)
+                        }
+                        if !rule.pattern.isEmpty {
+                            Text("/\(rule.pattern)/\(rule.flags) → \(rule.replacement)")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .padding(.leading, 2)
+                        }
+                        HStack(spacing: 10) {
+                            Picker("作用", selection: Binding(
+                                get: { rule.scope },
+                                set: { v in store.updateTextRule(rule.id) { $0.scope = v } }
+                            )) {
+                                Text("助手").tag("assistant"); Text("用户").tag("user"); Text("两者").tag("both")
+                            }
+                            .labelsHidden().frame(width: 120)
+                            Toggle("提示词生效", isOn: Binding(
+                                get: { rule.runOnPrompt },
+                                set: { v in store.updateTextRule(rule.id) { $0.runOnPrompt = v } }
+                            )).font(.caption)
+                            Toggle("显示生效", isOn: Binding(
+                                get: { rule.runOnDisplay },
+                                set: { v in store.updateTextRule(rule.id) { $0.runOnDisplay = v } }
+                            )).font(.caption)
+                            Spacer()
+                        }
                     }
-                    Button("添加规则") {
-                        guard !rulePattern.isEmpty else { return }
-                        store.addTextRule(name: ruleName.isEmpty ? "正则规则" : ruleName, pattern: rulePattern, flags: ruleFlags, replacement: ruleReplacement, scope: ruleScope, runOnPrompt: ruleRunPrompt, runOnDisplay: ruleRunDisplay)
-                        ruleName = ""; rulePattern = ""; ruleReplacement = ""
-                    }
-                    .lmButton(.secondary, size: .small)
-                    .disabled(rulePattern.isEmpty)
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 9).fill(Color(nsColor: .textBackgroundColor).opacity(0.65)))
                 }
+                DisclosureGroup("新增规则") {
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(spacing: 8) {
+                            TextField("名称", text: $ruleName).textFieldStyle(.plain).settingsFieldBackground()
+                            TextField("flags（g/i/m/s）", text: $ruleFlags).textFieldStyle(.plain).settingsFieldBackground().frame(width: 130)
+                        }
+                        TextField("正则表达式", text: $rulePattern).textFieldStyle(.plain).settingsFieldBackground()
+                        TextField("替换文本（支持 $1、{{match}}）", text: $ruleReplacement).textFieldStyle(.plain).settingsFieldBackground()
+                        HStack(spacing: 10) {
+                            Picker("作用", selection: $ruleScope) {
+                                Text("助手").tag("assistant"); Text("用户").tag("user"); Text("两者").tag("both")
+                            }.labelsHidden().frame(width: 130)
+                            Toggle("提示词", isOn: $ruleRunPrompt).font(.caption)
+                            Toggle("显示", isOn: $ruleRunDisplay).font(.caption)
+                            Spacer()
+                            Button("添加规则") {
+                                guard !rulePattern.isEmpty else { return }
+                                store.addTextRule(name: ruleName.isEmpty ? "正则规则" : ruleName, pattern: rulePattern, flags: ruleFlags, replacement: ruleReplacement, scope: ruleScope, runOnPrompt: ruleRunPrompt, runOnDisplay: ruleRunDisplay)
+                                ruleName = ""; rulePattern = ""; ruleReplacement = ""
+                            }
+                            .lmButton(.secondary, size: .small)
+                            .disabled(rulePattern.isEmpty)
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+                HStack(spacing: 8) {
+                    Button("导入 ST 正则 JSON…") { importRegex() }
+                        .lmButton(.secondary, size: .small)
+                    Button("导出 ST 正则 JSON…") { exportRegex() }
+                        .lmButton(.secondary, size: .small)
+                        .disabled(store.textRules.isEmpty)
+                    Spacer()
+                }
+                if !regexNotice.isEmpty { SettingsNotice(text: regexNotice, isError: regexNotice.contains("没有")) }
             }
-            HStack {
-                Button("导入 ST 正则 JSON…") { importRegex() }
-                    .lmButton(.secondary, size: .small)
-                Button("导出 ST 正则 JSON…") { exportRegex() }
-                    .lmButton(.secondary, size: .small)
-                    .disabled(store.textRules.isEmpty)
-            }
-            if !regexNotice.isEmpty { Text(regexNotice).font(.caption).foregroundStyle(.secondary) }
         }
     }
 
@@ -235,51 +454,67 @@ struct ExtrasSettingsPane: View {
         regexNotice = "已导出 \(store.textRules.count) 条正则规则。"
     }
 
-    // MARK: - 扩展
+    // MARK: - 本地扩展
 
-    private var extensionSection: some View {
-        Section("本地扩展（提示词 / 世界书 / 沙盒脚本钩子 beforePrompt · afterResponse）") {
-            if store.extensions.isEmpty {
-                Text("还没有扩展。扩展是本地 JSON 文件，不访问网络与 DOM 宿主对象，脚本同步执行。").font(.caption).foregroundStyle(.secondary)
-            }
-            ForEach(store.extensions) { ext in
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack {
-                        Toggle("", isOn: Binding(
-                            get: { ext.enabled },
-                            set: { _ in store.toggleExtension(ext.id) }
-                        )).labelsHidden()
-                        Text(ext.name).font(.callout.bold())
-                        Spacer()
-                        if !ext.script.isEmpty { Text("脚本").font(.caption2).padding(.horizontal, 5).padding(.vertical, 1).background(Color.accentColor.opacity(0.15), in: Capsule()) }
-                        if !ext.worldEntries.isEmpty { Text("\(ext.worldEntries.count) 世界书").font(.caption2).foregroundStyle(.secondary) }
-                        Button("删除", role: .destructive) { store.deleteExtension(ext.id) }
-                    }
-                    if !ext.description.isEmpty { Text(ext.description).font(.caption2).foregroundStyle(.secondary) }
+    private var extensionCard: some View {
+        SettingsCard("本地扩展", subtitle: "本地 JSON 文件，不访问网络与 DOM 宿主对象；脚本同步执行钩子 beforePrompt · afterResponse。可在扩展内附带提示词与世界书条目。", icon: "puzzlepiece.extension.fill") {
+            VStack(alignment: .leading, spacing: 9) {
+                if store.extensions.isEmpty {
+                    Text("还没有扩展。扩展是本地 JSON 文件，不访问网络与 DOM 宿主对象，脚本同步执行。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-            }
-            HStack {
-                Button("导入扩展 JSON…") { importExtensionFile() }
-                    .lmButton(.secondary, size: .small)
-                Button("重新读取扩展目录（数据目录/extensions）") { store.reloadExtensionsFromDisk() }
-                    .lmButton(.secondary, size: .small)
-            }
-            DisclosureGroup("新建扩展") {
-                VStack(alignment: .leading, spacing: 6) {
-                    TextField("扩展名称", text: $extName)
-                    TextField("提示词（追加到系统提示词）", text: $extPrompt)
-                    Text("脚本（可选，JS：context.hook / context.text / context.messages；同步返回字符串或 {text}）").font(.caption2).foregroundStyle(.secondary)
-                    TextEditor(text: $extScript).font(.system(.caption, design: .monospaced)).frame(minHeight: 70)
-                    Button("创建扩展") {
-                        store.addExtension(name: extName, prompt: extPrompt, script: extScript)
-                        extName = ""; extPrompt = ""; extScript = ""
+                ForEach(store.extensions) { ext in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Toggle("", isOn: Binding(
+                                get: { ext.enabled },
+                                set: { _ in store.toggleExtension(ext.id) }
+                            )).labelsHidden()
+                            Text(ext.name).font(.system(size: 12.5, weight: .semibold))
+                            if !ext.script.isEmpty { SettingsTag(text: "脚本", color: Brand.accent) }
+                            if !ext.worldEntries.isEmpty { SettingsTag(text: "\(ext.worldEntries.count) 世界书", color: .teal) }
+                            Spacer()
+                            Button("删除", role: .destructive) { store.deleteExtension(ext.id) }
+                                .lmButton(.ghost, size: .mini)
+                        }
+                        if !ext.description.isEmpty {
+                            Text(ext.description).font(.caption2).foregroundStyle(.secondary)
+                        }
                     }
-                    .lmButton(.secondary, size: .small)
-                    .disabled(extName.trimmingCharacters(in: .whitespaces).isEmpty || (extPrompt.isEmpty && extScript.isEmpty))
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 9).fill(Color(nsColor: .textBackgroundColor).opacity(0.65)))
                 }
-            }
-            if let notice = store.extensionRuntimeNotice, !notice.isEmpty {
-                Text(notice).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                HStack(spacing: 8) {
+                    Button("导入扩展 JSON…") { importExtensionFile() }
+                        .lmButton(.secondary, size: .small)
+                    Button("重新读取扩展目录") { store.reloadExtensionsFromDisk() }
+                        .lmButton(.secondary, size: .small)
+                    Spacer()
+                }
+                DisclosureGroup("新建扩展") {
+                    VStack(alignment: .leading, spacing: 7) {
+                        TextField("扩展名称", text: $extName).textFieldStyle(.plain).settingsFieldBackground()
+                        TextField("提示词（追加到系统提示词）", text: $extPrompt).textFieldStyle(.plain).settingsFieldBackground()
+                        Text("脚本（可选，JS：context.hook / context.text / context.messages；同步返回字符串或 {text}）").font(.caption2).foregroundStyle(.secondary)
+                        TextEditor(text: $extScript)
+                            .font(.system(.caption, design: .monospaced))
+                            .scrollContentBackground(.hidden)
+                            .padding(6)
+                            .frame(minHeight: 70)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor)))
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: .separatorColor).opacity(0.75), lineWidth: 1))
+                        Button("创建扩展") {
+                            store.addExtension(name: extName, prompt: extPrompt, script: extScript)
+                            extName = ""; extPrompt = ""; extScript = ""
+                        }
+                        .lmButton(.secondary, size: .small)
+                        .disabled(extName.trimmingCharacters(in: .whitespaces).isEmpty || (extPrompt.isEmpty && extScript.isEmpty))
+                    }
+                    .padding(.top, 6)
+                }
+                if let notice = store.extensionRuntimeNotice, !notice.isEmpty {
+                    SettingsNotice(text: notice)
+                }
             }
         }
     }
@@ -290,94 +525,187 @@ struct ExtrasSettingsPane: View {
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url { _ = store.importExtension(from: url) }
     }
+}
 
-    // MARK: - 记忆、RAG 与向量
+// MARK: - 本地 TTS 模型编辑 / 添加本地服务
 
-    private var memoryRagSection: some View {
-        Section("记忆增强与 RAG 向量检索") {
-            Toggle("启用记忆增强（发送前按相似度召回记忆事实与长程历史片段）", isOn: $store.memoryEnhancement)
-            Toggle("启用 RAG 文档注入", isOn: $store.ragEnabled)
-            Toggle("启用本地向量检索（特征哈希 384 维，无需外部 embedding）", isOn: $store.vectorSearchEnabled)
-            Stepper("RAG 召回数量：\(store.ragTopK)", value: $store.ragTopK, in: 1...16)
+struct LocalTTSModelEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let original: LocalTTSModel?
+    let onSave: (LocalTTSModel) -> Void
+
+    @State private var name = ""
+    @State private var kind = "openai-local"
+    @State private var modelPath = ""
+    @State private var modelName = ""
+    @State private var executablePath = ""
+    @State private var endpoint = ""
+    @State private var voice = ""
+    @State private var referenceAudio = ""
+    @State private var referenceText = ""
+    @State private var promptLang = "zh"
+    @State private var notes = ""
+    @State private var didLoad = false
+
+    private var isNew: Bool { original == nil }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Button(store.isMemoryBusy ? "处理中…" : "立即总结当前会话") { store.startSummarizeMemory() }
-                    .lmButton(.primary, size: .small)
-                    .disabled(store.isMemoryBusy || store.currentSession == nil)
-                Button(store.isMemoryBusy ? "处理中…" : "提取记忆事实") { store.startExtractMemoryFacts() }
-                    .lmButton(.secondary, size: .small)
-                    .disabled(store.isMemoryBusy || store.currentSession == nil)
-                Button("重建向量索引") { _ = store.rebuildVectorIndices() }
-                    .lmButton(.secondary, size: .small)
-                Button("清空记忆总结") { store.clearMemorySummary() }
-                    .lmButton(.ghost, size: .small)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isNew ? "添加本地 TTS 服务" : "编辑本地 TTS 模型")
+                        .font(.system(size: 16, weight: .semibold))
+                    Text("不会上传任何文本；Piper 由本机进程合成，GPT-SoVITS 与 OpenAI 兼容服务调用本机端口。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("关闭") { dismiss() }.lmButton(.ghost, size: .small)
             }
-            if let notice = store.memoryNotice, !notice.isEmpty {
-                Text(notice).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            }
-            if let s = store.currentSession, !s.memorySummary.isEmpty {
-                Text("当前会话记忆总结：").font(.caption.bold())
-                Text(s.memorySummary).font(.caption).foregroundStyle(.secondary).lineLimit(6).textSelection(.enabled)
-            }
-            if let s = store.currentSession, !s.memoryBook.isEmpty {
-                Text("记忆簿（\(s.memoryBook.count) 条）").font(.caption.bold())
-                ForEach(s.memoryBook) { fact in
-                    HStack(alignment: .top) {
-                        Toggle("", isOn: Binding(
-                            get: { fact.enabled },
-                            set: { _ in store.toggleMemoryFact(fact.id) }
-                        )).labelsHidden()
-                        Button(fact.pinned ? "已置顶" : "置顶") { store.togglePinMemoryFact(fact.id) }
-                            .font(.caption2)
-                        Text(fact.content).font(.caption).foregroundStyle(.secondary).lineLimit(3)
-                        Spacer()
-                        Button("删除", role: .destructive) { store.deleteMemoryFact(fact.id) }.font(.caption2)
+            .padding(18)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    SettingsCard("模型信息", icon: "waveform") {
+                        VStack(alignment: .leading, spacing: 9) {
+                            HStack(spacing: 10) {
+                                field("显示名称") {
+                                    TextField("", text: $name, prompt: Text("如：本地 GPT-SoVITS / Piper 中文")).textFieldStyle(.plain).settingsFieldBackground()
+                                }
+                                field("引擎类型") {
+                                    Picker("", selection: $kind) {
+                                        Text("Piper（本地进程）").tag("piper")
+                                        Text("GPT-SoVITS（本地 HTTP）").tag("gpt-sovits")
+                                        Text("本地 OpenAI 兼容服务").tag("openai-local")
+                                    }.labelsHidden().frame(width: 220)
+                                }
+                            }
+                            field("备注") {
+                                TextField("", text: $notes, prompt: Text("可选：模型版本、音色说明")).textFieldStyle(.plain).settingsFieldBackground()
+                            }
+                        }
+                    }
+                    SettingsCard("路径与连接", icon: "folder") {
+                        VStack(alignment: .leading, spacing: 9) {
+                            field("模型路径（.onnx / .ckpt / .pth / 目录）") {
+                                HStack(spacing: 6) {
+                                    TextField("", text: $modelPath, prompt: Text("如：/Users/you/models/piper/zh_CN-huayan-medium.onnx")).textFieldStyle(.plain).settingsFieldBackground()
+                                    Button("选择…") { pickFile(savePath: true, directory: kind == "piper" && modelPath.isEmpty) }.lmButton(.soft, size: .mini)
+                                }
+                            }
+                            if kind == "piper" {
+                                field("piper 可执行文件（留空时自动在同目录或 PATH 查找）") {
+                                    HStack(spacing: 6) {
+                                        TextField("", text: $executablePath, prompt: Text("如：/opt/homebrew/bin/piper")).textFieldStyle(.plain).settingsFieldBackground()
+                                        Button("选择…") { pickFile(savePath: false, directory: false) }.lmButton(.soft, size: .mini)
+                                    }
+                                }
+                            } else {
+                                field("本地服务地址（endpoint）") {
+                                    TextField("", text: $endpoint, prompt: Text(kind == "gpt-sovits" ? "如：http://127.0.0.1:9880/tts" : "如：http://127.0.0.1:8880/v1/audio/speech")).textFieldStyle(.plain).settingsFieldBackground()
+                                }
+                                HStack(spacing: 10) {
+                                    if kind == "gpt-sovits" {
+                                        field("参考音频路径（ref_audio_path）") {
+                                            HStack(spacing: 6) {
+                                                TextField("", text: $referenceAudio, prompt: Text("如：/Users/you/ref.wav")).textFieldStyle(.plain).settingsFieldBackground()
+                                                Button("选择…") { pickFile(savePath: true, directory: false) }.lmButton(.soft, size: .mini)
+                                            }
+                                        }
+                                    } else {
+                                        field("服务端模型名（model）") {
+                                            TextField("", text: $modelName, prompt: Text("如：kokoro / tts-1")).textFieldStyle(.plain).settingsFieldBackground()
+                                        }
+                                    }
+                                    field("音色（voice）") {
+                                        TextField("", text: $voice, prompt: Text(kind == "gpt-sovits" ? "可选：角色名" : "如：af_heart / alloy")).textFieldStyle(.plain).settingsFieldBackground()
+                                    }
+                                }
+                                if kind == "gpt-sovits" {
+                                    HStack(spacing: 10) {
+                                        field("参考音频文本（prompt_text）") {
+                                            TextField("", text: $referenceText, prompt: Text("参考音频里说的内容")).textFieldStyle(.plain).settingsFieldBackground()
+                                        }
+                                        field("参考文本语言") {
+                                            Picker("", selection: $promptLang) {
+                                                Text("中文 zh").tag("zh")
+                                                Text("英文 en").tag("en")
+                                                Text("日文 ja").tag("ja")
+                                                Text("自动 auto").tag("auto")
+                                            }.labelsHidden().frame(width: 120)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if kind == "gpt-sovits" {
+                        SettingsNotice(text: "GPT-SoVITS 需先在本机启动 API 服务（如 api_v2.py，默认端口 9880），模型路径与参考音频文件会在调用时传给该服务。")
+                    } else if kind == "piper" {
+                        SettingsNotice(text: "Piper 合成需要本机安装 piper 可执行文件（brew install piper 或下载官方二进制）；仅导入 .onnx 模型而没有可执行文件时会提示缺失。")
+                    } else {
+                        SettingsNotice(text: "本地 OpenAI 兼容服务需支持 POST /audio/speech，返回音频字节（mp3/wav/ogg 等）。例如 Kokoro-FastAPI、LocalAI、LM Studio 本地 TTS。")
                     }
                 }
-            }
-            HStack {
-                TextField("手动添加一条记忆事实", text: $newFact)
-                Button("添加") {
-                    store.addMemoryFact(newFact)
-                    newFact = ""
-                }.disabled(newFact.trimmingCharacters(in: .whitespaces).isEmpty)
+                .padding(18)
             }
             Divider()
-            Text("RAG 文档（\(store.ragDocuments.count)）").font(.caption.bold())
-            ForEach(store.ragDocuments) { doc in
-                HStack(alignment: .top) {
-                    Toggle("", isOn: Binding(
-                        get: { doc.enabled },
-                        set: { _ in store.toggleRagDocument(doc.id) }
-                    )).labelsHidden()
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(doc.title).font(.caption.bold())
-                        Text(doc.content).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
-                    }
-                    Spacer()
-                    Button("删除", role: .destructive) { store.deleteRagDocument(doc.id) }
-                }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }.lmButton(.secondary, size: .small)
+                Button(isNew ? "添加" : "保存") { save() }.lmButton(.primary, size: .small)
+                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
-            VStack(alignment: .leading, spacing: 6) {
-                TextField("文档标题", text: $ragTitle)
-                TextField("标签（空格或逗号分隔）", text: $ragTags)
-                TextEditor(text: $ragContent).font(.callout).frame(minHeight: 60)
-                Button("添加 RAG 文档并重建索引") {
-                    store.addRagDocument(title: ragTitle, content: ragContent, tags: ragTags)
-                    ragTitle = ""; ragTags = ""; ragContent = ""
-                }
-                .lmButton(.secondary, size: .small)
-                .disabled(ragContent.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 11)
+        }
+        .frame(width: 680, height: 590)
+        .onAppear {
+            guard !didLoad else { return }
+            didLoad = true
+            guard let m = original else { return }
+            name = m.name; kind = m.kind; modelPath = m.modelPath; modelName = m.modelName
+            executablePath = m.executablePath; endpoint = m.endpoint; voice = m.voice
+            referenceAudio = m.referenceAudio; referenceText = m.referenceText
+            promptLang = m.promptLang.isEmpty ? "zh" : m.promptLang; notes = m.notes
         }
     }
 
-    private var diagnosticsSection: some View {
-        Section("提示词诊断") {
-            Text("在右栏“提示词诊断”标签页可查看每轮的 token 预算分段、世界书命中/跳过原因、记忆与 RAG 召回和历史裁剪。")
-                .font(.caption).foregroundStyle(.secondary)
-            Button("按当前会话计算一次诊断") { store.refreshPromptDiagnostics() }
-                .lmButton(.secondary, size: .small)
-                .disabled(store.currentSession == nil)
+    @ViewBuilder
+    private func field<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            content()
         }
+    }
+
+    private func pickFile(savePath: Bool, directory: Bool) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = !directory
+        panel.canChooseDirectories = directory
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            if savePath { modelPath = url.path } else { executablePath = url.path }
+        }
+    }
+
+    private func save() {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = LocalTTSModel(
+            id: original?.id ?? UUID().uuidString,
+            name: trimmed.isEmpty ? "本地 TTS 服务" : trimmed,
+            kind: kind,
+            modelPath: modelPath.trimmingCharacters(in: .whitespacesAndNewlines),
+            modelName: modelName.trimmingCharacters(in: .whitespacesAndNewlines),
+            executablePath: executablePath.trimmingCharacters(in: .whitespacesAndNewlines),
+            endpoint: endpoint.trimmingCharacters(in: .whitespacesAndNewlines),
+            voice: voice.trimmingCharacters(in: .whitespacesAndNewlines),
+            referenceAudio: referenceAudio.trimmingCharacters(in: .whitespacesAndNewlines),
+            referenceText: referenceText.trimmingCharacters(in: .whitespacesAndNewlines),
+            promptLang: promptLang,
+            notes: notes.trimmingCharacters(in: .whitespacesAndNewlines),
+            importedAt: original?.importedAt ?? isoNowString()
+        )
+        onSave(model)
+        dismiss()
     }
 }

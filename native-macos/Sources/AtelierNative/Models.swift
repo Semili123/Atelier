@@ -292,6 +292,8 @@ extension SessionItem {
 struct PresetPromptItem: Identifiable, Hashable {
     let id: String
     let name: String
+    /// SillyTavern / dsh-tavern 风格的提示词块标识（如 main、chatHistory、charDescription、worldInfoBefore 等）。
+    let identifier: String
     /// system / user / assistant / marker
     let role: String
     let content: String
@@ -302,6 +304,7 @@ struct PresetPromptItem: Identifiable, Hashable {
 
     init(
         id: String = UUID().uuidString,
+        identifier: String = "",
         name: String,
         role: String = "system",
         content: String = "",
@@ -311,6 +314,7 @@ struct PresetPromptItem: Identifiable, Hashable {
         marker: Bool = false
     ) {
         self.id = id
+        self.identifier = identifier
         self.name = name
         self.role = role
         self.content = content
@@ -318,6 +322,65 @@ struct PresetPromptItem: Identifiable, Hashable {
         self.injectionPosition = injectionPosition
         self.injectionDepth = injectionDepth
         self.marker = marker
+    }
+
+    var isMarker: Bool { marker || role.lowercased() == "marker" }
+}
+
+/// 导入到本地的 TTS 模型描述：模型文件路径或本地推理接口。
+struct LocalTTSModel: Identifiable, Hashable {
+    let id: String
+    var name: String
+    /// piper / gpt-sovits / openai-local
+    var kind: String
+    var modelPath: String
+    var modelName: String
+    var executablePath: String
+    var endpoint: String
+    var voice: String
+    var referenceAudio: String
+    var referenceText: String
+    var promptLang: String
+    var notes: String
+    let importedAt: String
+
+    init(
+        id: String = UUID().uuidString,
+        name: String,
+        kind: String,
+        modelPath: String = "",
+        modelName: String = "",
+        executablePath: String = "",
+        endpoint: String = "",
+        voice: String = "",
+        referenceAudio: String = "",
+        referenceText: String = "",
+        promptLang: String = "zh",
+        notes: String = "",
+        importedAt: String = isoNowString()
+    ) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.modelPath = modelPath
+        self.modelName = modelName
+        self.executablePath = executablePath
+        self.endpoint = endpoint
+        self.voice = voice
+        self.referenceAudio = referenceAudio
+        self.referenceText = referenceText
+        self.promptLang = promptLang
+        self.notes = notes
+        self.importedAt = importedAt
+    }
+
+    var kindLabel: String {
+        switch kind.lowercased() {
+        case "piper": return "Piper ONNX"
+        case "gpt-sovits": return "GPT-SoVITS"
+        case "openai-local": return "本地 OpenAI 兼容"
+        default: return kind
+        }
     }
 }
 

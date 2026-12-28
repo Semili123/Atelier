@@ -318,12 +318,14 @@ def write_readme(path: Path, version: str, arch: str, source_commit: str, target
 灯下（Fablewick）的纯 AppKit / SwiftUI 原生版（无 WKWebView，不依赖 Tauri 网页壳）。应用与图标已完成品牌升级；为保持数据目录（`com.atelier.mac`）、API Key 与自动升级链路连续，技术包名仍沿用 `Atelier.app` 与 `Atelier-<版本>-macos-{arch}.zip`。本包由统一迭代发布脚本生成于 {stamp}，对应 Git 提交 `{source_commit}`。
 
 ## 当前能力
-- 三栏原生界面：左侧「人物卡 + 游玩会话」统一侧栏，中栏「对话 / 画廊」与输入区，右栏「酒馆状态 / 本局设置 / 提示词诊断 / 人物卡详情」，`⌘,` 设置窗口含模型与 API、提示词、记忆与世界书、外观、扩展与语音、数据六页签
-- 灯下动效与按钮规范：短弹簧按压、悬停提亮、页签滑动下划线、面板显隐、画廊卡片悬停抬升、输入框聚焦暖光、正文流式平滑贴底滚动；primary / secondary / soft / ghost / danger 五类按钮与四档尺寸，自动遵循系统「减弱动态效果」
+- 三栏原生界面：左侧「人物卡 + 游玩会话」统一侧栏，中栏「对话 / 画廊」与输入区，右栏「酒馆状态 / 本局设置 / 提示词诊断 / 人物卡详情」；`⌘,` 设置窗口升级为左侧分组导航 + 卡片化排版（模型与 API、提示词预设、世界书与记忆、外观与阅读、扩展与语音、数据与备份）
+- 灯下动效与按钮规范：短弹簧按压、悬停提亮、页签滑动下划线、面板显隐、画廊卡片悬停抬升、输入框聚焦暖光；流式正文刷新与贴底滚动提速到约 60fps；primary / secondary / soft / ghost / danger 五类按钮与四档尺寸，自动遵循系统「减弱动态效果」
 - 会话与数据安全：新建/分支/重命名/归档/删除、消息编辑/删除/从此分支、时间线检查点回滚/撤销、自动备份保留 5 份、备份包导出/导入、分片外部修改 mtime 保护
-- 提示词与世界书：预设条目、宏变量指令与条件宏、角色卡高级提示字段、世界书次关键词/正则键/整词匹配/深度注入、Token 预算裁剪、提示词诊断
-- 记忆与 RAG：会话记忆总结、事实提取、记忆簿管理、本地 384 维向量索引、RAG 文档召回与重建
-- 卡片、群聊与扩展：角色卡可视化编辑、PNG/JSON 导入导出、卡片体检、AI 改卡；多角色群聊、@点名与轮流发言；SillyTavern 正则导入导出、JavaScriptCore 本地扩展、TTS 朗读
+- 模型与 API：参考主流 Agent 工具的自定义提供商界面，内置提供商模板、连接配置、API Key 显示/隐藏、模型搜索、全部/显示/隐藏筛选、批量显示隐藏与获取模型/测试连接
+- 提示词与世界书对齐 SillyTavern / dsh-tavern：提示词块 `identifier` 与 `prompt_order`、`main / worldInfoBefore / charDescription / worldInfoAfter / dialogueExamples / chatHistory / jailbreak` 标记装配、注入位置与深度、酒馆预设 JSON 导入导出；世界书扫描深度/预算/条目上限、位置 0-7、次关键词/selectiveLogic、概率、分组权重、递归保护、Sticky/Cooldown/Delay、触发类型，独立世界书管理与会话绑定、酒馆 World Info JSON 导入导出
+- 记忆与 RAG：会话记忆总结、事实提取、记忆簿管理、本地 384 维向量索引、RAG 文档召回与重建（已合并至「世界书与记忆」）
+- 卡片、群聊与扩展：角色卡可视化编辑、PNG/JSON 导入导出、卡片体检、AI 改卡；多角色群聊、@点名与轮流发言；SillyTavern 正则导入导出、JavaScriptCore 本地扩展
+- 本地离线 TTS：本机 macOS 系统语音，或导入本地 TTS 模型（Piper ONNX 本地进程、GPT-SoVITS 本地 HTTP、本地 OpenAI 兼容 `/audio/speech` 服务及 manifest 识别），支持模型管理、语速与测试朗读；已移除旧远程 TTS、提示词诊断重复入口等冗余功能
 - 对话与画廊：OpenAI 兼容 / Anthropic / Ollama 流式与非流式、思考等级、多版本切换、API AI 绘画与画廊（画风/反向词/重绘替换/导出原图）
 - 品牌：灯下（Fablewick）—— 灯焰、书页与灯弧组成的新图标，全界面暖琥珀强调色与原生材质
 

@@ -99,20 +99,23 @@ final class Store: ObservableObject {
     @Published var showSessionManager: Bool = false
     @Published var showCardEditor: Bool = false
     @Published var cardEditorId: String? = nil
-    @Published var showGroupSettings: Bool = false
 
-    // 批次2/3/5：上下文预算、记忆增强、向量检索、TTS 与扩展设置
+    // 上下文预算、世界书扫描、记忆增强、向量检索、本地 TTS 与扩展设置
     @Published var contextBudgetRatio: Double = 0.35
+    @Published var loreScanDepth: Int = 12
+    @Published var loreBudgetRatio: Double = 0.25
+    @Published var loreMaxEntries: Int = 24
     @Published var memoryEnhancement: Bool = false
     @Published var ragEnabled: Bool = true
     @Published var ragTopK: Int = 6
     @Published var vectorSearchEnabled: Bool = true
-    @Published var vectorMode: String = "local"
     @Published var ttsAutoRead: Bool = false
-    @Published var ttsModel: String = "tts-1"
-    @Published var ttsVoice: String = "alloy"
     @Published var ttsSpeed: Double = 1.0
-    @Published var ttsFormat: String = "mp3"
+    /// system = macOS 本地系统语音；localModel = 导入的本地 TTS 模型
+    @Published var ttsEngineKind: String = "system"
+    @Published var ttsSystemVoice: String = ""
+    @Published var ttsLocalModels: [LocalTTSModel] = []
+    @Published var ttsSelectedModelId: String = ""
     @Published var ttsNotice: String? = nil
     @Published var isSpeaking: Bool = false
     @Published var promptDiagnostics: PromptDiagnostics? = nil
@@ -245,11 +248,19 @@ final class Store: ObservableObject {
                 )
             }
             contextBudgetRatio = JSONField.double(settings["contextBudgetRatio"], default: 0.35)
+            loreScanDepth = max(1, min(40, JSONField.int(settings["loreScanDepth"], default: 12)))
+            loreBudgetRatio = max(0.05, min(0.5, JSONField.double(settings["loreBudgetRatio"], default: 0.25)))
+            loreMaxEntries = max(1, min(64, JSONField.int(settings["loreMaxEntries"], default: 24)))
             memoryEnhancement = JSONField.bool(settings["memoryEnhancement"])
             ragEnabled = JSONField.bool(settings["ragEnabled"], default: true)
             ragTopK = max(1, min(20, JSONField.int(settings["ragTopK"], default: 6)))
             vectorSearchEnabled = JSONField.bool(settings["vectorSearchEnabled"], default: true)
-            vectorMode = JSONField.string(settings["vectorMode"], default: "local")
+            ttsAutoRead = JSONField.bool(settings["ttsAutoRead"])
+            ttsSpeed = max(0.5, min(2.0, JSONField.double(settings["ttsSpeed"], default: 1.0)))
+            ttsEngineKind = JSONField.string(settings["ttsEngineKind"], default: "system")
+            ttsSystemVoice = JSONField.string(settings["ttsSystemVoice"])
+            ttsSelectedModelId = JSONField.string(settings["ttsSelectedModelId"])
+            ttsLocalModels = ShardParsing.parseTTSModels(settings["ttsLocalModels"])
             let rawProviders = JSONField.list(meta["providers"]).compactMap { $0 as? [String: Any] }
             var parsedProviders: [ProviderConfig] = []
             var modelSet: [String] = []
@@ -1008,7 +1019,7 @@ final class Store: ObservableObject {
 
         captureAutoCheckpoint("重新生成前")
         let history = session.messages.enumerated().filter { $0.offset != assistantIndex }.map { $0.element }
-        let built = buildPromptForCurrent(character: character, session: session, history: history, extraInstruction: extraInstruction)
+        let built = buildPromptForCurrent(character: character, session: session, history: history, extraInstruction: extraInstruction, generationType: "regenerate")
         beginGeneration(
             sessionKey: session.key,
             target: .regenerate(messageIndex: assistantIndex),
@@ -1052,12 +1063,13 @@ final class Store: ObservableObject {
             reasoningEffort = level.apiEffort
             thinkingBudget = level.thinkingBudget
         }
+        let usePresetSampling = preset?.usePresetSampling ?? true
         let cfg = ChatStreamConfig(
             provider: provider,
             apiKey: apiKey,
             model: model,
-            temperature: preset?.temperature ?? 0.85,
-            topP: preset?.topP ?? 0.95,
+            temperature: usePresetSampling ? (preset?.temperature ?? 0.85) : 0.85,
+            topP: usePresetSampling ? (preset?.topP ?? 0.95) : 0.95,
             maxTokens: nil,
             stream: streaming,
             reasoningMode: reasoningMode,
@@ -1132,7 +1144,8 @@ final class Store: ObservableObject {
     private func absorbStreamDelta(_ delta: String) {
         streamBuffer += delta
         let now = Date()
-        if now.timeIntervalSince(lastStreamPublish) >= 0.05 {
+        // 约 60fps 刷新正文，避免高频 token 更新导致卡顿，也不再以 20fps 阶梯式追赶。
+        if now.timeIntervalSince(lastStreamPublish) >= 1.0 / 60.0 {
             streamingText = streamBuffer
             lastStreamPublish = now
         }
@@ -1811,6 +1824,72 @@ enum SelfTest {
         ))
         check(!wholeMiss.matchedLoreTitles.contains("整词键"), "wholeWord 整词匹配不会命中子串")
 
+        // 提示词/世界书对齐 SillyTavern 与 dsh-tavern：标记顺序、深度注入块、世界书位置/触发类型、ST 预设导入
+        let stBlocks: [PresetPromptItem] = [
+            PresetPromptItem(identifier: "main", name: "Main", role: "marker", marker: true),
+            PresetPromptItem(identifier: "worldInfoBefore", name: "World Info Before", role: "marker", marker: true),
+            PresetPromptItem(identifier: "charDescription", name: "Char Description", role: "marker", marker: true),
+            PresetPromptItem(identifier: "chatHistory", name: "Chat History", role: "marker", marker: true),
+            PresetPromptItem(identifier: "jailbreak", name: "Jailbreak", role: "marker", marker: true),
+            PresetPromptItem(identifier: "custom-depth", name: "深度块", role: "system", content: "预设深度块X", enabled: true, injectionPosition: 1, injectionDepth: 1)
+        ]
+        let stPreset = PresetInfo(id: "st-preset", name: "ST 对齐预设", temperature: 0.65, topP: 0.92, systemPrompt: "旧字段系统提示", authorNote: "作者注A", worldEntries: [], prompts: stBlocks, usePresetSampling: true, contextBudgetRatio: 0.4)
+        let stCard = CharacterCard(
+            id: "st-card", name: "阿雨", description: "ST角色描述", personality: "沉静", scenario: "雨夜港口", firstMessage: "", alternateGreetings: [], tags: [], avatarURL: nil, portraitURL: nil,
+            loreEntries: [
+                LoreEntry(id: "st-w0", title: "角色前世界", keys: ["迷雾"], content: "角色前内容", position: 0),
+                LoreEntry(id: "st-w1", title: "角色后世界", keys: ["迷雾"], content: "角色后内容", position: 1),
+                LoreEntry(id: "st-w2", title: "作者注顶世界", keys: ["迷雾"], content: "作者注顶内容", position: 2),
+                LoreEntry(id: "st-w4", title: "深度世界", keys: ["迷雾"], content: "深度世界内容", position: 4, depth: 0),
+                LoreEntry(id: "st-wtrig", title: "仅继续触发", keys: ["迷雾"], content: "仅继续内容", triggers: ["continue"])
+            ], creatorNotes: "", systemPrompt: ""
+        )
+        let stHistory = [
+            ChatMessage(id: "st-h1", role: "user", content: "码头起了迷雾。", createdAt: FormattingHelpers.nowISO()),
+            ChatMessage(id: "st-h2", role: "assistant", content: "灯塔还亮着。", createdAt: FormattingHelpers.nowISO())
+        ]
+        let stBuilt = PromptEngine.assemble(PromptEngine.Input(
+            card: stCard, preset: stPreset, userName: "龙飞", userDescription: "旅人", history: stHistory, contextLength: 8192, extraInstruction: "",
+            worldBooks: [], sessionWorldBookIds: [], memorySummary: "", memoryBook: [], ragDocuments: [], sessionMacroVariables: [:], globalMacroVariables: [:], extensions: [], textRules: [], model: "m", contextBudgetRatio: 0.35, ragTopK: 4, vectorEnabled: false, sessionMessages: stHistory,
+            loreScanDepth: 4, loreBudgetRatio: 0.25, loreMaxEntries: 16, generationType: "normal"
+        ))
+        let stSys = stBuilt.messages.first?.content ?? ""
+        let stAll = stBuilt.messages.map { $0.content }.joined(separator: "\n")
+        let idxBefore = stSys.range(of: "角色前内容")?.lowerBound
+        let idxDesc = stSys.range(of: "ST角色描述")?.lowerBound
+        let idxAfter = stSys.range(of: "角色后内容")?.lowerBound
+        let orderOK = (idxBefore != nil && idxDesc != nil && idxAfter != nil) ? (idxBefore! < idxDesc! && idxDesc! < idxAfter!) : false
+        check(orderOK && stSys.contains("作者注A") && stSys.contains("作者注顶内容") && !stSys.contains("Jailbreak"), "ST 标记装配：worldInfoBefore → charDescription → worldInfoAfter 且 jailbreak 标记不泄漏正文")
+        check(stAll.contains("预设深度块X") && stAll.contains("深度世界内容") && !stAll.contains("仅继续内容") && stBuilt.matchedLoreTitles.contains("深度世界"), "预设注入位置=1 块与世界书 position=4 进入深度注入，普通生成过滤仅继续触发词条")
+        // 深度块应位于聊天轮次中（不是 system 消息）
+        let stDepthTurns = stBuilt.messages.dropFirst().map { $0.role + ":" + $0.content }
+        check(stDepthTurns.contains(where: { $0.hasPrefix("system:预设深度块X") }) && stDepthTurns.contains(where: { $0.hasPrefix("system:深度世界内容") }), "深度注入块作为聊天轮次插入在历史附近")
+        let stContBuilt = PromptEngine.assemble(PromptEngine.Input(
+            card: stCard, preset: stPreset, userName: "龙飞", userDescription: "旅人", history: stHistory, contextLength: 8192, extraInstruction: "",
+            worldBooks: [], sessionWorldBookIds: [], memorySummary: "", memoryBook: [], ragDocuments: [], sessionMacroVariables: [:], globalMacroVariables: [:], extensions: [], textRules: [], model: "m", contextBudgetRatio: 0.35, ragTopK: 4, vectorEnabled: false, sessionMessages: stHistory,
+            loreScanDepth: 4, loreBudgetRatio: 0.25, loreMaxEntries: 16, generationType: "continue"
+        ))
+        check(stContBuilt.matchedLoreTitles.contains("仅继续触发"), "世界书 triggers 按生成类型过滤（continue 场景命中仅继续触发词条）")
+        let stPresetJSON = """
+        {"name":"导入测试 ST","prompts":[{"identifier":"main","name":"Main","role":"system","content":"主提示","marker":true,"enabled":true},{"identifier":"chatHistory","name":"Chat History","role":"system","content":"","marker":true,"enabled":true},{"identifier":"custom","name":"文风","role":"system","content":"克制","enabled":true,"injection_position":1,"injection_depth":2}],"prompt_order":[{"character_id":100001,"order":[{"identifier":"main","enabled":true},{"identifier":"custom","enabled":true},{"identifier":"chatHistory","enabled":true}]}],"temperature":0.65,"top_p":0.92,"systemPrompt":"旧字段","authorNote":"作者注"}
+        """.data(using: .utf8)!
+        if let importedPreset = store.importPresetJSON(stPresetJSON, fallbackName: "ST导入") {
+            let ids = importedPreset.prompts.map { $0.identifier }
+            check(ids == ["main", "custom", "chatHistory"] && importedPreset.prompts[0].isMarker && importedPreset.prompts[1].injectionPosition == 1 && importedPreset.prompts[1].injectionDepth == 2 && abs(importedPreset.temperature - 0.65) < 0.001 && abs(importedPreset.topP - 0.92) < 0.001 && importedPreset.usePresetSampling, "SillyTavern 预设 JSON 导入：prompt_order/identifier/深度注入/采样参数")
+            _ = store.deletePreset(importedPreset.id)
+        } else {
+            check(false, "SillyTavern 预设 JSON 导入：prompt_order/identifier/深度注入/采样参数")
+        }
+        let stWorldJSON = """
+        {"entries":{"0":{"uid":0,"key":["雾"],"keysecondary":["灯"],"comment":"港雾","content":"港口有雾。","constant":false,"order":10,"position":1,"depth":3,"role":2,"probability":80,"disable":false,"selectiveLogic":3,"group":"天气","groupWeight":120,"caseSensitive":true,"matchWholeWords":true,"excludeRecursion":true,"preventRecursion":true,"delay":2,"triggers":[1,4]}}}
+        """.data(using: .utf8)!
+        if let importedWorld = store.importWorldBookJSON(stWorldJSON, fallbackName: "ST世界书").first, let entry = importedWorld.entries.first {
+            check(entry.title == "港雾" && entry.keys == ["雾"] && entry.secondaryKeys == ["灯"] && entry.position == 1 && entry.depth == 3 && entry.role == 2 && entry.probability == 80 && entry.selectiveLogic == 3 && entry.group == "天气" && entry.groupWeight == 120 && entry.caseSensitive && entry.wholeWord && entry.excludeRecursion && entry.preventRecursion && entry.delay == 2 && entry.triggers == ["1", "4"], "SillyTavern 世界书 JSON 导入：disable/selectiveLogic/分组/递归/延迟/triggers")
+            _ = store.deleteWorldBook(importedWorld.id)
+        } else {
+            check(false, "SillyTavern 世界书 JSON 导入：disable/selectiveLogic/分组/递归/延迟/triggers")
+        }
+
         let longHistory: [ChatMessage] = (0..<24).map { i in
             ChatMessage(id: "long-\(i)", role: i % 2 == 0 ? "user" : "assistant", content: "这是第\(i)条很长的历史消息" + String(repeating: "剧情", count: 70), createdAt: FormattingHelpers.nowISO())
         }
@@ -1822,7 +1901,7 @@ enum SelfTest {
         check((budgetBuilt.messages.first?.content ?? "").contains("旧记忆总结") && (budgetBuilt.messages.first?.content ?? "").contains("周末去看海"), "记忆总结与记忆簿事实进入系统提示词")
 
         // 批次 3：向量索引、RAG/记忆召回与事实解析
-        let embA = VectorWorldEngine.embedLocal("海港城的灯塔终年亮着"), embB = VectorWorldEngine.embedLocal("海港城的灯塔终年亮着"), embC = VectorWorldEngine.embedLocal("数学考试题目")
+        let embA = VectorWorldEngine.embedLocal("海港城的灯塔终年亮着"), embB = VectorWorldEngine.embedLocal("海港城的灯塔终年亮着")
         check(embA.count == 384 && embA == embB && VectorWorldEngine.cosine(embA, embB) > 0.99 && VectorWorldEngine.similarity(query: "海港城灯塔", text: "海港城的灯塔终年亮着") > VectorWorldEngine.similarity(query: "海港城灯塔", text: "数学考试题目"), "本地 384 维特征哈希向量确定性、相似度排序合理")
         let vecDir = tmpRoot.appendingPathComponent("data")
         _ = try? VectorIndexStore.save(namespace: "selftest", items: [("a", "海港城灯塔与古老家族"), ("b", "完全无关的篮球比赛得分记录")], dataDirectory: vecDir)
@@ -1856,9 +1935,15 @@ enum SelfTest {
         let hookObj = ExtensionRuntime.execute(script: "return { text: String(context.messages.length) + '条:' + context.worldEntries.length };", hook: "afterResponse", text: "回复", messages: [["role": "user", "content": "hi"]], worldEntries: [["title": "w"]], characterName: "阿雨", userName: "龙飞")
         let hookErr = ExtensionRuntime.execute(script: "throw new Error('boom');", hook: "beforePrompt", text: "x", messages: [], worldEntries: [])
         check(hookOK.text == "系统提示:beforePrompt:阿雨" && hookOK.error == nil && hookObj.text == "1条:1" && hookErr.error?.contains("boom") == true, "扩展脚本运行时（JavaScriptCore）支持字符串/{text} 返回并捕获错误")
-        let ttsURL = try? TTSEngine.endpointURL(baseURL: "https://api.example.com/v1/chat/completions")
         let ttsSegments = TTSEngine.splitSegments("第一句。第二句！" + String(repeating: "长", count: 420))
-        check(ttsURL?.absoluteString == "https://api.example.com/v1/audio/speech" && ttsSegments.count >= 2 && !TTSEngine.voices.isEmpty && !TTSEngine.formats.isEmpty, "TTS 端点归一化 / 分段 / 音色格式常量")
+        let ttsProbeDir = tmpRoot.appendingPathComponent("tts-probe-model")
+        try? FileManager.default.createDirectory(at: ttsProbeDir, withIntermediateDirectories: true)
+        let ttsManifest: [String: Any] = ["name": "本地 Kokoro", "engine": "openai-local", "endpoint": "http://127.0.0.1:8880/v1/audio/speech", "model": "kokoro", "voice": "af_heart"]
+        if let mdata = try? JSONSerialization.data(withJSONObject: ttsManifest) {
+            try? mdata.write(to: ttsProbeDir.appendingPathComponent("tts-model.json"))
+        }
+        let ttsDetected = TTSEngine.detectModel(at: ttsProbeDir)
+        check(ttsSegments.count >= 2 && !TTSEngine.systemVoices().isEmpty && ttsDetected?.kind == "openai-local" && ttsDetected?.kindLabel == "本地 OpenAI 兼容" && ttsDetected?.endpoint.contains("audio/speech") == true && ttsDetected?.name == "本地 Kokoro", "本地 TTS 分段 / 系统语音列表 / manifest 模型识别")
 
         // 批次 5：角色卡 PNG/JSON 往返、导入导出、体检与 AI 改卡白名单
         let pngCard = CharacterCard(

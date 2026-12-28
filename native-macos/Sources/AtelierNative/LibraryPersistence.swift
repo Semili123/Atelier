@@ -37,7 +37,7 @@ extension Store {
             ]
             d["prompts"] = p.prompts.map { item -> [String: Any] in
                 var pd: [String: Any] = [
-                    "id": item.id, "name": item.name, "role": item.role, "content": item.content,
+                    "id": item.id, "identifier": item.identifier, "name": item.name, "role": item.role, "content": item.content,
                     "enabled": item.enabled, "injection_position": item.injectionPosition,
                     "injection_depth": item.injectionDepth
                 ]
@@ -93,8 +93,17 @@ extension Store {
         settings["ragEnabled"] = ragEnabled
         settings["ragTopK"] = ragTopK
         settings["vectorSearchEnabled"] = vectorSearchEnabled
-        settings["vectorMode"] = vectorMode
+        settings["loreScanDepth"] = loreScanDepth
+        settings["loreBudgetRatio"] = loreBudgetRatio
+        settings["loreMaxEntries"] = loreMaxEntries
+        settings["ttsAutoRead"] = ttsAutoRead
+        settings["ttsSpeed"] = ttsSpeed
+        settings["ttsEngineKind"] = ttsEngineKind
+        settings["ttsSystemVoice"] = ttsSystemVoice
+        settings["ttsSelectedModelId"] = ttsSelectedModelId
+        settings["ttsLocalModels"] = ttsLocalModels.map { ShardParsing.ttsModelDict($0) }
         meta["settings"] = settings
+        meta["activePresetId"] = activePresetId
         meta["globalMacroVariables"] = globalMacroVariables
         meta["groups"] = groups.map { g -> [String: Any] in
             ["id": g.id, "name": g.name, "memberIds": g.memberIds, "speakingMode": g.speakingMode, "currentSpeakerId": g.currentSpeakerId, "combinedWorldBook": g.combinedWorldBook, "enableAllMembers": g.enableAllMembers]
