@@ -723,7 +723,7 @@ enum MvuRules {
     }
 
     /// 检查单个变量是否满足 limits；返回 nil 表示通过，否则返回 (错误信息, clamp 后的值)。
-    private static func checkLimit(_ rule: MvuLimitRule, before: MvuValue?, after: MvuValue?) -> (message: String?, clamped: MvuValue?) {
+    private static func checkLimit(_ rule: MvuLimitRule, before: MvuValue?, after: MvuValue?, allowClamp: Bool = true) -> (message: String?, clamped: MvuValue?) {
         guard let after, after != .null else { return (nil, nil) }
         let pathText = "/stat_data/" + rule.segments.joined(separator: "/")
         if rule.meter {
@@ -732,19 +732,19 @@ enum MvuRules {
             let capFixed = rule.cap.map { Int($0) }
             let capMax = rule.max.map { Int($0) }
             if cur < minV {
-                if rule.clamp { return (nil, .string("\(minV)/\(cap)")) }
+                if rule.clamp && allowClamp { return (nil, .string("\(minV)/\(cap)")) }
                 return ("\(pathText) 当前值不能小于 \(minV)", nil)
             }
             if let cf = capFixed, cap != cf {
-                if rule.clamp { return (nil, .string("\(min(cur, cf))/\(cf)")) }
+                if rule.clamp && allowClamp { return (nil, .string("\(min(cur, cf))/\(cf)")) }
                 return ("\(pathText) 上限固定为 \(cf)", nil)
             }
             if let cm = capMax, cap > cm {
-                if rule.clamp { let c = min(cur, cm); return (nil, .string("\(c)/\(cm)")) }
+                if rule.clamp && allowClamp { let c = min(cur, cm); return (nil, .string("\(c)/\(cm)")) }
                 return ("\(pathText) 上限不能超过 \(cm)", nil)
             }
             if cur > cap {
-                if rule.clamp { return (nil, .string("\(cap)/\(cap)")) }
+                if rule.clamp && allowClamp { return (nil, .string("\(cap)/\(cap)")) }
                 return ("\(pathText) 当前值不能超过上限 \(cap)", nil)
             }
             return (nil, nil)
@@ -755,7 +755,7 @@ enum MvuRules {
         if let numBefore = finiteNumber(before), let numAfter = finiteNumber(after), let maxStep = rule.maxStep {
             let diff = numAfter - numBefore
             if abs(diff) > maxStep + 1e-9 {
-                if rule.clamp {
+                if rule.clamp && allowClamp {
                     let target = numBefore + (diff > 0 ? maxStep : -maxStep)
                     return (nil, .number(target))
                 }
@@ -773,7 +773,7 @@ enum MvuRules {
             if let mn = rule.min, target < mn { target = mn; changed = true }
             if let mx = rule.max, target > mx { target = mx; changed = true }
             if changed {
-                if rule.clamp { return (nil, .number(target)) }
+                if rule.clamp && allowClamp { return (nil, .number(target)) }
                 if let mn = rule.min, num < mn { return ("\(pathText) 不能小于 \(mn)", nil) }
                 if let mx = rule.max, num > mx { return ("\(pathText) 不能大于 \(mx)", nil) }
             }
@@ -785,27 +785,64 @@ enum MvuRules {
         rule.segments.count == segments.count && segmentMatch(rule.segments, segments)
     }
 
-    /// 校验并（必要时）把 changed 值收回到 limits 允许范围内；任何违反且不可 clamp 的变量都会让整批失败。
-    static func enforceLimits(before: [String: Any], after: [String: Any], changes: [MvuChange]) -> Result<[String: Any], MvuError> {
+    /// 一次写入选定的来源（对齐 dsh-tavern write gate 的 source）。
+    enum MvuWriteSource: String {
+        case settlement   // 后台模型结算 / 重放 LLM 补丁
+        case opening      // 开场白 / [InitVar] 初始化
+        case migration    // 旧数据迁移 / 重建
+        case panel        // 变量编辑器手动编辑
+        case checkpoint   // 时间线检查点回滚 / 撤销回退
+        case rules        // 规则工具
+        case widget, script, plugin
+
+        /// 非结算来源可把 clamp:true 的越界值收回边界；结算来源一律拒绝越界（与 dsh write gate 一致）。
+        var allowsClamp: Bool { self != .settlement }
+    }
+
+    /// 校验并（必要时）把 changed 值收回到 limits 允许范围内；allowClamp=false 时（结算来源）clamp:true 的越界也整批拒绝。
+    static func enforceLimits(before: [String: Any], after: [String: Any], changes: [MvuChange], allowClamp: Bool = true) -> Result<[String: Any], MvuError> {
+        switch admitWrite(before: before, after: after, changes: changes, source: allowClamp ? .panel : .settlement) {
+        case .failure(let e): return .failure(e)
+        case .success(let payload): return .success(payload.next)
+        }
+    }
+
+    /// 统一写入闸门（对齐 dsh-tavern mvu-write-gate）：只校验本次变更涉及的字段，clamp 按来源决定收回或拒绝。
+    static func admitWrite(before: [String: Any], after: [String: Any], changes: [MvuChange], source: MvuWriteSource, external: [String: Any]? = nil) -> Result<(next: [String: Any], clamped: [MvuChange]), MvuError> {
         let rules = limits(from: before.isEmpty ? after : before)
-        guard !rules.isEmpty, !changes.isEmpty else { return .success(after) }
+        guard !rules.isEmpty, !changes.isEmpty else { return .success((after, [])) }
         var node = MvuValue(any: after)
         let beforeNode = MvuValue(any: before)
+        var clamped: [MvuChange] = []
         for change in changes {
             let segs = pointerSegments(change.path)
             guard !segs.isEmpty else { continue }
             for rule in rules where limitApplies(rule, segments: segs) {
                 let oldVal = getAt(beforeNode, segments: segs)
                 let newVal = getAt(node, segments: segs)
-                let res = checkLimit(rule, before: oldVal, after: newVal)
+                let res = checkLimit(rule, before: oldVal, after: newVal, allowClamp: source.allowsClamp)
                 if let message = res.message { return .failure(.message(message)) }
-                if let clamped = res.clamped, clamped != newVal {
-                    _ = setAt(&node, segments: segs, value: clamped)
+                if let fixed = res.clamped, fixed != newVal {
+                    _ = setAt(&node, segments: segs, value: fixed)
+                    clamped.append(MvuChange(path: change.path, op: change.op, before: oldVal, after: fixed))
                 }
             }
         }
         guard let any = node.anyValue as? [String: Any] else { return .failure(.message("变量根节点不是对象")) }
-        return .success(any)
+        return .success((any, clamped))
+    }
+
+    /// 宿主/规则写入补丁（开场白、迁移、变量面板）：不经过 LLM 分类清洗（可写 code-only 字段），但必须通过统一写入闸门。
+    static func applyHostPatches(state: [String: Any], operations: [MvuPatchOperation], source: MvuWriteSource, external: [String: Any]? = nil) -> Result<(next: [String: Any], changes: [MvuChange], clamped: [MvuChange]), MvuError> {
+        guard !operations.isEmpty else { return .success((state, [], [])) }
+        switch MvuEngine.applyPatches(current: state, operations: operations) {
+        case .failure(let e): return .failure(e)
+        case .success(let payload):
+            switch admitWrite(before: state, after: payload.next, changes: payload.changes, source: source, external: external) {
+            case .failure(let e): return .failure(e)
+            case .success(let gated): return .success((gated.next, payload.changes, gated.clamped))
+            }
+        }
     }
 
     /// 统一的 LLM 补丁入口：分类清洗（code-only 丢弃 / deltaOnly 约束 / 混合容器保护）→ 原子应用 → limits 校验与 clamp。
@@ -819,10 +856,10 @@ enum MvuRules {
         switch MvuEngine.applyPatches(current: state, operations: sanitized) {
         case .failure(let e): return .failure(e)
         case .success(let payload):
-            switch enforceLimits(before: state, after: payload.next, changes: payload.changes) {
+            switch admitWrite(before: state, after: payload.next, changes: payload.changes, source: .settlement, external: external) {
             case .failure(let e): return .failure(e)
-            case .success(let adjusted):
-                return .success((adjusted, payload.changes))
+            case .success(let gated):
+                return .success((gated.next, payload.changes))
             }
         }
     }
@@ -853,5 +890,31 @@ extension CharacterCard {
         guard !externalDshTavernJSON.isEmpty, let data = externalDshTavernJSON.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], !obj.isEmpty else { return nil }
         return obj
+    }
+}
+
+
+extension MvuRules {
+    /// 计算两份 stat_data 的叶子差异（忽略 $meta），供检查点恢复等整状态写入通过统一写闸门。
+    static func diffValueChanges(before: [String: Any], after: [String: Any]) -> [MvuChange] {
+        let beforeNode = MvuValue(any: before)
+        let afterNode = MvuValue(any: after)
+        var out: [MvuChange] = []
+        func walk(_ bv: MvuValue, _ av: MvuValue, segs: [String]) {
+            if bv == av { return }
+            if case .object(let bd) = bv, case .object(let ad) = av {
+                let keys = Set(bd.keys).union(ad.keys).subtracting(["$meta"]).sorted()
+                for k in keys {
+                    let l = bd[k] ?? .null
+                    let r = ad[k] ?? .null
+                    walk(l, r, segs: segs + [k])
+                }
+                return
+            }
+            let path = segs.isEmpty ? "/stat_data" : pointerString(segs, rooted: true)
+            out.append(MvuChange(path: path, op: "replace", before: bv == .null ? nil : bv, after: av == .null ? nil : av))
+        }
+        walk(beforeNode, afterNode, segs: [])
+        return out
     }
 }

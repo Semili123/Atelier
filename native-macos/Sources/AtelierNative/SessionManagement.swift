@@ -412,9 +412,17 @@ extension Store {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
         let stat = (obj["statData"] as? [String: Any]) ?? [:]
         let receipts = MvuEngine.parseReceipts(obj["receipts"])
-        session.mvuStatData = stat
-        session.mvuReceipts = receipts
-        return !stat.isEmpty || !receipts.isEmpty
+        // 检查点恢复/撤销属于整状态宿主写入：与其它入口共用统一写闸门，clamp 越界值而非绕过 limits。
+        let ext = characters.first(where: { $0.id == session.characterId })?.parsedDshTavernExtension()
+        let diffs = MvuRules.diffValueChanges(before: session.mvuStatData, after: stat)
+        switch MvuRules.admitWrite(before: session.mvuStatData, after: stat, changes: diffs, source: .checkpoint, external: ext) {
+        case .failure:
+            return false
+        case .success(let gated):
+            session.mvuStatData = gated.next
+            session.mvuReceipts = receipts
+            return !gated.next.isEmpty || !receipts.isEmpty
+        }
     }
 
     private func snapshot(of session: SessionItem, label: String) -> TimelineCheckpoint {

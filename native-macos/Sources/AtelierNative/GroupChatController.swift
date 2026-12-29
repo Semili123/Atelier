@@ -136,6 +136,7 @@ extension Store {
             item
         }
         let persona = userPersonas.first(where: { $0.id == (session.contextBinding?.personaId ?? defaultPersonaId) }) ?? userPersonas.first
+        let fgSkillBlocks = foregroundSkillPromptBlocks(for: session)
         return PromptEngine.assemble(PromptEngine.Input(
             card: syntheticCard, preset: groupPreset,
             userName: persona?.name ?? personaName, userDescription: persona?.description ?? "",
@@ -148,7 +149,8 @@ extension Store {
             contextBudgetRatio: max(0.5, contextBudgetRatio), ragTopK: ragTopK,
             vectorEnabled: vectorSearchEnabled, sessionMessages: history,
             loreScanDepth: loreScanDepth, loreBudgetRatio: loreBudgetRatio, loreMaxEntries: loreMaxEntries,
-            writingSkillBlock: writingSkillBlock(for: session)
+            writingSkillBlock: fgSkillBlocks.block,
+            writingSkillCatalog: fgSkillBlocks.catalog
         ))
     }
 

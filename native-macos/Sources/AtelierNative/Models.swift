@@ -278,6 +278,10 @@ struct SessionItem: Identifiable, Hashable {
     var regexOverrides: [String: Bool] = [:]
     /// 本局停用的写作 Skill（自定义 Skill id 或世界书 Skill id）
     var disabledWritingSkillIds: [String] = []
+    /// 前台按需加载的写作 Skill id（由 skill 工具选择或用户显式加载；只有已加载的才注入完整正文）
+    var loadedForegroundSkillIds: [String] = []
+    /// 已读取的前台 Skill 参考文件，格式 "<skillId>|<references/xxx.md>"
+    var loadedForegroundSkillRefs: [String] = []
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)

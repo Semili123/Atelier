@@ -263,21 +263,151 @@ extension Store {
         return out
     }
 
-    func writingSkillBlock(for session: SessionItem?, maxChars: Int = 12000) -> String {
+    struct ForegroundSkillBlocks {
+        let catalog: String
+        let block: String
+    }
+
+    /// 一次性计算前台目录与已加载正文块（只扫描一次 writingSkills，避免提示词构建时重复解析世界书 [skill] 条目）。
+    func foregroundSkillPromptBlocks(for session: SessionItem?, maxCatalogChars: Int = 4000, maxBlockChars: Int = 12000) -> ForegroundSkillBlocks {
+        let skills = writingSkills(for: session)
+        guard !skills.isEmpty else { return ForegroundSkillBlocks(catalog: "", block: "") }
+        let loaded = Set(session?.loadedForegroundSkillIds ?? [])
+        return ForegroundSkillBlocks(
+            catalog: renderForegroundCatalog(skills: skills, loaded: loaded, maxChars: maxCatalogChars),
+            block: renderForegroundBlock(skills: skills.filter { loaded.contains($0.id) }, loadedRefs: session?.loadedForegroundSkillRefs ?? [], maxChars: maxBlockChars)
+        )
+    }
+
+    /// `<available_skills>` 前台 Skill 目录：列出本局启用的写作 Skill 名称、简介与参考文件路径，不含正文。
+    func foregroundSkillCatalog(for session: SessionItem?, maxChars: Int = 4000) -> String {
         let skills = writingSkills(for: session)
         guard !skills.isEmpty else { return "" }
-        var parts: [String] = ["[写作 Skill]（本局已启用以下写作指引，请按相关场景遵循；它们不改变既定剧情事实）"]
+        return renderForegroundCatalog(skills: skills, loaded: Set(session?.loadedForegroundSkillIds ?? []), maxChars: maxChars)
+    }
+
+    /// 已加载的前台写作 Skill 正文块：只包含本局已通过 skill 工具加载（或显式标记已加载）的 Skill 与已读取的参考文件。
+    func writingSkillBlock(for session: SessionItem?, maxChars: Int = 12000) -> String {
+        let loaded = Set(session?.loadedForegroundSkillIds ?? [])
+        let active = writingSkills(for: session).filter { loaded.contains($0.id) }
+        guard !active.isEmpty else { return "" }
+        return renderForegroundBlock(skills: active, loadedRefs: session?.loadedForegroundSkillRefs ?? [], maxChars: maxChars)
+    }
+
+    private func renderForegroundCatalog(skills: [CustomSkill], loaded: Set<String>, maxChars: Int) -> String {
+        var lines: [String] = ["<available_skills>", "以下写作 Skill 已对本局开放，但正文只有在被 skill 工具按需加载后才注入提示词。场景明显需要某项指引时，先调用 skill(name=准确名称) 加载正文；需要细节时再调用 skill(name, reference=参考文件路径)。没有明确需要就不要加载，直接写作。"]
+        for s in skills {
+            let summary = s.summary.isEmpty ? "（无简介）" : String(s.summary.prefix(160))
+            var line = "- \(s.name)（\(loaded.contains(s.id) ? "已加载" : "未加载")）：\(summary)"
+            if !s.references.isEmpty { line += "；参考文件：\(s.references.map { $0.path }.joined(separator: "、"))" }
+            lines.append(line)
+        }
+        lines.append("</available_skills>")
+        var text = lines.joined(separator: "\n")
+        if text.count > maxChars { text = String(text.prefix(maxChars)) + "\n…（目录超出预算已截断）</available_skills>" }
+        return text
+    }
+
+    private func renderForegroundBlock(skills: [CustomSkill], loadedRefs: [String], maxChars: Int) -> String {
+        guard !skills.isEmpty else { return "" }
+        // 按 skillId 预分组参考文件，避免每个 Skill 都线性扫描全部已读记录。
+        var refsBySkill: [String: [String: String]] = [:]
+        for key in loadedRefs {
+            guard let sep = key.firstIndex(of: "|") else { continue }
+            let sid = String(key[..<sep])
+            let path = String(key[key.index(after: sep)...])
+            refsBySkill[sid, default: [:]][path] = key
+        }
+        var parts: [String] = ["[写作 Skill]（以下指引已按需加载，请按相关场景遵循；它们不改变既定剧情事实）"]
         for s in skills {
             var block = "【\(s.name)】" + (s.summary.isEmpty ? "" : " \(s.summary)")
             block += "\n" + String(s.content.prefix(6000))
             if !s.references.isEmpty {
-                block += "\n参考文件（如需细节可由工具读取）：" + s.references.map { $0.path }.joined(separator: "、")
+                block += "\n参考文件（需要细节可继续调用 skill 读取）：" + s.references.map { $0.path }.joined(separator: "、")
+            }
+            if let refMap = refsBySkill[s.id] {
+                for ref in s.references where refMap[ref.path] != nil {
+                    block += "\n【参考文件 \(ref.path)】\n" + String(ref.content.prefix(3000))
+                }
             }
             parts.append(block)
         }
         var text = parts.joined(separator: "\n\n")
-        if text.count > maxChars { text = String(text.prefix(maxChars)) + "\n…（写作 Skill 超出预算已截断）" }
+        if text.count > maxChars { text = String(text.prefix(maxChars)) + "\n…（已加载 Skill 超出预算已截断）" }
         return text
+    }
+
+    /// 前台 skill 工具执行：加载写作 Skill 正文或参考文件，并把加载状态记入会话（后续提示词只注入已加载内容）。
+    @discardableResult
+    func foregroundSkillScoutLoad(sessionKey: String?, name rawName: String, reference rawReference: String = "") -> (ok: Bool, content: String) {
+        guard let key = sessionKey ?? selectedSessionKey, let idx = sessions.firstIndex(where: { $0.key == key }) else {
+            return (false, "当前没有进行中的会话，无法加载前台 Skill。")
+        }
+        let session = sessions[idx]
+        let skills = writingSkills(for: session)
+        if skills.isEmpty { return (false, "本局没有启用任何写作 Skill。") }
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty {
+            return (true, foregroundSkillCatalog(for: session))
+        }
+        let wanted = name.lowercased()
+        guard let skill = skills.first(where: { $0.name.lowercased() == wanted || $0.id.lowercased() == wanted }) else {
+            return (false, "未找到已启用的写作 Skill「\(name)」。可用：\(skills.map { $0.name }.joined(separator: "、"))")
+        }
+        if skill.source != "worldbook" && !skill.modelInvocable {
+            return (false, "Skill「\(skill.name)」已关闭模型调用，不能由 skill 工具加载。")
+        }
+        let refPath = rawReference.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "^(\\./|/)", with: "", options: .regularExpression)
+        if !refPath.isEmpty {
+            guard let ref = skill.references.first(where: { $0.path == refPath }) else {
+                let paths = skill.references.map { $0.path }
+                return (false, paths.isEmpty ? "Skill「\(skill.name)」没有参考文件。" : "Skill「\(skill.name)」中没有参考文件「\(refPath)」。可用：\(paths.joined(separator: "、"))")
+            }
+            if !sessions[idx].loadedForegroundSkillIds.contains(skill.id) { sessions[idx].loadedForegroundSkillIds.append(skill.id) }
+            let refKey = "\(skill.id)|\(ref.path)"
+            if !sessions[idx].loadedForegroundSkillRefs.contains(refKey) { sessions[idx].loadedForegroundSkillRefs.append(refKey) }
+            _ = persistSession(key: key)
+            return (true, ref.content)
+        }
+        if !sessions[idx].loadedForegroundSkillIds.contains(skill.id) {
+            sessions[idx].loadedForegroundSkillIds.append(skill.id)
+        }
+        _ = persistSession(key: key)
+        var lines: [String] = [
+            "<skill_content name=\"\(skill.name)\">",
+            "<skill_resources>"
+        ]
+        if skill.references.isEmpty {
+            lines.append("这个 Skill 没有参考文件。")
+        } else {
+            lines.append("可用参考文件：" + skill.references.map { $0.path }.joined(separator: "、"))
+            lines.append("需要细节时调用 skill，name=「\(skill.name)」，reference=「\(skill.references[0].path)」。")
+        }
+        lines.append("</skill_resources>")
+        lines.append("")
+        lines.append("<skill_instructions>")
+        lines.append(skill.content)
+        lines.append("</skill_instructions>")
+        lines.append("</skill_content>")
+        return (true, lines.joined(separator: "\n"))
+    }
+
+    /// 非 OpenAI 协议或路由模型调用失败时的保守兜底：仅当最新输入明确提到某个写作 Skill 名称时加载它。
+    @discardableResult
+    func applyForegroundSkillMentionFallback(sessionKey: String, latestText: String) -> Bool {
+        guard let idx = sessions.firstIndex(where: { $0.key == sessionKey }), !latestText.isEmpty else { return false }
+        let lower = latestText.lowercased()
+        var changed = false
+        for s in writingSkills(for: sessions[idx]) where s.modelInvocable || s.source == "worldbook" {
+            let n = s.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if n.count >= 2, lower.contains(n), !sessions[idx].loadedForegroundSkillIds.contains(s.id) {
+                sessions[idx].loadedForegroundSkillIds.append(s.id)
+                changed = true
+            }
+        }
+        if changed { _ = persistSession(key: sessionKey) }
+        return changed
     }
 
     func skillCatalogText(agent: String, sessionKey: String?) -> String {

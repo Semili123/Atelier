@@ -20,6 +20,7 @@ extension Store {
             effectiveHistory = Array(effectiveHistory.suffix(from: ci + 1))
         }
         let embCtx = embeddingPromptContext(for: effectiveHistory)
+        let fgSkillBlocks = foregroundSkillPromptBlocks(for: session)
         let result = PromptEngine.assemble(PromptEngine.Input(
             card: character,
             preset: currentPreset,
@@ -51,7 +52,8 @@ extension Store {
             worldEmbeddings: embCtx.world,
             ragEmbeddings: embCtx.rag,
             injections: activePromptInjections(for: session) + pluginManager.beforePromptInjections(),
-            writingSkillBlock: writingSkillBlock(for: session)
+            writingSkillBlock: fgSkillBlocks.block,
+            writingSkillCatalog: fgSkillBlocks.catalog
         ))
         let hooked = applyExtensionBeforePrompt(result, characterName: character.name, userName: persona?.name ?? personaName)
         promptDiagnostics = hooked.diagnostics

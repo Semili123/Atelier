@@ -719,7 +719,9 @@ final class Store: ObservableObject {
             regexOverrides: (s["regexOverrides"] as? [String: Any])?.reduce(into: [String: Bool]()) { out, pair in
                 out[pair.key] = JSONField.bool(pair.value)
             } ?? [:],
-            disabledWritingSkillIds: JSONField.list(s["disabledWritingSkillIds"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
+            disabledWritingSkillIds: JSONField.list(s["disabledWritingSkillIds"]).map { JSONField.string($0) }.filter { !$0.isEmpty },
+            loadedForegroundSkillIds: JSONField.list(s["loadedForegroundSkillIds"]).map { JSONField.string($0) }.filter { !$0.isEmpty },
+            loadedForegroundSkillRefs: JSONField.list(s["loadedForegroundSkillRefs"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
         )
     }
 
@@ -1168,7 +1170,8 @@ final class Store: ObservableObject {
             prompt: built,
             provider: provider,
             model: model,
-            apiKey: key
+            apiKey: key,
+            scoutContext: ForegroundSkillScoutContext(character: character, history: updated.messages, extraInstruction: mergedExtra, generationType: "normal")
         )
     }
 
@@ -1207,7 +1210,8 @@ final class Store: ObservableObject {
             prompt: built,
             provider: provider,
             model: model,
-            apiKey: key
+            apiKey: key,
+            scoutContext: ForegroundSkillScoutContext(character: character, history: history, extraInstruction: extraInstruction, generationType: "regenerate")
         )
     }
 
@@ -1251,7 +1255,8 @@ final class Store: ObservableObject {
             prompt: built,
             provider: provider,
             model: model,
-            apiKey: key
+            apiKey: key,
+            scoutContext: ForegroundSkillScoutContext(character: character, history: history, extraInstruction: combinedExtra, generationType: "continue")
         )
     }
 
@@ -1428,13 +1433,27 @@ final class Store: ObservableObject {
         }
     }
 
+    private func makePromptSummary(prompt: PromptBuilder.Result, model: String, level: ThinkingLevel, reasoningMode: String?, streaming: Bool) -> PromptSummary {
+        PromptSummary(
+            messageCount: prompt.messages.count,
+            systemPromptChars: prompt.systemPromptChars,
+            matchedLoreTitles: prompt.matchedLoreTitles,
+            droppedHistoryCount: prompt.droppedHistoryCount,
+            model: model,
+            generatedAt: FormattingHelpers.nowISO(),
+            streamed: streaming,
+            thinking: level == .off ? "关闭" : "\(level.rawValue)（\(reasoningMode ?? "-")）"
+        )
+    }
+
     func beginGeneration(
         sessionKey: String,
         target: GenerationTarget,
         prompt: PromptBuilder.Result,
         provider: ProviderConfig,
         model: String,
-        apiKey: String
+        apiKey: String,
+        scoutContext: ForegroundSkillScoutContext? = nil
     ) {
         let preset = currentPreset
         let level = thinkingLevel
@@ -1487,22 +1506,25 @@ final class Store: ObservableObject {
         lastStreamPublish = .distantPast
         clearCompletionPulse()
         statusBanner = nil
-        promptSummary = PromptSummary(
-            messageCount: prompt.messages.count,
-            systemPromptChars: prompt.systemPromptChars,
-            matchedLoreTitles: prompt.matchedLoreTitles,
-            droppedHistoryCount: prompt.droppedHistoryCount,
-            model: model,
-            generatedAt: FormattingHelpers.nowISO(),
-            streamed: streaming,
-            thinking: level == .off ? "关闭" : "\(level.rawValue)（\(reasoningMode ?? "-")）"
-        )
+        var activePrompt = prompt
+        promptSummary = makePromptSummary(prompt: activePrompt, model: model, level: level, reasoningMode: reasoningMode, streaming: streaming)
 
         generationTask = Task { [weak self] in
             guard let self else { return }
+            if let scout = scoutContext {
+                let scouted = await self.scoutForegroundSkills(sessionKey: sessionKey, context: scout, provider: provider, model: model, apiKey: apiKey)
+                if !scouted {
+                    let latestUser = scout.history.last(where: { $0.role == "user" })?.content ?? ""
+                    self.applyForegroundSkillMentionFallback(sessionKey: sessionKey, latestText: latestUser)
+                }
+                if let idx = self.sessions.firstIndex(where: { $0.key == sessionKey }) {
+                    activePrompt = self.buildPromptForCurrent(character: scout.character, session: self.sessions[idx], history: scout.history, extraInstruction: scout.extraInstruction, generationType: scout.generationType)
+                    self.promptSummary = self.makePromptSummary(prompt: activePrompt, model: model, level: level, reasoningMode: reasoningMode, streaming: streaming)
+                }
+            }
             do {
                 if cfg.stream {
-                    let stream = ChatEngine.stream(config: cfg, messages: prompt.messages)
+                    let stream = ChatEngine.stream(config: cfg, messages: activePrompt.messages)
                     for try await delta in stream {
                         if Task.isCancelled { throw CancellationError() }
                         self.absorbStreamDelta(delta)
@@ -1515,7 +1537,7 @@ final class Store: ObservableObject {
                     }
                     self.finishGeneration(sessionKey: sessionKey, target: target, text: full, stopped: false)
                 } else {
-                    let full = try await ChatEngine.complete(config: cfg, messages: prompt.messages)
+                    let full = try await ChatEngine.complete(config: cfg, messages: activePrompt.messages)
                     if Task.isCancelled { throw CancellationError() }
                     self.streamBuffer = full
                     self.flushStreamText()
@@ -1855,6 +1877,8 @@ final class Store: ObservableObject {
         if !session.compactedThroughMessageId.isEmpty { current["compactedThroughMessageId"] = session.compactedThroughMessageId } else { current.removeValue(forKey: "compactedThroughMessageId") }
         if !session.regexOverrides.isEmpty { current["regexOverrides"] = session.regexOverrides } else { current.removeValue(forKey: "regexOverrides") }
         if !session.disabledWritingSkillIds.isEmpty { current["disabledWritingSkillIds"] = session.disabledWritingSkillIds } else { current.removeValue(forKey: "disabledWritingSkillIds") }
+        if !session.loadedForegroundSkillIds.isEmpty { current["loadedForegroundSkillIds"] = session.loadedForegroundSkillIds } else { current.removeValue(forKey: "loadedForegroundSkillIds") }
+        if !session.loadedForegroundSkillRefs.isEmpty { current["loadedForegroundSkillRefs"] = session.loadedForegroundSkillRefs } else { current.removeValue(forKey: "loadedForegroundSkillRefs") }
         if let binding = session.contextBinding {
             var bd: [String: Any] = ["personaId": binding.personaId, "worldBookIds": binding.worldBookIds, "promptOverrides": binding.promptOverrides]
             if binding.personaId.isEmpty && binding.worldBookIds.isEmpty && binding.promptOverrides.isEmpty { bd = [:] }
@@ -3994,13 +4018,19 @@ enum SelfTest {
         let cardCatalog = isoStore.loadSkillResult(name: "", reference: "", agent: "card", sessionKey: isoStore.currentSession?.key)
         let debugCatalog = isoStore.loadSkillResult(name: "", reference: "", agent: "debug", sessionKey: isoStore.currentSession?.key)
         check(cardOnlyAdded && bgAdded && bgDeniedForCard.contains("未分配给当前 Agent") && bgAllowedForDebug.contains("BG_ONLY") && !cardCatalog.contains("测试后台Skill") && debugCatalog.contains("测试后台Skill"), "0.8.30 Skill 按用途分配：background 仅调试 Agent 可读并在目录中过滤")
-        let skillBlockOn = isoStore.writingSkillBlock(for: isoStore.currentSession)
         let isoKey = isoStore.currentSession?.key ?? ""
+        isoStore.mutateSession(key: isoKey) { sess in
+            if let wid = wSkill?.id, !sess.loadedForegroundSkillIds.contains(wid) { sess.loadedForegroundSkillIds.append(wid) }
+        }
+        let skillBlockOn = isoStore.writingSkillBlock(for: isoStore.currentSession)
         isoStore.mutateSession(key: isoKey) { sess in
             if let wid = wSkill?.id, !sess.disabledWritingSkillIds.contains(wid) { sess.disabledWritingSkillIds.append(wid) }
         }
         let skillBlockOff = isoStore.writingSkillBlock(for: isoStore.currentSession)
-        isoStore.mutateSession(key: isoKey) { sess in sess.disabledWritingSkillIds.removeAll() }
+        isoStore.mutateSession(key: isoKey) { sess in
+            sess.disabledWritingSkillIds.removeAll()
+            sess.loadedForegroundSkillIds.removeAll()
+        }
         check(skillBlockOn.contains("WRITING_MARKER_BODY") && !skillBlockOn.contains("CARD_ONLY") && !skillBlockOn.contains("BG_ONLY") && !skillBlockOff.contains("WRITING_MARKER_BODY") && skillBlockOn.contains("references/a.md"), "0.8.30 写作 Skill 注入主对话，仅写作类生效且可逐局关闭")
         let fmParsed = SkillImporter.parseSKILLMD("---\nname: 剑气解析\ndescription: 描述招式\ndisable-model-invocation: true\npurpose: writing\n---\n# 正文\nSKILL_FM_BODY")
         check(fmParsed?.name == "剑气解析" && fmParsed?.description == "描述招式" && fmParsed?.modelInvocable == false && fmParsed?.purpose == "writing" && fmParsed?.body.contains("SKILL_FM_BODY") == true, "0.8.30 SKILL.md frontmatter 解析名称/简介/purpose/disable-model-invocation")
@@ -4020,9 +4050,15 @@ enum SelfTest {
             isoStore.characters[ci].loreEntries.append(contentsOf: appended)
             let wbSkills = isoStore.worldbookSkills(for: isoStore.currentSession)
             let wbSkill = wbSkills.first(where: { $0.name == "剑法精要" })
+            if let wbId = wbSkill?.id, let wbKey = isoStore.currentSession?.key {
+                isoStore.mutateSession(key: wbKey) { sess in if !sess.loadedForegroundSkillIds.contains(wbId) { sess.loadedForegroundSkillIds.append(wbId) } }
+            }
             let wbBlock = isoStore.writingSkillBlock(for: isoStore.currentSession)
             let wbLoadedRef = isoStore.loadSkillResult(name: "剑法精要", reference: "references/招式表.md", agent: "card", sessionKey: isoStore.currentSession?.key)
             check(wbSkill != nil && wbSkill?.source == "worldbook" && wbSkill?.purpose == "writing" && wbSkill?.references.first?.content == "WB_REF_BODY" && wbBlock.contains("WB_SKILL_BODY") && wbBlock.contains("references/招式表.md") && wbLoadedRef == "WB_REF_BODY", "0.8.30 世界书 [skill] 条目转为写作 Skill 并挂接 [skill-ref] 参考文件")
+            if let wbKey = isoStore.currentSession?.key {
+                isoStore.mutateSession(key: wbKey) { sess in if let wbId = wbSkill?.id { sess.loadedForegroundSkillIds.removeAll { $0 == wbId } } }
+            }
             isoStore.characters[ci].loreEntries.removeAll { $0.id == "wb-skill-t1" || $0.id == "wb-skill-t2" }
         } else {
             check(false, "0.8.30 世界书 Skill 测试需要 isoCard")
@@ -4099,13 +4135,13 @@ enum SelfTest {
             "好感": 50, "混沌": 3, "生命值": "5/10", "技能": "a", "速度": 10
         ]
         let limParsed = MvuRules.limits(from: limState)
-        var limClampOK = false
-        if case .success(let r) = MvuRules.applyLLMPatches(state: limState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/好感", value: .number(150))]) {
-            limClampOK = (r.next["好感"] as? Int) == 100
+        var limClampRejectOK = false
+        if case .failure = MvuRules.applyLLMPatches(state: limState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/好感", value: .number(150))]) {
+            limClampRejectOK = true
         }
-        var limStepClampOK = false
-        if case .success(let r) = MvuRules.applyLLMPatches(state: limState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/速度", value: .number(20))]) {
-            limStepClampOK = (r.next["速度"] as? Int) == 12
+        var limStepRejectOK = false
+        if case .failure = MvuRules.applyLLMPatches(state: limState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/速度", value: .number(20))]) {
+            limStepRejectOK = true
         }
         var limMinRejectOK = false
         if case .failure = MvuRules.applyLLMPatches(state: limState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/混沌", value: .number(-1))]) { limMinRejectOK = true }
@@ -4115,8 +4151,8 @@ enum SelfTest {
         if case .failure = MvuRules.applyLLMPatches(state: limState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/技能", value: .string("c"))]) { limValueRejectOK = true }
         var limIntRejectOK = false
         if case .failure = MvuRules.applyLLMPatches(state: limState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/混沌", value: .number(2.5))]) { limIntRejectOK = true }
-        check(limParsed.count == 5 && limClampOK && limStepClampOK && limMinRejectOK && limMeterRejectOK && limValueRejectOK && limIntRejectOK,
-              "0.8.31 $meta.limits 范围校验：min/max/value/integer/meter/maxStep，clamp 收回越界值，其余越界整批拒绝")
+        check(limParsed.count == 5 && limClampRejectOK && limStepRejectOK && limMinRejectOK && limMeterRejectOK && limValueRejectOK && limIntRejectOK,
+              "0.8.31 $meta.limits 范围校验：min/max/value/integer/meter/maxStep，结算来源一律拒绝越界（含 clamp 标记），其余越界整批拒绝")
         let visState: [String: Any] = [
             "$meta": ["visibility": [
                 "好感": "masked",
@@ -4193,7 +4229,7 @@ enum SelfTest {
         let writingGuide = Store.builtinSkillGuides["writing-skill-authoring"] ?? ""
         let mvuGuide = Store.builtinSkillGuides["mvu-authoring"] ?? ""
         let regexGuide = Store.builtinSkillGuides["regex-authoring"] ?? ""
-        check(skillGuide.contains("references/*.md") && skillGuide.contains("[skill-ref:") && skillGuide.contains("按会话逐项关闭") && !skillGuide.contains("没有参考文件") && !skillGuide.contains("灯下不支持参考文件") && !skillGuide.contains("只有「名称 + 正文」") && writingGuide.contains("自动注入主对话") && writingGuide.contains("references/xxx.md") && !writingGuide.contains("不会在主对话生成时自动加载") && !writingGuide.contains("只需「名称 + 正文」") && mvuGuide.contains("[mvu_update]") && mvuGuide.contains("$meta.limits") && regexGuide.contains("三层规则") && regexGuide.contains("试跑预览"),
+        check(skillGuide.contains("references/*.md") && skillGuide.contains("[skill-ref:") && skillGuide.contains("按会话逐项关闭") && !skillGuide.contains("没有参考文件") && !skillGuide.contains("灯下不支持参考文件") && !skillGuide.contains("只有「名称 + 正文」") && writingGuide.contains("<available_skills>") && writingGuide.contains("skill 工具按需加载") && writingGuide.contains("references/xxx.md") && !writingGuide.contains("不会在主对话生成时自动加载") && !writingGuide.contains("只需「名称 + 正文」") && mvuGuide.contains("[mvu_update]") && mvuGuide.contains("$meta.limits") && regexGuide.contains("三层规则") && regexGuide.contains("试跑预览"),
               "0.8.32 内置指南文案与当前 Skill/MVU/正则能力一致（参考文件、写作 Skill 自动注入、[skill-ref]、$meta 规则、三层正则）")
 
         // 0.8.33 正则修订冲突与预览跳过原因
@@ -4346,7 +4382,10 @@ enum SelfTest {
         let multiSkill = isoStore.customSkills.first(where: { $0.name == "multi-agent-test" })
         let foregroundSession = isoStore.sessions.first
         let fgSkills = isoStore.writingSkills(for: foregroundSession)
-        let fgBlock = isoStore.writingSkillBlock(for: foregroundSession)
+        if let msid = multiSkill?.id, let fkey = foregroundSession?.key {
+            isoStore.mutateSession(key: fkey) { sess in if !sess.loadedForegroundSkillIds.contains(msid) { sess.loadedForegroundSkillIds.append(msid) } }
+        }
+        let fgBlock = isoStore.writingSkillBlock(for: isoStore.sessions.first(where: { $0.key == foregroundSession?.key }))
         let cardLoad = isoStore.loadSkillResult(name: "multi-agent-test", reference: "", agent: "card", sessionKey: nil)
         let fgLoad = isoStore.loadSkillResult(name: "multi-agent-test", reference: "", agent: "foreground", sessionKey: nil)
         check(multiOK && multiSkill?.effectiveAgents == ["foreground"] && multiSkill?.readable(by: "foreground") == true && multiSkill?.readable(by: "card") == false && multiSkill?.readable(by: "debug") == false
@@ -4367,6 +4406,7 @@ enum SelfTest {
             let legacyDecoded = try? JSONDecoder().decode(CustomSkill.self, from: Data(legacyJSON.utf8))
             check(decoded?.effectiveAgents == ["foreground"] && legacyDecoded?.agents.isEmpty == true && legacyDecoded?.readable(by: "debug") == true && legacyDecoded?.readable(by: "card") == false,
                   "0.8.36 Skill agents 字段可持久化往返，旧版数据缺少 agents 时回退用途默认值")
+            if let fkey = foregroundSession?.key { isoStore.mutateSession(key: fkey) { sess in sess.loadedForegroundSkillIds.removeAll { $0 == ms.id } } }
             isoStore.deleteCustomSkill(ms.id)
         }
         let saveAgents = isoStore.executeTool(name: "save_skill", argumentsJSON: skillJsonArgs(["name": "save-agents-test", "description": "分配测试", "body": "AGENTS_BODY", "purpose": "background", "agents": ["card", "foreground"]]), sessionKey: nil, sink: .card)
@@ -4375,6 +4415,106 @@ enum SelfTest {
         check(saveAgents.ok && savedAgentsSkill?.effectiveAgents == ["card", "foreground"] && savedAgentsSkill?.readable(by: "background") == false && !badAgents.ok,
               "0.8.36 save_skill 支持 agents 分配并拒绝未知 Agent 角色")
         if let sid = savedAgentsSkill?.id { isoStore.deleteCustomSkill(sid) }
+
+        // 0.8.37 前台 Skill 目录 + skill 按需加载
+        let fgKey = isoStore.currentSession?.key ?? isoStore.sessions.first?.key ?? ""
+        let fgAdded = isoStore.addCustomSkill(name: "场景润色", content: "SCENE_SKILL_BODY 按分镜节奏描写动作。", summary: "润色战斗与追逐场景的节奏", purpose: "writing", references: [SkillReference(path: "references/战斗.md", content: "RAZOR_REF_BODY")])
+        let fgSkill = isoStore.customSkills.first(where: { $0.name == "场景润色" })
+        if let sid = fgSkill?.id {
+            isoStore.mutateSession(key: fgKey) { sess in
+                sess.loadedForegroundSkillIds.removeAll { $0 == sid }
+                sess.loadedForegroundSkillRefs.removeAll()
+                sess.disabledWritingSkillIds.removeAll { $0 == sid }
+            }
+        }
+        let fgCatalogBefore = isoStore.foregroundSkillCatalog(for: isoStore.currentSession)
+        let fgBlockBefore = isoStore.writingSkillBlock(for: isoStore.currentSession)
+        let fgLoadBody = isoStore.foregroundSkillScoutLoad(sessionKey: fgKey, name: "场景润色")
+        let fgCatalogAfter = isoStore.foregroundSkillCatalog(for: isoStore.currentSession)
+        let fgBlockBody = isoStore.writingSkillBlock(for: isoStore.currentSession)
+        let fgLoadRef = isoStore.foregroundSkillScoutLoad(sessionKey: fgKey, name: "场景润色", reference: "references/战斗.md")
+        let fgBlockRef = isoStore.writingSkillBlock(for: isoStore.currentSession)
+        check(fgAdded && fgCatalogBefore.contains("<available_skills>") && fgCatalogBefore.contains("场景润色") && fgCatalogBefore.contains("润色战斗") && fgCatalogBefore.contains("references/战斗.md") && !fgCatalogBefore.contains("SCENE_SKILL_BODY") && !fgBlockBefore.contains("SCENE_SKILL_BODY")
+              && fgLoadBody.ok && fgLoadBody.content.contains("<skill_content") && fgLoadBody.content.contains("SCENE_SKILL_BODY") && fgCatalogAfter.contains("已加载")
+              && fgBlockBody.contains("SCENE_SKILL_BODY") && !fgBlockBody.contains("RAZOR_REF_BODY")
+              && fgLoadRef.ok && fgLoadRef.content == "RAZOR_REF_BODY" && fgBlockRef.contains("RAZOR_REF_BODY"),
+              "0.8.37 前台 Skill 目录只列名称/简介/参考文件，skill 工具按需加载正文与参考文件后才注入主对话")
+        let fgParsedCalls = ForegroundSkillScout.parseCalls(
+            content: "<tool name=\"skill\">{\"name\":\"场景润色\",\"reference\":\"references/战斗.md\"}</tool>",
+            toolCalls: [ToolCallRequest(id: "c1", name: "skill", arguments: "{\"name\":\"场景润色\"}"), ToolCallRequest(id: "c2", name: "get_vars", arguments: "{}"), ToolCallRequest(id: "c3", name: "skill", arguments: "{\"name\":\"场景润色\"}")]
+        )
+        let fgBlocksSnap = isoStore.foregroundSkillPromptBlocks(for: isoStore.currentSession)
+        check(fgParsedCalls == [ForegroundSkillScout.Request(name: "场景润色", reference: ""), ForegroundSkillScout.Request(name: "场景润色", reference: "references/战斗.md")]
+              && fgBlocksSnap.catalog == isoStore.foregroundSkillCatalog(for: isoStore.currentSession)
+              && fgBlocksSnap.block == isoStore.writingSkillBlock(for: isoStore.currentSession)
+              && fgBlocksSnap.block.contains("SCENE_SKILL_BODY") && fgBlocksSnap.block.contains("RAZOR_REF_BODY"),
+              "0.8.37 前台 skill 路由解析原生/文本协议标签并去重，合并扫描快照与单项目录/正文块完全一致")
+        if let sid = fgSkill?.id {
+            isoStore.mutateSession(key: fgKey) { sess in
+                sess.disabledWritingSkillIds.append(sid)
+                sess.loadedForegroundSkillIds.removeAll { $0 == sid }
+            }
+            let fgDisabledCatalog = isoStore.foregroundSkillCatalog(for: isoStore.currentSession)
+            let fgDisabledBlock = isoStore.writingSkillBlock(for: isoStore.currentSession)
+            isoStore.mutateSession(key: fgKey) { sess in
+                sess.disabledWritingSkillIds.removeAll { $0 == sid }
+                sess.loadedForegroundSkillIds.removeAll { $0 == sid }
+                sess.loadedForegroundSkillRefs.removeAll()
+            }
+            let fgFallbackLoaded = isoStore.applyForegroundSkillMentionFallback(sessionKey: fgKey, latestText: "请用场景润色来处理这段打斗")
+            let fgFallbackNowLoaded = isoStore.sessions.first(where: { $0.key == fgKey })?.loadedForegroundSkillIds.contains(sid) == true
+            isoStore.mutateSession(key: fgKey) { sess in
+                sess.loadedForegroundSkillIds.removeAll { $0 == sid }
+                sess.loadedForegroundSkillRefs.removeAll()
+            }
+            check(!fgDisabledCatalog.contains("场景润色") && !fgDisabledBlock.contains("SCENE_SKILL_BODY") && fgFallbackLoaded && fgFallbackNowLoaded,
+                  "0.8.37 本局停用的写作 Skill 不出现在前台目录，非 OpenAI 协议兜底只在用户点名 Skill 时加载")
+        }
+        let manualOnlyAdded = isoStore.addCustomSkill(name: "禁止模型调用测试", content: "MANUAL_ONLY_BODY", summary: "只允许用户手动", purpose: "writing", references: [], modelInvocable: false, userInvocable: true)
+        let manualOnlyDenied = isoStore.foregroundSkillScoutLoad(sessionKey: fgKey, name: "禁止模型调用测试")
+        check(manualOnlyAdded && !manualOnlyDenied.ok, "0.8.37 关闭模型调用的写作 Skill 拒绝被 skill 工具按需加载")
+        if let sid = isoStore.customSkills.first(where: { $0.name == "禁止模型调用测试" })?.id { isoStore.deleteCustomSkill(sid) }
+        if let sid = fgSkill?.id { isoStore.mutateSession(key: fgKey) { $0.loadedForegroundSkillIds.removeAll { $0 == sid }; $0.loadedForegroundSkillRefs.removeAll() }; isoStore.deleteCustomSkill(sid) }
+
+        // 0.8.38 MVU 统一写闸门覆盖全部写入入口
+        let gateState: [String: Any] = [
+            "$meta": [
+                "classification": ["能量": ["llm": false, "code": true]],
+                "limits": ["好感": ["min": 0, "max": 100, "clamp": true], "生命": ["min": 0, "max": 50, "clamp": false]]
+            ],
+            "好感": 50, "生命": 10, "能量": 3
+        ]
+        var gateSettlementReject = false
+        if case .failure = MvuRules.applyLLMPatches(state: gateState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/好感", value: .number(150))]) { gateSettlementReject = true }
+        let gateHostOK = MvuRules.applyHostPatches(state: gateState, operations: [
+            MvuPatchOperation(op: "replace", path: "/stat_data/好感", value: .number(150)),
+            MvuPatchOperation(op: "replace", path: "/stat_data/能量", value: .number(9))
+        ], source: .opening)
+        var gateHostNext: [String: Any]? = nil
+        var gateClamped = 0
+        if case .success(let p) = gateHostOK { gateHostNext = p.next; gateClamped = p.clamped.count }
+        var gateNonClampReject = false
+        if case .failure = MvuRules.applyHostPatches(state: gateState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/生命", value: .number(60))], source: .panel) { gateNonClampReject = true }
+        check(gateSettlementReject && (gateHostNext?["好感"] as? NSNumber)?.intValue == 100 && (gateHostNext?["能量"] as? NSNumber)?.intValue == 9 && gateClamped == 1 && gateNonClampReject,
+              "0.8.38 统一写闸门：结算拒绝 clamp 越界，开场白/面板可写 code-only 并按 limits 收回 clamp 值，非 clamp 越界整批拒绝")
+        let cpKey = isoStore.currentSession?.key ?? ""
+        let cpLimits: [String: Any] = ["$meta": ["limits": ["好感": ["min": 0, "max": 100, "clamp": true]]], "好感": 50]
+        isoStore.mutateSession(key: cpKey) { sess in
+            sess.mvuStatData = cpLimits
+            sess.mvuReceipts = []
+        }
+        if var cpSess = isoStore.currentSession {
+            let cpRaw = "{\"statData\":{\"$meta\":{\"limits\":{\"好感\":{\"min\":0,\"max\":100,\"clamp\":true}}},\"好感\":140},\"receipts\":[]}"
+            let cpRestored = isoStore.restoreMvuSnapshotJSON(cpRaw, into: &cpSess)
+            check(cpRestored && (cpSess.mvuStatData["好感"] as? NSNumber)?.intValue == 100 && (isoStore.currentSession?.mvuStatData["好感"] as? NSNumber)?.intValue == 50,
+                  "0.8.38 检查点恢复整状态写入经过统一写闸门并按 limits 收回越界值")
+        } else {
+            check(false, "0.8.38 检查点恢复测试需要当前会话")
+        }
+        isoStore.mutateSession(key: cpKey) { sess in
+            sess.mvuStatData = [:]
+            sess.mvuReceipts = []
+        }
 
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1

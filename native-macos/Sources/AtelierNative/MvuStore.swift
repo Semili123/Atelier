@@ -113,10 +113,11 @@ extension Store {
                 continue
             case .success(let analysis, let operations):
                 guard !operations.isEmpty else { continue }
-                var result = MvuRules.applyLLMPatches(state: state, operations: operations, external: dshExt)
+                // 开场白 / [InitVar] 属于宿主初始化写入：不经过 LLM 分类清洗，但同样通过统一写闸门（clamp 可收回）。
+                var result = MvuRules.applyHostPatches(state: state, operations: operations, source: .opening, external: dshExt)
                 // 底稿与开场白补丁结构冲突时，回退为空状态应用一次，保证新开一局仍可运行。
                 if case .failure = result, !state.isEmpty,
-                   case .success(let retry) = MvuRules.applyLLMPatches(state: [:], operations: operations, external: dshExt) {
+                   case .success(let retry) = MvuRules.applyHostPatches(state: [:], operations: operations, source: .opening, external: dshExt) {
                     result = .success(retry)
                 }
                 switch result {
@@ -257,27 +258,29 @@ extension Store {
             ops.append(MvuPatchOperation(op: "replace", path: MvuRules.pointerString(segs, rooted: true), value: value))
         }
         guard !ops.isEmpty else { return .success(0) }
-        switch MvuEngine.applyPatches(current: state, operations: ops) {
-        case .failure(let e): return .failure(e)
+        switch MvuRules.applyHostPatches(state: state, operations: ops, source: .panel, external: dshExt) {
+        case .failure(let e):
+            mvuNotice = "手动编辑被 limits 拒绝：\(e.localizedDescription)"
+            return .failure(e)
         case .success(let payload):
-            switch MvuRules.enforceLimits(before: state, after: payload.next, changes: payload.changes) {
-            case .failure(let e):
-                mvuNotice = "手动编辑被 limits 拒绝：\(e.localizedDescription)"
-                return .failure(e)
-            case .success(let adjusted):
-                sessions[idx].mvuStatData = adjusted
-                sessions[idx].mvuReceipts.append(MvuReceipt(
-                    id: "mvu-\(UUID().uuidString.lowercased())",
-                    at: FormattingHelpers.nowISO(),
-                    messageId: "",
-                    analysis: "手动编辑 \(payload.changes.count) 项变量",
-                    changes: payload.changes
-                ))
-                trimMvuReceipts(&sessions[idx])
-                mvuNotice = "已手动更新 \(payload.changes.count) 项变量"
-                _ = persistSession(key: sessionKey)
-                return .success(payload.changes.count)
+            sessions[idx].mvuStatData = payload.next
+            let clampNote = payload.clamped.isEmpty ? "" : "（\(payload.clamped.count) 项越界已收回边界）"
+            let clampedByPath = Dictionary(payload.clamped.map { ($0.path, $0) }, uniquingKeysWith: { _, last in last })
+            let receiptChanges = payload.changes.map { c -> MvuChange in
+                guard let fixed = clampedByPath[c.path] else { return c }
+                return MvuChange(path: c.path, op: c.op, before: c.before, after: fixed.after, displayNote: "已收回边界")
             }
+            sessions[idx].mvuReceipts.append(MvuReceipt(
+                id: "mvu-\(UUID().uuidString.lowercased())",
+                at: FormattingHelpers.nowISO(),
+                messageId: "",
+                analysis: "手动编辑 \(payload.changes.count) 项变量" + clampNote,
+                changes: receiptChanges
+            ))
+            trimMvuReceipts(&sessions[idx])
+            mvuNotice = "已手动更新 \(payload.changes.count) 项变量" + clampNote
+            _ = persistSession(key: sessionKey)
+            return .success(payload.changes.count)
         }
     }
 

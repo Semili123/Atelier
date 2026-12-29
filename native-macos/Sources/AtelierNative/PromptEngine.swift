@@ -572,8 +572,10 @@ enum PromptEngine {
         var ragEmbeddings: [String: [Double]] = [:]
         /// 扩展注入的提示词段落（Guide 队列、权威检定结果等），按优先级分配预算并按 position 注入 system / depth。
         var injections: [PromptInjection] = []
-        /// 本局启用的写作 Skill 合并文本（自定义 writing + 世界书 [skill] 条目）
+        /// 本局已按需加载的前台 Skill 合并正文（自定义 foreground + 世界书 [skill] 条目）
         var writingSkillBlock: String = ""
+        /// `<available_skills>` 前台 Skill 目录（只列名称/简介/参考文件，不含正文）
+        var writingSkillCatalog: String = ""
     }
 
     static func assemble(_ input: Input) -> PromptBuilder.Result {
@@ -784,8 +786,10 @@ enum PromptEngine {
 
         let mvuBlock = input.mvuSnapshot.trimmingCharacters(in: .whitespacesAndNewlines)
         addSection("mvu", "当前状态变量", mvuBlock)
+        let writingSkillCatalogText = input.writingSkillCatalog.trimmingCharacters(in: .whitespacesAndNewlines)
+        addSection("skill-catalog", "可用写作 Skill 目录", writingSkillCatalogText)
         let writingSkillText = input.writingSkillBlock.trimmingCharacters(in: .whitespacesAndNewlines)
-        addSection("writing-skills", "写作 Skill", writingSkillText)
+        addSection("writing-skills", "已加载的写作 Skill", writingSkillText)
 
         // 8.5) 扩展注入段落：按优先级排序分配 token 预算，position=system 进入系统提示词，position=depth 进入聊天历史深度注入
         var injectionBudget = max(120, min(2000, totalBudget / 100 * 3))
