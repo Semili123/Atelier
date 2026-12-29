@@ -295,62 +295,6 @@ struct WorkbenchProposalCard: View {
     }
 }
 
-// MARK: - 对话式改卡工作台 Sheet
-
-struct CardWorkbenchSheet: View {
-    @EnvironmentObject var store: Store
-    @Environment(\.dismiss) private var dismiss
-    @State private var input: String = ""
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Label("对话式改卡工作台", systemImage: "wand.and.stars")
-                    .font(.headline)
-                if let c = store.currentCharacter {
-                    Text("《\(c.name)》").font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("关闭") { dismiss() }
-                    .lmButton(.ghost, size: .small)
-            }
-            .padding(12)
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    if store.cardWorkbenchMessages.isEmpty {
-                        Text("告诉 Agent 你想怎么改卡，它会先调用只读工具查看角色卡 / 世界书 / 预设 / 正则，再给出带前后对比的修改提案；只有你点击「确认应用」才会真正写入。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    ForEach(store.cardWorkbenchMessages) { m in
-                        WorkbenchMessageRow(message: m)
-                    }
-                    ForEach(store.cardWorkbenchProposals) { a in
-                        WorkbenchProposalCard(action: a, onConfirm: { _ = store.confirmCardWorkbenchAction(a) }, onDismiss: { store.dismissCardWorkbenchAction(a) })
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-            }
-            Divider()
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField("描述你的修改需求，例如：把开场白改得更有悬念，并补一条关于旧钥匙的世界书", text: $input, axis: .vertical)
-                    .textFieldStyle(.roundedBorder)
-                    .lineLimit(1...4)
-                Button(store.isCardWorkbenchRunning ? "运行中…" : "发送") {
-                    let t = input
-                    input = ""
-                    Task { await store.sendCardWorkbenchMessage(t) }
-                }
-                .disabled(store.isCardWorkbenchRunning || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .lmButton(.primary, size: .small)
-            }
-            .padding(12)
-        }
-        .frame(minWidth: 680, minHeight: 560)
-    }
-}
-
 struct WorkbenchMessageRow: View {
     let message: WorkbenchMessage
 

@@ -31,17 +31,20 @@ struct CardEditorSheet: View {
                 Button("导出 PNG…") { exportPNG() }
                     .lmButton(.secondary, size: .small)
                     .disabled(draft.name.isEmpty)
-                Button("对话式改卡…") {
+                Button("卡片工作台改卡…") {
                     let persisted = store.characters.first(where: { $0.id == draft.id })
                     if persisted == nil || persisted != draft {
-                        savedNotice = "请先点击「保存」当前草稿，再打开对话式改卡工作台。"
+                        savedNotice = "请先点击「保存」当前草稿，再进入卡片工作台。"
                     } else {
                         store.cardEditorId = draft.id
-                        store.openCardWorkbench()
+                        store.showCardEditor = false
+                        dismiss()
+                        store.openCardWorkbench(cardId: draft.id)
                     }
                 }
                 .lmButton(.secondary, size: .small)
                 .disabled(draft.name.isEmpty)
+                .help("打开独立三栏卡片工作台：读取/修改建议先以提案呈现，确认后才会改卡")
                 Button("保存") { save() }
                     .lmButton(.primary, size: .small)
                     .keyboardShortcut(.defaultAction)
@@ -189,16 +192,6 @@ struct CardEditorSheet: View {
         }
         .frame(width: 820, height: 720)
         .onAppear { loadDraft() }
-        .onChange(of: store.showCardWorkbench) { _, showing in
-            if !showing {
-                // 工作台确认应用后，重新载入已保存的角色卡，避免草稿把工作台改动覆盖掉
-                loadedId = "__none__"
-                loadDraft()
-            }
-        }
-        .sheet(isPresented: $store.showCardWorkbench) {
-            CardWorkbenchSheet().environmentObject(store)
-        }
     }
 
     static func blankCard(id: String) -> CharacterCard {

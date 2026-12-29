@@ -15,18 +15,15 @@ enum WorkbenchApplyError: LocalizedError {
 extension Store {
     // MARK: 角色卡改卡工作台
 
-    func openCardWorkbench() {
-        cardWorkbenchMessages = []
-        cardWorkbenchProposals = []
-        isCardWorkbenchRunning = false
-        showCardWorkbench = true
-    }
-
     private func cardWorkbenchSystemPrompt() -> String {
-        let card = currentCharacter
-        let cardLine = card.map { "当前角色卡：《\($0.name)》 id=\($0.id)" } ?? "当前没有选中角色卡"
+        let card = cardWorkbenchTargetCard()
+        let cardLine = card.map { "当前目标角色卡：《\($0.name)》 id=\($0.id)" } ?? "当前没有选中角色卡"
+        let sessionLine = cardWorkbenchTargetSession() == nil
+            ? "该角色卡还没有进行中的游玩会话，历史/变量类只读工具可能返回空；仍可读写角色卡、世界书、预设与正则。"
+            : "可读取该角色卡最近进行中的会话历史与变量。"
         return """
-        你是 Atelier 的「对话式改卡工作台」Agent。\(cardLine)
+        你是 Atelier 的「卡片工作台」改卡 Agent。\(cardLine)
+        \(sessionLine)
         工作方式：
         1) 先用只读工具了解现状：read_card、read_worldbook、read_preset、read_regex、read_history、read_diagnostics、load_skill（可加载 card-authoring / mvu-authoring / regex-authoring / preset-authoring / card-polish / skill-authoring / writing-skill-authoring 指南；精修/润色/审稿人物卡前先加载 card-polish）。
         2) 用户提出修改需求后，用 propose_card_patch / propose_lore_entry / propose_worldbook_entry / propose_preset_prompt / propose_regex_rule 生成修改提案。
@@ -36,37 +33,46 @@ extension Store {
         """
     }
 
-    /// 发送一条改卡工作台消息，运行 Agent 循环并追加助手回复。
+    /// 发送一条卡片工作台消息，运行 Agent 循环并追加助手回复；消息与提案写入当前持久化对话。
     @MainActor
     func sendCardWorkbenchMessage(_ rawText: String) async {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isCardWorkbenchRunning else { return }
-        guard let config = backgroundModelConfig(maxTokens: max(700, backgroundPreferences.maxTokens), temperature: 0.3) else {
-            cardWorkbenchMessages.append(WorkbenchMessage(role: "note", content: "没有可用的模型通道或 API Key，无法启动改卡 Agent。请先在「后台」页或设置中配置通道。"))
+        let convId = ensureActiveCardWorkbenchConversation()
+        guard cardWorkbenchTargetCard() != nil else {
+            appendCardWorkbenchMessage(WorkbenchMessage(role: "note", content: "当前没有可修改的角色卡，请先新建或选择一张人物卡。"), conversationId: convId)
             return
         }
-        cardWorkbenchMessages.append(WorkbenchMessage(role: "user", content: text))
+        guard let config = backgroundModelConfig(maxTokens: max(700, backgroundPreferences.maxTokens), temperature: 0.3) else {
+            appendCardWorkbenchMessage(WorkbenchMessage(role: "note", content: "没有可用的模型通道或 API Key，无法启动改卡 Agent。请先到「设置 → STcontext 引擎」或「检查器 → 后台」配置模型。"), conversationId: convId)
+            return
+        }
+        appendCardWorkbenchMessage(WorkbenchMessage(role: "user", content: text), conversationId: convId)
         isCardWorkbenchRunning = true
-        defer { isCardWorkbenchRunning = false }
+        defer {
+            isCardWorkbenchRunning = false
+            syncActiveCardWorkbenchConversation(persist: true)
+        }
 
         let history = cardWorkbenchMessages.filter { $0.role == "user" || $0.role == "assistant" }
+        let targetSessionKey = cardWorkbenchTargetSession()?.key ?? "__none__"
         do {
             let result = try await AgentLoop.run(
                 config: config,
                 systemPrompt: cardWorkbenchSystemPrompt(),
                 history: history,
-                sessionKey: currentSession?.key,
+                sessionKey: targetSessionKey,
                 sink: .card,
                 store: self
             )
-            cardWorkbenchMessages.append(WorkbenchMessage(role: "assistant", content: result.finalText))
+            appendCardWorkbenchMessage(WorkbenchMessage(role: "assistant", content: result.finalText), conversationId: convId)
             if !result.trace.isEmpty {
-                cardWorkbenchMessages.append(WorkbenchMessage(role: "tool", content: "工具调用（\(result.toolCallCount) 次，\(result.usedProtocol)）：\n" + result.trace.joined(separator: "\n")))
+                appendCardWorkbenchMessage(WorkbenchMessage(role: "tool", content: "工具调用（\(result.toolCallCount) 次，\(result.usedProtocol)）：\n" + result.trace.joined(separator: "\n")), conversationId: convId)
             }
         } catch is CancellationError {
-            cardWorkbenchMessages.append(WorkbenchMessage(role: "note", content: "改卡 Agent 已取消。"))
+            appendCardWorkbenchMessage(WorkbenchMessage(role: "note", content: "改卡 Agent 已取消。"), conversationId: convId)
         } catch {
-            cardWorkbenchMessages.append(WorkbenchMessage(role: "note", content: "改卡 Agent 运行失败：\(error.localizedDescription)"))
+            appendCardWorkbenchMessage(WorkbenchMessage(role: "note", content: "改卡 Agent 运行失败：\(error.localizedDescription)"), conversationId: convId)
         }
     }
 
@@ -79,10 +85,12 @@ extension Store {
             if cardWorkbenchProposals.count != before {
                 cardWorkbenchMessages.append(WorkbenchMessage(role: "note", content: "已应用提案：\(msg)"))
             }
+            syncActiveCardWorkbenchConversation(persist: true)
             statusBanner = msg
             return true
         case .failure(let err):
             cardWorkbenchMessages.append(WorkbenchMessage(role: "note", content: "应用提案失败：\(err.localizedDescription)"))
+            syncActiveCardWorkbenchConversation(persist: true)
             statusBanner = "应用提案失败：\(err.localizedDescription)"
             return false
         }
@@ -90,6 +98,7 @@ extension Store {
 
     func dismissCardWorkbenchAction(_ action: WorkbenchAction) {
         cardWorkbenchProposals.removeAll { $0.id == action.id }
+        syncActiveCardWorkbenchConversation(persist: true)
     }
 
     // MARK: 调试 Agent

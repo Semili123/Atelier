@@ -563,8 +563,16 @@ extension Store {
     }
 
     private func toolSession(_ sessionKey: String?) -> SessionItem? {
+        if sessionKey == "__none__" { return nil }
         if let sessionKey, let s = sessions.first(where: { $0.key == sessionKey }) { return s }
         return currentSession
+    }
+
+    /// 工具作用的目标角色卡：改卡工作台优先使用工作台绑定的目标卡（可能不在当前游玩会话中）。
+    private func toolTargetCard(sessionKey: String?, sink: WorkbenchSink) -> CharacterCard? {
+        if sink == .card, let target = cardWorkbenchTargetCard() { return target }
+        guard let session = toolSession(sessionKey) else { return nil }
+        return characters.first(where: { $0.id == session.characterId })
     }
 
     private func runTool(name: String, args: [String: Any], sessionKey: String?, sink: WorkbenchSink) -> String {
@@ -621,8 +629,8 @@ extension Store {
             guard let session = toolSession(sessionKey) else { return "__ERROR__当前没有会话" }
             let query = JSONField.string(args["query"]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let limit = max(1, min(20, JSONField.int(args["limit"], default: 8)))
-            let card = characters.first(where: { $0.id == session.characterId })
-            let boundIds = session.contextBinding?.worldBookIds ?? []
+            let card = toolTargetCard(sessionKey: sessionKey, sink: sink)
+            let boundIds = session.characterId == card?.id ? (session.contextBinding?.worldBookIds ?? []) : []
             var pool: [(source: String, entry: LoreEntry)] = []
             for e in card?.loreEntries ?? [] { pool.append(("角色卡内嵌", e)) }
             for wb in worldBooks where boundIds.contains(wb.id) {
@@ -644,8 +652,8 @@ extension Store {
             return lines.joined(separator: "\n")
 
         case "read_card":
-            guard let session = toolSession(sessionKey), let card = characters.first(where: { $0.id == session.characterId }) else {
-                return "__ERROR__当前会话没有关联角色卡"
+            guard let card = toolTargetCard(sessionKey: sessionKey, sink: sink) else {
+                return "__ERROR__当前没有关联角色卡"
             }
             let obj: [String: Any] = [
                 "id": card.id, "name": card.name, "description": card.description, "personality": card.personality,
@@ -718,8 +726,8 @@ extension Store {
             return "已写入剧情指引队列（\(turns) 轮）：\(text.prefix(120))"
 
         case "propose_card_patch":
-            guard let session = toolSession(sessionKey), let card = characters.first(where: { $0.id == session.characterId }) else {
-                return "__ERROR__当前会话没有关联角色卡"
+            guard let card = toolTargetCard(sessionKey: sessionKey, sink: sink) else {
+                return "__ERROR__当前没有关联角色卡"
             }
             let field = JSONField.string(args["field"])
             let op = JSONField.string(args["op"], default: "replace").lowercased() == "append" ? "append" : "replace"
@@ -743,8 +751,8 @@ extension Store {
             return "已生成角色卡修改提案（待用户确认）：\(action.title)"
 
         case "propose_lore_entry":
-            guard let session = toolSession(sessionKey), let card = characters.first(where: { $0.id == session.characterId }) else {
-                return "__ERROR__当前会话没有关联角色卡"
+            guard let card = toolTargetCard(sessionKey: sessionKey, sink: sink) else {
+                return "__ERROR__当前没有关联角色卡"
             }
             let entryId = JSONField.string(args["entryId"]).trimmingCharacters(in: .whitespacesAndNewlines)
             let title = JSONField.string(args["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -867,6 +875,7 @@ extension Store {
         switch sink {
         case .card:
             cardWorkbenchProposals.append(action)
+            syncActiveCardWorkbenchConversation(persist: false)
         case .debug:
             debugAgentProposals.append(action)
         }

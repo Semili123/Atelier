@@ -1,11 +1,11 @@
 {
   "schema": 1,
   "target": "native",
-  "version": "0.8.43",
+  "version": "0.8.44",
   "arch": "arm64",
-  "artifact": "Atelier-0.8.43-macos-arm64.zip",
-  "sourceSha256": "2916c70904d92bb72ae38e00b6277764ebfa0938f58feeebfdba3764fff2e470",
-  "sourceCommit": "21617c59834439b26dcc52c29d26ae9f4fd1d08e",
-  "packagedAt": "2026-12-29T21:49:31+08:00",
+  "artifact": "Atelier-0.8.44-macos-arm64.zip",
+  "sourceSha256": "056a715cd02907f9244797ae688b44edd164552545c6f9b4b06e0ec44b3c7cd0",
+  "sourceCommit": "4e0a7b478e6c6dd2b3ee86ee3a6d84e4042bad13",
+  "packagedAt": "2026-12-29T22:30:05+08:00",
   "keepArchives": 1
 }

@@ -87,6 +87,16 @@ struct SidebarView: View {
             }
             .lmButton(.primary, size: .regular, fullWidth: true)
             .help("打开人物卡编辑器：选择开场白、新建、导入 PNG/JSON")
+
+            Button {
+                store.enterCardWorkbench()
+            } label: {
+                Label("卡片工作台 · 独立改卡聊天", systemImage: "rectangle.3.group.bubble.left")
+                    .font(.caption)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .lmButton(.soft, size: .small, fullWidth: true)
+            .help("进入独立三栏卡片工作台：历史对话、改卡 Agent 聊天与提案确认")
         }
         .padding(.horizontal, 12)
         .padding(.top, 8)

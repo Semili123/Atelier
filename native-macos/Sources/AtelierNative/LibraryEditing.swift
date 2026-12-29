@@ -140,8 +140,8 @@ extension Store {
 
     // MARK: 预设 JSON 导入导出（兼容 SillyTavern / dsh-tavern chat completion 预设）
 
-    @discardableResult
-    func importPresetJSON(_ data: Data, fallbackName: String = "导入预设") -> PresetInfo? {
+    /// 把 SillyTavern / dsh-tavern chat completion 预设 JSON 解析成 PresetInfo（不写入任何库）。
+    func parsePresetJSON(_ data: Data, fallbackName: String = "导入预设", idPrefix: String = "preset") -> PresetInfo? {
         guard let obj = try? JSONSerialization.jsonObject(with: data) else { return nil }
         let raw: [String: Any]
         if let d = obj as? [String: Any] { raw = d }
@@ -174,9 +174,9 @@ extension Store {
         let rawSeed = raw["seed"] == nil ? nil : JSONField.int(raw["seed"], default: -1)
         let parsedSeed: Int? = (rawSeed ?? -1) < 0 ? nil : rawSeed
         let rawStops = JSONField.list(raw["stop"] ?? raw["stop_sequences"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
-        let preset = PresetInfo(
-            id: "preset-\(UUID().uuidString.prefix(8))",
-            name: uniquePresetName(name),
+        return PresetInfo(
+            id: "\(idPrefix)-\(UUID().uuidString.prefix(8))",
+            name: name,
             temperature: max(0, min(2, temp)),
             topP: max(0, min(1, topP)),
             systemPrompt: systemRaw,
@@ -192,19 +192,25 @@ extension Store {
             repetitionPenalty: max(0.5, min(2, JSONField.double(raw["repetition_penalty"] ?? raw["repetitionPenalty"], default: 1.0))),
             seed: parsedSeed,
             stopSequences: rawStops,
-            regexScripts: RegexRuleCodec.parseRules(JSONField.dict(raw["extensions"])["regex_scripts"] ?? raw["regex_scripts"], idPrefix: "preset-regex"),
+            regexScripts: RegexRuleCodec.parseRules(JSONField.dict(raw["extensions"])["regex_scripts"] ?? raw["regex_scripts"], idPrefix: "\(idPrefix)-regex"),
             postProcessing: JSONField.string(raw["post_processing"]).isEmpty ? JSONField.string(raw["postProcessing"]) : JSONField.string(raw["post_processing"])
         )
+    }
+
+    @discardableResult
+    func importPresetJSON(_ data: Data, fallbackName: String = "导入预设") -> PresetInfo? {
+        guard var preset = parsePresetJSON(data, fallbackName: fallbackName) else { return nil }
+        preset.name = uniquePresetName(preset.name, among: presets)
         presets.append(preset)
         _ = persistLibrary()
         return preset
     }
 
-    private func uniquePresetName(_ base: String) -> String {
+    func uniquePresetName(_ base: String, among existing: [PresetInfo]) -> String {
         let name = base.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "导入预设" : base
-        if !presets.contains(where: { $0.name == name }) { return name }
+        if !existing.contains(where: { $0.name == name }) { return name }
         var i = 2
-        while presets.contains(where: { $0.name == "\(name) \(i)" }) { i += 1 }
+        while existing.contains(where: { $0.name == "\(name) \(i)" }) { i += 1 }
         return "\(name) \(i)"
     }
 

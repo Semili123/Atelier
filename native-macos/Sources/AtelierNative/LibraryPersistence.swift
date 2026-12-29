@@ -59,6 +59,7 @@ extension Store {
             }
             return d
         }
+        lib["stContextPresets"] = stContextPresets.compactMap { STContextEngine.presetToStoredDict($0) }
         lib["worldBooks"] = worldBooks.map { wb -> [String: Any] in
             ["id": wb.id, "name": wb.name, "entries": wb.entries.map { loreToDict($0) }]
         }
@@ -132,6 +133,7 @@ extension Store {
         settings["ttsCloudSelectedModelId"] = ttsCloudSelectedModelId
         settings["ttsCharacterVoices"] = ttsCharacterVoices
         settings["fullVisibleHistory"] = fullVisibleHistory
+        settings["stContext"] = stContextConfig.toDict()
         settings["galleryProviderKind"] = galleryProviderKind
         settings["galleryComfyEndpoint"] = galleryComfyEndpoint
         settings["galleryComfyWorkflow"] = galleryComfyWorkflow

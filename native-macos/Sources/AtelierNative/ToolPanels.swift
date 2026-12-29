@@ -31,6 +31,7 @@ struct ToolPanelHomeView: View {
 
     private var libraryItems: [ToolPanelCardItem] {
         [
+            ToolPanelCardItem(id: "stcontext", title: "STcontext 引擎", icon: "text.append", detail: "独立 ST 预设与模型、完整历史生成/重生成"),
             ToolPanelCardItem(id: "cardMemories", title: "改卡记忆", icon: "clock.arrow.circlepath", detail: "角色卡保存快照与一键恢复"),
             ToolPanelCardItem(id: "guide", title: "Guide 库", icon: "text.bubble.fill", detail: "剧情指引模板与当前队列"),
             ToolPanelCardItem(id: "regex", title: "正则库", icon: "curlybraces", detail: "显示与提示词清洗规则模板"),
@@ -199,6 +200,7 @@ struct ToolPanelDetailView: View {
             Group {
                 switch store.activeToolPanel ?? "" {
                 case "guide": GuideLibraryPanel()
+                case "stcontext": STContextQuickPanel()
                 case "cardMemories": CardMemoryPanel()
                 case "regex": RegexLibraryPanel()
                 case "skill": SkillLibraryPanel()

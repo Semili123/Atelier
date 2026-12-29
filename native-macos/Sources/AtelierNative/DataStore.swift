@@ -183,6 +183,13 @@ final class Store: ObservableObject {
 
     // 中等项 B1–B12 状态
     @Published var fullVisibleHistory: Bool = false
+    // STcontext 独立预设引擎（独立于普通预设库；完整可见历史生成/重生成）
+    @Published var stContextPresets: [PresetInfo] = []
+    @Published var stContextConfig = STContextConfig()
+    @Published var stContextNotice: String = ""
+    @Published var stContextLastBuildSummary: String = ""
+    @Published var stContextPreviewText: String = ""
+    @Published var stContextDiagnostics: PromptDiagnostics? = nil
     @Published var activeAutomationIdsText: String = ""
     @Published var galleryProviderKind: String = "openai"
     @Published var galleryComfyEndpoint: String = ""
@@ -246,7 +253,12 @@ final class Store: ObservableObject {
     var activeBackgroundRuns: [String: Task<Void, Never>] = [:]
     var backgroundSessionEpoch: [String: Int] = [:]
     var autoCheckContinuationDepth: Int = 0
-    // 对话式改卡工作台 / 调试 Agent
+    // 独立卡片工作台聊天区 / 调试 Agent
+    @Published var workspaceMode: WorkspaceMode = .play
+    @Published var cardWorkbenchConversations: [CardWorkbenchConversation] = []
+    @Published var cardWorkbenchActiveId: String? = nil
+    @Published var cardWorkbenchTargetCardId: String = ""
+    @Published var cardWorkbenchNotice: String = ""
     @Published var showCardWorkbench: Bool = false
     @Published var cardWorkbenchMessages: [WorkbenchMessage] = []
     @Published var cardWorkbenchProposals: [WorkbenchAction] = []
@@ -439,6 +451,7 @@ final class Store: ObservableObject {
             ttsAutoRead = JSONField.bool(settings["ttsAutoRead"])
             ttsSpeed = max(0.5, min(2.0, JSONField.double(settings["ttsSpeed"], default: 1.0)))
             fullVisibleHistory = JSONField.bool(settings["fullVisibleHistory"])
+            stContextConfig = STContextConfig.parse(settings["stContext"])
             galleryProviderKind = JSONField.string(settings["galleryProviderKind"], default: "openai")
             galleryComfyEndpoint = JSONField.string(settings["galleryComfyEndpoint"])
             galleryComfyWorkflow = JSONField.string(settings["galleryComfyWorkflow"])
@@ -568,6 +581,13 @@ final class Store: ObservableObject {
                     regexScripts: RegexRuleCodec.parseRules(p["regexScripts"], idPrefix: "preset-\(pid)-regex"),
                     postProcessing: JSONField.string(p["postProcessing"]).isEmpty ? JSONField.string(p["post_processing"]) : JSONField.string(p["postProcessing"])
                 )
+            }
+            stContextPresets = JSONField.list(lib["stContextPresets"]).compactMap { raw in
+                guard let p = raw as? [String: Any] else { return nil }
+                return STContextEngine.presetFromStoredDict(p)
+            }
+            if stContextConfig.activePresetId.isEmpty || !stContextPresets.contains(where: { $0.id == stContextConfig.activePresetId }) {
+                stContextConfig.activePresetId = stContextPresets.first?.id ?? ""
             }
             worldBooks = JSONField.list(lib["worldBooks"]).compactMap { raw in
                 guard let wb = raw as? [String: Any] else { return nil }
@@ -795,6 +815,7 @@ final class Store: ObservableObject {
             loadCardMemories(from: settings)
             loadToolLibrary(from: settings)
             loadSideDirector(from: settings)
+            loadCardWorkbench()
             pluginManager.configure(store: self)
         } catch {
             loadError = error.localizedDescription
@@ -1613,9 +1634,10 @@ final class Store: ObservableObject {
         provider: ProviderConfig,
         model: String,
         apiKey: String,
-        scoutContext: ForegroundSkillScoutContext? = nil
+        scoutContext: ForegroundSkillScoutContext? = nil,
+        samplingPreset: PresetInfo? = nil
     ) {
-        let preset = currentPreset
+        let preset = samplingPreset ?? currentPreset
         let level = thinkingLevel
         let streaming = streamEnabled
         let proto = provider.protocolName.lowercased()
@@ -3782,8 +3804,8 @@ enum SelfTest {
             let debugOpen = isoStore.showDebugAgent && isoStore.debugAgentMessages.isEmpty && isoStore.debugAgentProposals.isEmpty
             isoStore.showDebugAgent = false
             isoStore.openCardWorkbench()
-            let wbOpen = isoStore.showCardWorkbench && isoStore.cardWorkbenchMessages.isEmpty && isoStore.cardWorkbenchProposals.isEmpty
-            isoStore.showCardWorkbench = false
+            let wbOpen = isoStore.showCardWorkbench && isoStore.workspaceMode == .cardWorkbench && isoStore.cardWorkbenchMessages.isEmpty && isoStore.cardWorkbenchProposals.isEmpty
+            isoStore.exitCardWorkbench()
             check(debugOpen && wbOpen, "P2-1/P2-4 工作台入口：改卡工作台与调试 Agent 打开时重置会话状态")
         } else {
             check(false, "0.8.21 后台任务中心自检：无法定位测试会话")
@@ -4785,6 +4807,7 @@ enum SelfTest {
         }
 
         FeatureSelfTests.run(check: check)
+        STContextWorkbenchSelfTests.run(check: check)
         MediumSelfTests.run(check: check)
 
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")

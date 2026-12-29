@@ -17,6 +17,16 @@ struct RootSplitView: View {
     }
 
     var body: some View {
+        Group {
+            if store.workspaceMode == .cardWorkbench {
+                CardWorkbenchWorkspaceView()
+            } else {
+                playView
+            }
+        }
+    }
+
+    private var playView: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 230, ideal: 256, max: 300)
@@ -60,6 +70,7 @@ struct RootSplitView: View {
                             Button("重新读取磁盘分片") { store.reloadFromDisk() }
                             Divider()
                             Button("会话管理 / 时间线检查点…") { store.showSessionManager = true }
+                            Button("卡片工作台（独立改卡聊天区）") { store.enterCardWorkbench() }
                             Button("导入人物卡（PNG / JSON）…") { importCardFromPanel() }
                             Divider()
                             Button("全局消息搜索…") { store.showGlobalSearch = true }
@@ -80,6 +91,10 @@ struct RootSplitView: View {
                             Divider()
                             Button("命运骰子检定… (⌘D)") { store.showDiceSheet = true }
                             Button("快速跳转与命令 (⌘K)") { store.showCommandPalette = true }
+                            Divider()
+                            Button("STcontext：生成下一楼（完整历史）") { store.generateWithSTContext(regenerate: false) }
+                            Button("STcontext：重生成最后一楼（完整历史）") { store.generateWithSTContext(regenerate: true) }
+                            Button("STcontext 引擎设置…") { store.settingsTab = "stcontext"; openNativeSettingsWindow() }
                             Divider()
                             Picker("外观模式", selection: $store.appearanceChoice) {
                                 Text("跟随系统").tag("跟随系统")
@@ -337,6 +352,48 @@ struct MainContentView: View {
                 .animation(reduceMotion ? nil : Motion.hover, value: hovered)
             }
             Spacer()
+            Menu {
+                Button {
+                    store.generateWithSTContext(regenerate: false)
+                } label: {
+                    Label("生成下一楼（完整可见历史）", systemImage: "arrow.forward.circle.fill")
+                }
+                .disabled(store.isGenerating || store.currentSession == nil || store.currentSession?.isArchived == true)
+                Button {
+                    store.generateWithSTContext(regenerate: true)
+                } label: {
+                    Label("重生成最后一楼（完整可见历史）", systemImage: "arrow.clockwise.circle.fill")
+                }
+                .disabled(store.isGenerating || store.currentSession == nil || store.currentSession?.isArchived == true)
+                Divider()
+                Button("预览 STcontext 提示词") { store.refreshSTContextPreview() }
+                Button("打开 STcontext 工具面板") { store.openToolPanel("stcontext") }
+                Button("STcontext 引擎设置…") {
+                    store.settingsTab = "stcontext"
+                    openNativeSettingsWindow()
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "text.append").font(.system(size: 10.5, weight: .semibold))
+                    Text("STcontext").font(.system(size: 11, weight: .medium))
+                    Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .semibold))
+                }
+                .foregroundStyle(store.stContextConfig.enabled ? Brand.accent : .secondary)
+                .padding(.horizontal, 7).padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(0.045)))
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize(horizontal: true, vertical: false)
+            .help("STcontext 独立预设引擎：独立预设库、可选独立模型、完整可见历史生成/重生成")
+
+            Button {
+                store.enterCardWorkbench()
+            } label: {
+                Label("卡片工作台", systemImage: "rectangle.3.group.bubble.left")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .lmButton(.ghost, size: .mini)
+            .help("进入独立卡片工作台聊天区（历史持久化，提案确认后才改卡）")
         }
         .padding(.horizontal, 16)
         .padding(.top, 5)
