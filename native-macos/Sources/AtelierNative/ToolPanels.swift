@@ -573,12 +573,37 @@ struct SkillLibraryPanel: View {
                                 HStack(spacing: 6) {
                                     Text(s.name).font(.system(size: 12, weight: .semibold))
                                     SettingsTag(text: s.purposeLabel, color: s.purpose == "writing" ? .purple : (s.purpose == "background" ? .indigo : .teal))
+                                    SettingsTag(text: s.sourceLabel, color: .gray)
                                     if !s.modelInvocable { SettingsTag(text: "关闭模型调用", color: .gray) }
                                     if !s.userInvocable { SettingsTag(text: "用户不可用", color: .gray) }
                                     Spacer()
                                     if s.purpose == "writing" { writingToggle(s) }
                                     Button("删除") { store.deleteCustomSkill(s.id) }
                                         .lmButton(.danger, size: .mini)
+                                }
+                                HStack(spacing: 4) {
+                                    Text("分配 Agent：").font(.caption2).foregroundStyle(.secondary)
+                                    ForEach(["card", "foreground", "background"], id: \.self) { role in
+                                        let assigned = s.effectiveAgents.contains(role)
+                                        Button {
+                                            var next = s.effectiveAgents
+                                            if assigned {
+                                                guard next.count > 1 else { message = "至少保留一个 Agent 分配；如需停用请在「本局开关」或关闭模型调用。"; return }
+                                                next.removeAll { $0 == role }
+                                            } else {
+                                                next.append(role)
+                                            }
+                                            next = CustomSkill.normalizeAgents(next)
+                                            store.updateCustomSkill(s.id) { $0.agents = next }
+                                            message = "Skill「\(s.name)」已分配给：" + CustomSkill(id: "", name: "", content: "", createdAt: "", purpose: "card", agents: next).agentLabels
+                                        } label: {
+                                            Text(role == "card" ? "改卡" : (role == "foreground" ? "主对话写作" : "后台/调试"))
+                                                .font(.caption2)
+                                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                                .background(RoundedRectangle(cornerRadius: 5).fill(assigned ? Brand.accent.opacity(0.22) : Color.secondary.opacity(0.10)))
+                                                .foregroundStyle(assigned ? Brand.accent : .secondary)
+                                        }.buttonStyle(.plain)
+                                    }
                                 }
                                 if !s.summary.isEmpty {
                                     Text(s.summary).font(.caption).foregroundStyle(.secondary)

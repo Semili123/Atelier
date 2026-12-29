@@ -4341,6 +4341,41 @@ enum SelfTest {
               "0.8.35 save_skill 拒绝非法参考路径、内置同名覆盖与调试 Agent 入口")
         if let savedId = isoStore.customSkills.first(where: { $0.name == "save-tool-test" })?.id { isoStore.deleteCustomSkill(savedId) }
 
+        // 0.8.36 Skill 多 Agent 分配与来源/覆写层
+        let multiOK = isoStore.addCustomSkill(name: "multi-agent-test", content: "MULTI_AGENT_BODY", summary: "多 Agent 测试", purpose: "card", agents: ["foreground"])
+        let multiSkill = isoStore.customSkills.first(where: { $0.name == "multi-agent-test" })
+        let foregroundSession = isoStore.sessions.first
+        let fgSkills = isoStore.writingSkills(for: foregroundSession)
+        let fgBlock = isoStore.writingSkillBlock(for: foregroundSession)
+        let cardLoad = isoStore.loadSkillResult(name: "multi-agent-test", reference: "", agent: "card", sessionKey: nil)
+        let fgLoad = isoStore.loadSkillResult(name: "multi-agent-test", reference: "", agent: "foreground", sessionKey: nil)
+        check(multiOK && multiSkill?.effectiveAgents == ["foreground"] && multiSkill?.readable(by: "foreground") == true && multiSkill?.readable(by: "card") == false && multiSkill?.readable(by: "debug") == false
+              && fgSkills.contains(where: { $0.name == "multi-agent-test" }) && fgBlock.contains("MULTI_AGENT_BODY") && cardLoad.contains("未分配给当前 Agent") && fgLoad.contains("MULTI_AGENT_BODY"),
+              "0.8.36 Skill 多 Agent 分配：显式指定 foreground 后仅注入主对话/前台可读，改卡工作台加载被拒绝")
+        let defaultCard = CustomSkill(id: "def-card", name: "d", content: "c", createdAt: "", purpose: "card")
+        let defaultWriting = CustomSkill(id: "def-writing", name: "w", content: "c", createdAt: "", purpose: "writing")
+        let defaultBg = CustomSkill(id: "def-bg", name: "b", content: "c", createdAt: "", purpose: "background")
+        check(defaultCard.effectiveAgents == ["card", "background"] && defaultCard.readable(by: "debug") && !defaultCard.readable(by: "foreground")
+              && defaultWriting.effectiveAgents == ["card", "foreground", "background"] && defaultWriting.readable(by: "writing")
+              && defaultBg.effectiveAgents == ["background"] && defaultBg.readable(by: "debug") && !defaultBg.readable(by: "card")
+              && defaultCard.sourceLabel == "用户 Skill" && CustomSkill(id: "wb", name: "w", content: "c", createdAt: "", purpose: "writing", source: "worldbook").sourceLabel == "世界书来源",
+              "0.8.36 Skill 未显式分配时按用途推导默认 Agent，来源标签区分用户 Skill 与世界书来源")
+        if let ms = multiSkill {
+            let encoded = (try? JSONEncoder().encode(ms)) ?? Data()
+            let decoded = (try? JSONDecoder().decode(CustomSkill.self, from: encoded))
+            let legacyJSON = "{\"id\":\"legacy-s\",\"name\":\"legacy\",\"content\":\"c\",\"createdAt\":\"\",\"summary\":\"\",\"purpose\":\"background\",\"modelInvocable\":true,\"userInvocable\":true,\"references\":[],\"source\":\"user\"}"
+            let legacyDecoded = try? JSONDecoder().decode(CustomSkill.self, from: Data(legacyJSON.utf8))
+            check(decoded?.effectiveAgents == ["foreground"] && legacyDecoded?.agents.isEmpty == true && legacyDecoded?.readable(by: "debug") == true && legacyDecoded?.readable(by: "card") == false,
+                  "0.8.36 Skill agents 字段可持久化往返，旧版数据缺少 agents 时回退用途默认值")
+            isoStore.deleteCustomSkill(ms.id)
+        }
+        let saveAgents = isoStore.executeTool(name: "save_skill", argumentsJSON: skillJsonArgs(["name": "save-agents-test", "description": "分配测试", "body": "AGENTS_BODY", "purpose": "background", "agents": ["card", "foreground"]]), sessionKey: nil, sink: .card)
+        let savedAgentsSkill = isoStore.customSkills.first(where: { $0.name == "save-agents-test" })
+        let badAgents = isoStore.executeTool(name: "save_skill", argumentsJSON: skillJsonArgs(["name": "save-agents-bad", "description": "坏分配", "body": "x", "agents": ["system"]]), sessionKey: nil, sink: .card)
+        check(saveAgents.ok && savedAgentsSkill?.effectiveAgents == ["card", "foreground"] && savedAgentsSkill?.readable(by: "background") == false && !badAgents.ok,
+              "0.8.36 save_skill 支持 agents 分配并拒绝未知 Agent 角色")
+        if let sid = savedAgentsSkill?.id { isoStore.deleteCustomSkill(sid) }
+
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1
     }

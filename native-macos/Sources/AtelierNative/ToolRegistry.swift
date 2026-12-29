@@ -163,6 +163,7 @@ enum ToolRegistry {
                 "body": str("不含 YAML frontmatter 的完整 Markdown 指令正文"),
                 "purpose": ["type": "string", "enum": ["card", "writing", "background"], "description": "用途：卡片制作 / 前台写作 / 后台任务，默认 card"],
                 "references": ["type": "array", "description": "可选：参考文件数组 [{path, content}]，path 必须为 references/xxx.md；省略则保留旧文件，传入则整体替换", "items": ["type": "object", "properties": ["path": str("参考文件路径，例如 references/xxx.md"), "content": str("参考文件正文")], "required": ["path", "content"]]],
+                "agents": ["type": "array", "description": "可选：分配给哪些 Agent（card 改卡工作台 / foreground 主对话写作 / background 后台与调试）；省略时按用途默认分配", "items": ["type": "string", "enum": ["card", "foreground", "background"]]],
                 "modelInvocable": ["type": "boolean", "description": "是否允许模型自动发现/加载，默认 true"],
                 "userInvocable": ["type": "boolean", "description": "是否允许用户显式调用，默认 true"],
                 "overwrite": ["type": "boolean", "description": "同名用户 Skill 已存在且用户明确要求修改时设为 true，默认 false"]
@@ -935,6 +936,18 @@ extension Store {
         let modelInvocable = (args["modelInvocable"] as? Bool) ?? true
         let userInvocable = (args["userInvocable"] as? Bool) ?? true
         let overwrite = (args["overwrite"] as? Bool) ?? false
+        var explicitAgents: [String]? = nil
+        if let rawAgents = args["agents"] {
+            guard let arr = rawAgents as? [Any] else { return "__ERROR__agents 必须是角色数组" }
+            var parsedAgents: [String] = []
+            for item in arr {
+                guard let s = item as? String, CustomSkill.validAgentRoles.contains(s.lowercased()) else {
+                    return "__ERROR__agents 只能取 card / foreground / background"
+                }
+                parsedAgents.append(s.lowercased())
+            }
+            explicitAgents = CustomSkill.normalizeAgents(parsedAgents)
+        }
 
         var references: [SkillReference]? = nil
         if let rawRefs = args["references"] {
@@ -975,13 +988,14 @@ extension Store {
                 skill.purpose = purpose
                 skill.modelInvocable = modelInvocable
                 skill.userInvocable = userInvocable
+                if let explicitAgents { skill.agents = explicitAgents.isEmpty ? CustomSkill.defaultAgents(for: purpose) : explicitAgents }
                 if let references { skill.references = references }
             }
             _ = oldName
             return "Skill 已更新：\(name) · \(body.count) 字；已进入 Skill 库，不会自动执行。"
         }
         let refs = references ?? []
-        guard addCustomSkill(name: name, content: body, summary: description, purpose: purpose, references: refs, modelInvocable: modelInvocable, userInvocable: userInvocable) else {
+        guard addCustomSkill(name: name, content: body, summary: description, purpose: purpose, references: refs, modelInvocable: modelInvocable, userInvocable: userInvocable, agents: explicitAgents ?? []) else {
             return "__ERROR__保存 Skill 失败：\(statusBanner)"
         }
         return "Skill 已创建：\(name) · \(body.count) 字；已进入 Skill 库，不会自动执行。"

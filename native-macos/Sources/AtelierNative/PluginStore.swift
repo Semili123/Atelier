@@ -48,8 +48,10 @@ struct CustomSkill: Identifiable, Equatable, Codable {
     var references: [SkillReference]
     /// 来源：user（用户新建或导入）/ worldbook（角色卡/预设/世界书内嵌 [skill] 条目）
     var source: String
+    /// 显式分配的 Agent 集合（card 改卡工作台 / foreground 主对话写作 / background 后台与调试 Agent）；为空时按 purpose 推导默认值。
+    var agents: [String] = []
 
-    init(id: String, name: String, content: String, createdAt: String, summary: String = "", purpose: String = "card", modelInvocable: Bool = true, userInvocable: Bool = true, references: [SkillReference] = [], source: String = "user") {
+    init(id: String, name: String, content: String, createdAt: String, summary: String = "", purpose: String = "card", modelInvocable: Bool = true, userInvocable: Bool = true, references: [SkillReference] = [], source: String = "user", agents: [String] = []) {
         self.id = id
         self.name = name
         self.content = content
@@ -60,10 +62,30 @@ struct CustomSkill: Identifiable, Equatable, Codable {
         self.userInvocable = userInvocable
         self.references = references
         self.source = source
+        self.agents = CustomSkill.normalizeAgents(agents)
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, content, createdAt, summary, purpose, modelInvocable, userInvocable, references, source
+        case id, name, content, createdAt, summary, purpose, modelInvocable, userInvocable, references, source, agents
+    }
+
+    static let validAgentRoles: [String] = ["card", "foreground", "background"]
+
+    static func normalizeAgents(_ raw: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for r in raw.map({ $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }) where validAgentRoles.contains(r) && !seen.contains(r) {
+            seen.insert(r); out.append(r)
+        }
+        return out
+    }
+
+    static func defaultAgents(for purpose: String) -> [String] {
+        switch purpose {
+        case "writing": return ["card", "foreground", "background"]
+        case "background": return ["background"]
+        default: return ["card", "background"]
+        }
     }
 
     init(from decoder: Decoder) throws {
@@ -78,6 +100,7 @@ struct CustomSkill: Identifiable, Equatable, Codable {
         userInvocable = (try? c.decode(Bool.self, forKey: .userInvocable)) ?? true
         references = (try? c.decode([SkillReference].self, forKey: .references)) ?? []
         source = (try? c.decode(String.self, forKey: .source)) ?? "user"
+        agents = CustomSkill.normalizeAgents((try? c.decode([String].self, forKey: .agents)) ?? [])
     }
 
     var purposeLabel: String {
@@ -88,14 +111,37 @@ struct CustomSkill: Identifiable, Equatable, Codable {
         }
     }
 
-    /// 该用途 Skill 是否允许指定 Agent 读取：card 工作台/调试，background 调试，writing 全部可读
+    /// 实际生效的 Agent 分配；未显式分配时回退到按用途推导的默认集合。
+    var effectiveAgents: [String] {
+        let explicit = CustomSkill.normalizeAgents(agents)
+        return explicit.isEmpty ? CustomSkill.defaultAgents(for: purpose) : explicit
+    }
+
+    var agentLabels: String {
+        effectiveAgents.map { role in
+            switch role {
+            case "card": return "改卡工作台"
+            case "foreground": return "主对话/写作"
+            case "background": return "后台/调试"
+            default: return role
+            }
+        }.joined(separator: "、")
+    }
+
+    var sourceLabel: String {
+        source == "worldbook" ? "世界书来源" : "用户 Skill"
+    }
+
+    /// 该 Skill 是否分配给指定 Agent 角色（支持旧称呼 debug → background、writing → foreground 以及角色原名）。
     func readable(by agent: String) -> Bool {
-        switch purpose {
-        case "card": return agent == "card" || agent == "debug"
-        case "background": return agent == "debug"
-        case "writing": return true
-        default: return agent == "card" || agent == "debug"
+        let role: String
+        switch agent.lowercased() {
+        case "card": role = "card"
+        case "foreground", "writing": role = "foreground"
+        case "background", "debug": role = "background"
+        default: role = agent.lowercased()
         }
+        return effectiveAgents.contains(role)
     }
 }
 
@@ -222,7 +268,7 @@ extension Store {
     // MARK: Skill 库（自定义技能）
 
     @discardableResult
-    func addCustomSkill(name: String, content: String, summary: String = "", purpose: String = "card", references: [SkillReference] = [], modelInvocable: Bool = true, userInvocable: Bool = true) -> Bool {
+    func addCustomSkill(name: String, content: String, summary: String = "", purpose: String = "card", references: [SkillReference] = [], modelInvocable: Bool = true, userInvocable: Bool = true, agents: [String] = []) -> Bool {
         let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let c = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !n.isEmpty, !c.isEmpty else { return false }
@@ -232,7 +278,9 @@ extension Store {
         }
         let validPurpose = ["card", "writing", "background"].contains(purpose) ? purpose : "card"
         let refs = references.prefix(30).map { SkillReference(path: $0.path, content: $0.content) }
-        customSkills.insert(CustomSkill(id: "skill-\(UUID().uuidString.lowercased().prefix(10))", name: n, content: c, createdAt: isoNowString(), summary: summary.trimmingCharacters(in: .whitespacesAndNewlines), purpose: validPurpose, modelInvocable: modelInvocable, userInvocable: userInvocable, references: Array(refs), source: "user"), at: 0)
+        let explicitAgents = CustomSkill.normalizeAgents(agents)
+        let finalAgents = explicitAgents.isEmpty ? CustomSkill.defaultAgents(for: validPurpose) : explicitAgents
+        customSkills.insert(CustomSkill(id: "skill-\(UUID().uuidString.lowercased().prefix(10))", name: n, content: c, createdAt: isoNowString(), summary: summary.trimmingCharacters(in: .whitespacesAndNewlines), purpose: validPurpose, modelInvocable: modelInvocable, userInvocable: userInvocable, references: Array(refs), source: "user", agents: finalAgents), at: 0)
         _ = persistMetaSettings()
         statusBanner = "已添加 Skill「\(n)」（\(CustomSkill(id: "", name: "", content: "", createdAt: "", purpose: validPurpose).purposeLabel)），可通过 load_skill 读取。"
         return true

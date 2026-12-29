@@ -19,6 +19,7 @@ enum SkillImporter {
         var body: String
         var references: [SkillReference]
         var skipped: [String]
+        var agents: [String] = []
     }
 
     static func parseFrontmatter(_ raw: String) -> (meta: [String: String], body: String) {
@@ -84,7 +85,10 @@ enum SkillImporter {
         let purpose = ["card", "writing", "background"].contains(rawPurpose) ? rawPurpose : "card"
         let modelInvocable = !(meta["disable-model-invocation"]?.lowercased() == "true")
         let userInvocable = !(meta["user-invocable"]?.lowercased() == "false")
-        return ParsedSkill(name: finalName, description: description, purpose: purpose, modelInvocable: modelInvocable, userInvocable: userInvocable, body: trimmedBody, references: [], skipped: [])
+        let rawAgents = (meta["metadata.tavern.agents"] ?? meta["tavern.agents"] ?? meta["agents"] ?? "")
+            .replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "")
+        let agents = CustomSkill.normalizeAgents(rawAgents.split(whereSeparator: { $0 == "," || $0 == " " || $0 == "，" }).map(String.init))
+        return ParsedSkill(name: finalName, description: description, purpose: purpose, modelInvocable: modelInvocable, userInvocable: userInvocable, body: trimmedBody, references: [], skipped: [], agents: agents)
     }
 
     private static func runUnzip(_ args: [String]) -> Data? {
@@ -254,8 +258,8 @@ extension Store {
     /// 本局启用并会自动注入主对话提示词的写作 Skill（自定义 writing + 世界书 Skill）。
     func writingSkills(for session: SessionItem?) -> [CustomSkill] {
         let disabled = Set(session?.disabledWritingSkillIds ?? [])
-        var out = customSkills.filter { $0.source != "worldbook" && $0.purpose == "writing" && !disabled.contains($0.id) }
-        out.append(contentsOf: worldbookSkills(for: session).filter { !disabled.contains($0.id) })
+        var out = customSkills.filter { $0.source != "worldbook" && $0.readable(by: "foreground") && !disabled.contains($0.id) }
+        out.append(contentsOf: worldbookSkills(for: session).filter { !disabled.contains($0.id) && $0.readable(by: "foreground") })
         return out
     }
 
@@ -284,7 +288,7 @@ extension Store {
             lines.append("• \(key) [内置指南] \(desc)")
         }
         for s in customSkills where s.readable(by: agent) {
-            var line = "• \(s.name) [\(s.purposeLabel)] \(s.summary)"
+            var line = "• \(s.name) [\(s.sourceLabel) · \(s.agentLabels)] \(s.summary)"
             if !s.references.isEmpty { line += " · 参考文件：\(s.references.map { $0.path }.joined(separator: "、"))" }
             if !s.modelInvocable { line += "（已关闭模型调用）" }
             lines.append(line)
@@ -318,7 +322,7 @@ extension Store {
         }
         if skill.source != "worldbook" {
             guard skill.readable(by: agent) else {
-                return "Skill「\(skill.name)」用途为「\(skill.purposeLabel)」，未分配给当前 Agent（当前：\(agent == "card" ? "改卡工作台" : "调试 Agent")）。"
+                return "Skill「\(skill.name)」已分配给：\(skill.agentLabels)，未分配给当前 Agent（当前：\(agent == "card" ? "改卡工作台" : "后台/调试 Agent")）。"
             }
             guard skill.modelInvocable else {
                 return "Skill「\(skill.name)」已关闭模型调用（modelInvocable=false），不能由模型加载。"
@@ -357,7 +361,7 @@ extension Store {
             let baseName = parsed.name
             var finalName = baseName
             if customSkills.contains(where: { $0.name == finalName }) { finalName = "\(baseName)（导入）" }
-            let ok = addCustomSkill(name: finalName, content: parsed.body, summary: parsed.description, purpose: parsed.purpose, references: parsed.references, modelInvocable: parsed.modelInvocable, userInvocable: parsed.userInvocable)
+            let ok = addCustomSkill(name: finalName, content: parsed.body, summary: parsed.description, purpose: parsed.purpose, references: parsed.references, modelInvocable: parsed.modelInvocable, userInvocable: parsed.userInvocable, agents: parsed.agents)
             if ok {
                 let refNote = parsed.references.isEmpty ? "" : "，\(parsed.references.count) 个参考文件"
                 let skipNote = parsed.skipped.isEmpty ? "" : "，跳过 \(parsed.skipped.count) 个不支持的文件"
