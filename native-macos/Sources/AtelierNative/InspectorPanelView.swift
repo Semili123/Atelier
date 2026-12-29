@@ -47,7 +47,6 @@ struct InspectorPanelView: View {
                         ZStack {
                             if selected {
                                 LamplitTabUnderline(height: 2)
-                                    .matchedGeometryEffect(id: "inspectorTabUnderline", in: tabNamespace)
                             }
                         }
                         .frame(height: 2)
@@ -72,7 +71,7 @@ struct InspectorPanelView: View {
             }
             Spacer(minLength: 2)
             Button {
-                Motion.animate(Motion.panel) { store.showInspector = false }
+                store.showInspector = false
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 9.5, weight: .semibold))
@@ -110,10 +109,8 @@ struct CardDetailPanel: View {
                     .lineLimit(1)
                 Spacer()
                 Button {
-                    Motion.animate(Motion.panel) {
-                        store.cardDetailId = nil
-                        store.showInspector = false
-                    }
+                    store.cardDetailId = nil
+                    store.showInspector = false
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 9.5, weight: .semibold))

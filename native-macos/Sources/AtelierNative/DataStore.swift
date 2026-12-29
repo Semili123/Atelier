@@ -1745,11 +1745,21 @@ final class Store: ObservableObject {
 
     // MARK: - 外观
 
+    private static var lastAppliedAppearanceChoice: String? = nil
+
     func applyAppearance() {
+        // 幂等化：外观未变化时不重复写 NSApp.appearance，避免启动时 Invalidate NSApp effectiveAppearance 引发全窗口重渲染。
+        guard Self.lastAppliedAppearanceChoice != appearanceChoice else { return }
+        Self.lastAppliedAppearanceChoice = appearanceChoice
         switch appearanceChoice {
-        case "浅色": NSApp.appearance = NSAppearance(named: .aqua)
-        case "深色": NSApp.appearance = NSAppearance(named: .darkAqua)
-        default: NSApp.appearance = nil
+        case "浅色":
+            let target = NSAppearance(named: .aqua)
+            if NSApp.appearance?.name != target?.name { NSApp.appearance = target }
+        case "深色":
+            let target = NSAppearance(named: .darkAqua)
+            if NSApp.appearance?.name != target?.name { NSApp.appearance = target }
+        default:
+            if NSApp.appearance != nil { NSApp.appearance = nil }
         }
     }
 

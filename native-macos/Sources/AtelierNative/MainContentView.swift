@@ -42,7 +42,7 @@ struct RootSplitView: View {
                         .help("命令面板与快速跳转 (⌘K)")
 
                         Button {
-                            Motion.animate(Motion.panel) { store.showInspector.toggle() }
+                            store.showInspector.toggle()
                         } label: {
                             Image(systemName: "sidebar.right")
                         }
@@ -91,17 +91,14 @@ struct RootSplitView: View {
             store.applyAppearance()
         }
         .onChange(of: store.focusMode) { _, focused in
-            Motion.animate(Motion.panel) {
-                if focused {
-                    store.showInspector = false
-                    columnVisibility = .detailOnly
-                } else {
-                    columnVisibility = .doubleColumn
-                }
+            // 直接切换分栏显隐，不用 SwiftUI 弹簧插值驱动窗口级 SplitView 约束。
+            if focused {
+                store.showInspector = false
+                columnVisibility = .detailOnly
+            } else {
+                columnVisibility = .doubleColumn
             }
         }
-        .motion(Motion.panel, value: store.showInspector)
-        .motion(Motion.panel, value: store.focusMode)
         .sheet(isPresented: $store.showCommandPalette) {
             CommandPaletteView()
                 .environmentObject(store)
@@ -243,27 +240,18 @@ struct MainContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             tabBar
-            ZStack {
+            Group {
                 if store.mainTab == .chat {
                     VStack(spacing: 0) {
                         chatPane
                         ComposerFooter()
                     }
-                    .transition(.asymmetric(
-                        insertion: .opacity.combined(with: .move(edge: .bottom)),
-                        removal: .opacity.combined(with: .scale(scale: 0.985, anchor: .center))
-                    ))
                 } else {
                     galleryPane
-                        .transition(.asymmetric(
-                            insertion: .opacity.combined(with: .move(edge: .bottom)),
-                            removal: .opacity.combined(with: .scale(scale: 0.985, anchor: .center))
-                        ))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .clipped()
-            .motion(Motion.snappy, value: store.mainTab)
             FooterView()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -278,7 +266,7 @@ struct MainContentView: View {
                 let selected = store.mainTab == tab
                 let hovered = hoveredTab == tab
                 Button {
-                    Motion.animate(Motion.snappy) { store.mainTab = tab }
+                    store.mainTab = tab
                 } label: {
                     VStack(spacing: 5) {
                         Text(tab.rawValue)
@@ -287,7 +275,6 @@ struct MainContentView: View {
                         ZStack {
                             if selected {
                                 LamplitTabUnderline()
-                                    .matchedGeometryEffect(id: "mainTabUnderline", in: mainTabNamespace)
                             }
                         }
                         .frame(height: 2.5)
@@ -931,7 +918,6 @@ struct ComposerFooter: View {
                     }
                 }
                 .frame(height: composerEditorHeight)
-                .motion(Motion.snappy, value: composerEditorHeight)
                 .motion(Motion.fade, value: store.draftText.isEmpty)
 
                 Rectangle()
@@ -960,7 +946,7 @@ struct ComposerFooter: View {
                 x: 0,
                 y: editorFocused ? 6 : 4
             )
-            .motion(Motion.snappy, value: editorFocused)
+            .motion(Motion.hover, value: editorFocused)
         }
     }
 

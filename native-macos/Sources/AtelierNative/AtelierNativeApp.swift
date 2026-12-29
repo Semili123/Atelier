@@ -85,7 +85,7 @@ struct AtelierNativeApp: App {
 
             CommandGroup(after: .sidebar) {
                 Button(store.showInspector ? "隐藏右侧栏" : "显示右侧栏") {
-                    Motion.animate(Motion.panel) { store.showInspector.toggle() }
+                    store.showInspector.toggle()
                 }
                 .keyboardShortcut("v", modifiers: [.command, .option])
 
@@ -142,7 +142,7 @@ struct WindowConfigurator: NSViewRepresentable {
         let view = NSView()
         DispatchQueue.main.async {
             if let window = view.window {
-                window.title = Brand.chineseName
+                // 窗口标题交给 .navigationTitle / .navigationSubtitle 统一管理，不异步回写覆盖。
                 window.minSize = NSSize(width: 1040, height: 660)
                 window.isReleasedWhenClosed = false
             }
@@ -151,10 +151,6 @@ struct WindowConfigurator: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async {
-            if let window = nsView.window {
-                window.title = Brand.chineseName
-                }
-        }
+        // 避免每次 SwiftUI 更新都 async 写 window.title 触发标题栏与根视图约束重入。
     }
 }

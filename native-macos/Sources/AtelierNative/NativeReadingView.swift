@@ -121,6 +121,7 @@ struct NativeReadingView: NSViewRepresentable {
         private var previousVersionIndex: Int = 0
         private var stickToBottom: Bool = true
         private var lastScrollAnimationTime: CFTimeInterval = 0
+        private var frameSyncScheduled: Bool = false
         private var frameObserver: NSObjectProtocol?
         private var scrollObserver: NSObjectProtocol?
 
@@ -132,14 +133,15 @@ struct NativeReadingView: NSViewRepresentable {
         func observe(textView tv: NSTextView, scrollView: NSScrollView) {
             tv.postsFrameChangedNotifications = true
             scrollView.postsFrameChangedNotifications = true
+            // frame 通知在 AppKit 布局 pass 内同步派发：绝不能在其中直接 setFrameSize 或做隐式滚动动画，
+            // 否则会在窗口 layout/updateConstraints pass 内反复重标约束，触发 SwiftUI 异步渲染重入闪退。
             frameObserver = NotificationCenter.default.addObserver(
                 forName: NSView.frameDidChangeNotification,
                 object: tv,
                 queue: .main
             ) { [weak self, weak tv, weak scrollView] _ in
                 guard let self, let tv, let scrollView else { return }
-                self.fitWidth(textView: tv, scrollView: scrollView)
-                self.scrollToBottomIfNeeded(textView: tv, scrollView: scrollView)
+                self.scheduleFrameSync(textView: tv, scrollView: scrollView)
             }
             scrollObserver = NotificationCenter.default.addObserver(
                 forName: NSView.frameDidChangeNotification,
@@ -147,8 +149,19 @@ struct NativeReadingView: NSViewRepresentable {
                 queue: .main
             ) { [weak self, weak tv, weak scrollView] _ in
                 guard let self, let tv, let scrollView else { return }
-                self.fitWidth(textView: tv, scrollView: scrollView)
-                self.scrollToBottomIfNeeded(textView: tv, scrollView: scrollView)
+                self.scheduleFrameSync(textView: tv, scrollView: scrollView)
+            }
+        }
+
+        /// 合并同一轮主循环里的多次宽度/滚动同步，推迟到当前布局/约束 pass 结束后再执行。
+        func scheduleFrameSync(textView tv: NSTextView, scrollView scroll: NSScrollView) {
+            guard !frameSyncScheduled else { return }
+            frameSyncScheduled = true
+            DispatchQueue.main.async { [weak self, weak tv, weak scroll] in
+                guard let self, let tv, let scroll else { return }
+                self.frameSyncScheduled = false
+                self.fitWidth(textView: tv, scrollView: scroll)
+                self.scrollToBottomIfNeeded(textView: tv, scrollView: scroll)
             }
         }
 
@@ -364,20 +377,16 @@ struct NativeReadingView: NSViewRepresentable {
 
             tv.textStorage?.setAttributedString(attr)
             tv.typingAttributes = [.font: bodyFont, .foregroundColor: NSColor.labelColor]
-            if let scroll = tv.enclosingScrollView { fitWidth(textView: tv, scrollView: scroll) }
 
             let wantsBottom = shouldStickBottom && (!view.messages.isEmpty || view.isGenerating)
+            // 布局尺寸与滚动统一合并到下一拍执行：不在 SwiftUI updateNSView（render pass）内改 NSTextView frame。
+            if let scroll = tv.enclosingScrollView {
+                scheduleFrameSync(textView: tv, scrollView: scroll)
+            }
             DispatchQueue.main.async { [weak self, weak tv] in
                 guard let self, let tv, let scroll = tv.enclosingScrollView else { return }
-                self.fitWidth(textView: tv, scrollView: scroll)
                 if wantsBottom {
-                    self.scrollToBottom(textView: tv, scrollView: scroll, animated: true)
-                    // AppKit 会在本轮 runloop 后按完整文本重排并自动撑高 NSTextView，
-                    // 下一拍再贴底一次，避免停在旧高度对应的位置。
-                    DispatchQueue.main.async { [weak self, weak tv] in
-                        guard let self, let tv else { return }
-                        self.scrollToBottom(textView: tv, scrollView: scroll, animated: true)
-                    }
+                    self.scrollToBottom(textView: tv, scrollView: scroll, animated: false)
                 } else if isSameSession {
                     scroll.contentView.scroll(to: NSPoint(x: 0, y: previousOffset))
                     scroll.reflectScrolledClipView(scroll.contentView)
@@ -390,39 +399,30 @@ struct NativeReadingView: NSViewRepresentable {
 
         private func scrollToBottomIfNeeded(textView tv: NSTextView, scrollView scroll: NSScrollView) {
             guard stickToBottom else { return }
-            scrollToBottom(textView: tv, scrollView: scroll, animated: true)
+            scrollToBottom(textView: tv, scrollView: scroll, animated: false)
         }
 
-        /// 贴底滚动：流式追加时以 60fps 节流、0.10s easeOut 平滑追随，而不是每个 token 瞬移；
-        /// 离底部较远或系统开启「减弱动态效果」时保持瞬时定位。
+        /// 贴底滚动：使用无隐式动画的直接定位。
+        /// AppKit `allowsImplicitAnimation` + `animator().setBoundsOrigin` 会在 CA Transaction commit / display link
+        /// 回调里持续驱动 bounds 变化，与 SwiftUI 6.5 的 NSHostingView 异步 DisplayLink 争抢 Update.lock 并反复触发
+        /// layout/constraints pass（Update Constraints in Window 超限崩溃），故统一改为瞬时定位。
         private func scrollToBottom(textView tv: NSTextView, scrollView scroll: NSScrollView? = nil, animated: Bool = false) {
             guard let scroll = scroll ?? tv.enclosingScrollView else { return }
             let maxY = max(0, tv.frame.height - scroll.contentSize.height)
             let target = NSPoint(x: 0, y: maxY)
-            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            if animated && !reduceMotion {
-                let now = CACurrentMediaTime()
-                guard now - lastScrollAnimationTime >= 1.0 / 60.0 else { return }
-                lastScrollAnimationTime = now
-                NSAnimationContext.runAnimationGroup({ ctx in
-                    ctx.duration = 0.10
-                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    ctx.allowsImplicitAnimation = true
-                    scroll.contentView.animator().setBoundsOrigin(target)
-                }, completionHandler: {
-                    scroll.reflectScrolledClipView(scroll.contentView)
-                })
-            } else {
-                scroll.contentView.scroll(to: target)
-                scroll.reflectScrolledClipView(scroll.contentView)
-            }
+            scroll.contentView.scroll(to: target)
+            scroll.reflectScrolledClipView(scroll.contentView)
         }
 
         private func fitWidth(textView tv: NSTextView, scrollView scroll: NSScrollView) {
             let w = scroll.contentSize.width
             guard w > 1 else { return }
             let minH = scroll.contentSize.height
-            if abs(tv.frame.width - w) > 0.5 || tv.frame.height < minH {
+            let targetMin = NSSize(width: 0, height: minH)
+            if tv.minSize != targetMin {
+                tv.minSize = targetMin
+            }
+            if abs(tv.frame.width - w) > 0.5 || tv.frame.height < minH - 0.5 {
                 tv.setFrameSize(NSSize(width: w, height: max(tv.frame.height, minH)))
             }
         }

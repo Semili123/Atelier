@@ -127,21 +127,23 @@ struct LamplitAmbientBackground: View {
 
 // MARK: - 动效令牌
 
-/// 全应用共用的动效曲线。交互反馈用短弹簧（按下 0.22s），面板/页签用中等弹簧（0.34s），
-/// 布局大变化用柔和弹簧（0.44s），所有自定义反馈都尊重「减弱动态效果」。
+/// 全应用共用的动效曲线。使用有限时长的 easeOut 曲线替代欠阻尼弹簧：
+/// 弹簧的亚像素拖尾会让 ViewGraph 长时间订阅时间轴，触发 macOS 15 NSHostingView
+/// 异步 DisplayLink 与窗口约束更新重入（Update Constraints in Window 超限闪退）。
+/// 所有自定义反馈都尊重「减弱动态效果」。
 enum Motion {
-    /// 按压/松开的弹性反馈：短促、跟手。
-    static let press = Animation.spring(response: 0.15, dampingFraction: 0.80)
-    /// 悬停过渡：几乎即时，不产生拖尾。
-    static let hover = Animation.spring(response: 0.13, dampingFraction: 0.90)
-    /// 页签、折叠、气泡切换。
-    static let snappy = Animation.spring(response: 0.20, dampingFraction: 0.86)
-    /// 侧栏/右栏等面板显隐。
-    static let panel = Animation.spring(response: 0.24, dampingFraction: 0.90)
+    /// 按压/松开的反馈：短促、跟手。
+    static let press = Animation.easeOut(duration: 0.09)
+    /// 悬停过渡：有限时长，不产生长尾帧。
+    static let hover = Animation.easeOut(duration: 0.09)
+    /// 页签、折叠、小元素切换。
+    static let snappy = Animation.easeOut(duration: 0.12)
+    /// 面板局部反馈（不含窗口分栏约束动画）。
+    static let panel = Animation.easeOut(duration: 0.14)
     /// 提示条、内容淡入。
-    static let gentle = Animation.spring(response: 0.28, dampingFraction: 0.90)
-    /// 需要一点俏皮感的小元素。
-    static let bouncy = Animation.spring(response: 0.26, dampingFraction: 0.78)
+    static let gentle = Animation.easeOut(duration: 0.14)
+    /// 发送按钮等微动效。
+    static let bouncy = Animation.easeOut(duration: 0.12)
     /// 轻量淡入淡出。
     static let fade = Animation.easeOut(duration: 0.10)
 
