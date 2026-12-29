@@ -1,110 +1,196 @@
 import SwiftUI
 
-// MARK: - 右侧工具面板：首页（分组卡片槽位）
+// MARK: - 右侧工具面板：首页（灯下列表风格）
 
 struct ToolPanelCardItem: Identifiable {
     let id: String
     let title: String
     let icon: String
+    var detail: String = ""
+    var badge: String? = nil
 }
 
 struct ToolPanelHomeView: View {
     @EnvironmentObject var store: Store
 
-    private let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
-
-    private var libraryItems: [ToolPanelCardItem] {
-        [
-            ToolPanelCardItem(id: "guide", title: "Guide 库", icon: "text.bubble.fill"),
-            ToolPanelCardItem(id: "cardMemories", title: "改卡记忆", icon: "clock.arrow.circlepath"),
-            ToolPanelCardItem(id: "regex", title: "正则库", icon: "curlybraces"),
-            ToolPanelCardItem(id: "skill", title: "Skill 库", icon: "books.vertical.fill")
+    private var builtinItems: [ToolPanelCardItem] {
+        var items: [ToolPanelCardItem] = [
+            ToolPanelCardItem(id: "director", title: "侧边导演", icon: "movieclapper.fill", detail: "讨论剧情走向、人物动机与节奏")
         ]
-    }
-
-    private var pluginItems: [ToolPanelCardItem] {
-        var items: [ToolPanelCardItem] = [ToolPanelCardItem(id: "director", title: "侧边导演", icon: "movieclapper.fill")]
-        items.append(contentsOf: store.plugins.filter { $0.enabled && $0.panel != nil }.map { p in
-            ToolPanelCardItem(id: "plugin:\(p.id)", title: p.panel?.title ?? p.manifest.name, icon: p.panel?.icon ?? p.manifest.icon)
-        })
+        let details: [String: String] = [
+            "dsh-dice": "四骰制检定、对抗交锋与宿命带",
+            "narrative-damper": "套路表达与重复用词自检",
+            "story-compass": "明线与暗线盲盒追踪"
+        ]
+        for p in store.plugins where p.builtin && p.enabled && p.panel != nil {
+            items.append(ToolPanelCardItem(
+                id: "plugin:\(p.id)",
+                title: p.panel?.title ?? p.manifest.name,
+                icon: p.panel?.icon ?? p.manifest.icon,
+                detail: details[p.id] ?? p.manifest.detail
+            ))
+        }
         return items
     }
 
-    private var otherItems: [ToolPanelCardItem] {
+    private var libraryItems: [ToolPanelCardItem] {
         [
-            ToolPanelCardItem(id: "background", title: "后台任务", icon: "bolt.fill"),
-            ToolPanelCardItem(id: "diagnostics", title: "提示词诊断", icon: "waveform.path.ecg"),
-            ToolPanelCardItem(id: "settings:plugins", title: "酒馆插件", icon: "puzzlepiece.extension.fill"),
-            ToolPanelCardItem(id: "settings:data", title: "导出与导入", icon: "square.and.arrow.up.on.square.fill")
+            ToolPanelCardItem(id: "guide", title: "Guide 库", icon: "text.bubble.fill", detail: "剧情指引模板与当前队列"),
+            ToolPanelCardItem(id: "cardMemories", title: "改卡记忆", icon: "clock.arrow.circlepath", detail: "角色卡保存快照与一键恢复"),
+            ToolPanelCardItem(id: "regex", title: "正则库", icon: "curlybraces", detail: "显示与提示词清洗规则模板"),
+            ToolPanelCardItem(id: "skill", title: "Skill 库", icon: "books.vertical.fill", detail: "内置写作指南与自定义 Skill")
+        ]
+    }
+
+    private var coreItems: [ToolPanelCardItem] {
+        [
+            ToolPanelCardItem(id: "background", title: "后台任务", icon: "bolt.fill", detail: "自动检定、压缩与变量结算队列"),
+            ToolPanelCardItem(id: "diagnostics", title: "提示词诊断", icon: "waveform.path.ecg", detail: "上下文占用与注入来源")
+        ]
+    }
+
+    private var tavernPluginItems: [ToolPanelCardItem] {
+        var items: [ToolPanelCardItem] = []
+        for p in store.plugins where !p.builtin && p.enabled && p.panel != nil {
+            items.append(ToolPanelCardItem(
+                id: "plugin:\(p.id)",
+                title: p.panel?.title ?? p.manifest.name,
+                icon: p.panel?.icon ?? p.manifest.icon,
+                detail: "v\(p.manifest.version) 第三方酒馆插件"
+            ))
+        }
+        items.append(ToolPanelCardItem(id: "settings:plugins", title: "管理酒馆插件", icon: "puzzlepiece.extension.fill", detail: "安装、更新与卸载第三方插件"))
+        return items
+    }
+
+    private var dataItems: [ToolPanelCardItem] {
+        [
+            ToolPanelCardItem(id: "settings:data", title: "导出与导入", icon: "square.and.arrow.up.on.square.fill", detail: "备份、恢复与迁移本机数据")
         ]
     }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                section("其他资料", items: libraryItems)
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("插件")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    if pluginItems.isEmpty {
-                        Text("还没有启用的插件面板。可到「设置 → 酒馆插件」安装或启用插件。")
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .top, spacing: 9) {
+                    Image(systemName: "lamp.desk.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Brand.accent)
+                        .frame(width: 22, height: 22)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("灯下工具台")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("叙事、检定、资料与后台辅助")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        LazyVGrid(columns: columns, spacing: 8) {
-                            ForEach(pluginItems) { item in cardButton(item) }
-                        }
                     }
+                    Spacer(minLength: 0)
                 }
-                section("其他", items: otherItems)
+                section("内置插件", caption: "随应用内置，免安装，不属于酒馆插件", items: builtinItems)
+                section("叙事资料", caption: nil, items: libraryItems)
+                section("后台与诊断", caption: nil, items: coreItems)
+                section("酒馆插件", caption: "第三方安装的插件扩展", items: tavernPluginItems)
+                section("数据", caption: nil, items: dataItems)
             }
             .padding(14)
         }
     }
 
-    private func section(_ title: String, items: [ToolPanelCardItem]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary)
-            LazyVGrid(columns: columns, spacing: 8) {
-                ForEach(items) { item in cardButton(item) }
+    private func section(_ title: String, caption: String?, items: [ToolPanelCardItem]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                if let caption, !caption.isEmpty {
+                    Text(caption)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                }
             }
+            .padding(.leading, 2)
+
+            VStack(spacing: 0) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                    if index > 0 {
+                        Divider()
+                            .padding(.leading, 48)
+                    }
+                    ToolPanelRowButton(item: item) { perform(item.id) }
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(nsColor: .textBackgroundColor).opacity(0.55))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color.primary.opacity(0.07), lineWidth: 1)
+            )
         }
     }
 
-    private func cardButton(_ item: ToolPanelCardItem) -> some View {
-        Button {
-            if item.id.hasPrefix("settings:") {
-                store.settingsTab = String(item.id.dropFirst("settings:".count))
-                openNativeSettingsWindow()
-            } else if item.id == "background" || item.id == "diagnostics" {
-                store.activeToolPanel = nil
-                store.inspectorTab = item.id == "background" ? .background : .diagnostics
-            } else {
-                store.openToolPanel(item.id)
+    private func perform(_ id: String) {
+        if id.hasPrefix("settings:") {
+            store.settingsTab = String(id.dropFirst("settings:".count))
+            openNativeSettingsWindow()
+        } else if id == "background" || id == "diagnostics" {
+            store.activeToolPanel = nil
+            store.inspectorTab = id == "background" ? .background : .diagnostics
+        } else {
+            store.openToolPanel(id)
+        }
+    }
+}
+
+private struct ToolPanelRowButton: View {
+    let item: ToolPanelCardItem
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Brand.accent.opacity(hovered ? 0.20 : 0.12))
+                    Image(systemName: item.icon)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Brand.accent)
+                }
+                .frame(width: 28, height: 28)
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(item.title)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                    if !item.detail.isEmpty {
+                        Text(item.detail)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+                if let badge = item.badge {
+                    Text(badge)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(Brand.accent)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Brand.accent.opacity(0.10)))
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.tertiary)
             }
-        } label: {
-            VStack(spacing: 6) {
-                Image(systemName: item.icon)
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(Brand.accent)
-                    .frame(height: 22)
-                Text(item.title)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 12)
-            .padding(.horizontal, 4)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(nsColor: .controlBackgroundColor).opacity(0.65)))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 1))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7.5)
+            .contentShape(Rectangle())
+            .background(Color.primary.opacity(hovered ? 0.045 : 0))
         }
         .buttonStyle(.plain)
+        .onHover { hovered = $0 }
     }
 }
 

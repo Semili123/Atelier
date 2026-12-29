@@ -10,8 +10,13 @@ struct PluginSettingsPane: View {
     @State private var isInstalling = false
     @State private var isChecking = false
 
+    /// 酒馆插件页只管理第三方安装的插件；内置插件（命运之骰 / 叙事阻尼器 / 剧情罗盘 / 侧边导演）随应用内置，不在此列表。
+    private var thirdPartyPlugins: [InstalledPlugin] {
+        store.plugins.filter { !$0.builtin }
+    }
+
     var body: some View {
-        SettingsPageScaffold("酒馆插件", subtitle: "安装并管理运行在本机的酒馆插件：粘贴 GitHub 仓库地址或上传 ZIP 包；插件在 JavaScriptCore 沙盒中运行，只能使用清单声明的权限（存储、提示词注入、写入、网络白名单）并留下审计记录。") {
+        SettingsPageScaffold("酒馆插件", subtitle: "安装并管理运行在本机的第三方酒馆插件：粘贴 GitHub 仓库地址或上传 ZIP 包；插件在 JavaScriptCore 沙盒中运行，只能使用清单声明的权限（存储、提示词注入、写入、网络白名单）并留下审计记录。内置插件（侧边导演、命运之骰、叙事阻尼器、剧情罗盘）随应用内置，不在本页管理，请从右侧「工具 → 内置插件」打开。") {
             installCard
             listCard
             auditCard
@@ -65,7 +70,7 @@ struct PluginSettingsPane: View {
                     }
                     .lmButton(.secondary, size: .small)
                     Spacer()
-                    Text("共 \(store.plugins.count) 个插件 · 启用 \(store.plugins.filter { $0.enabled }.count) 个")
+                    Text("共 \(thirdPartyPlugins.count) 个酒馆插件 · 启用 \(thirdPartyPlugins.filter { $0.enabled }.count) 个")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -85,14 +90,14 @@ struct PluginSettingsPane: View {
     // MARK: 已安装插件
 
     private var listCard: some View {
-        SettingsCard("已装的插件", subtitle: "启停、重载或卸载插件；内置插件默认启用、随酒馆更新，不可删除。", icon: "puzzlepiece.extension.fill") {
+        SettingsCard("已安装的酒馆插件", subtitle: "启停、重载或卸载第三方酒馆插件。内置插件随应用更新，不属于酒馆插件。", icon: "puzzlepiece.extension.fill") {
             VStack(alignment: .leading, spacing: 8) {
-                if store.plugins.isEmpty {
-                    Text("还没有插件。安装 GitHub 仓库或上传 ZIP 后会出现在这里；内置插件应在首次启动时自动生成。")
+                if thirdPartyPlugins.isEmpty {
+                    Text("还没有安装第三方酒馆插件。安装 GitHub 仓库或上传 ZIP 后会出现在这里。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(store.plugins) { plugin in
+                    ForEach(thirdPartyPlugins) { plugin in
                         pluginRow(plugin)
                     }
                 }

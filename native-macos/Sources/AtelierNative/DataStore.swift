@@ -3529,6 +3529,12 @@ enum SelfTest {
             isoStore.closeToolPanel()
             check(panelOpened && isoStore.activeToolPanel == nil, "0.8.22 右侧工具面板框架：新增「工具」页签，卡片点击进入详情并可返回")
 
+            // 0.8.24 插件分类：内置插件独立于酒馆插件列表
+            let builtinPlugins = pStore.plugins.filter { $0.builtin }
+            let thirdPartyPlugins = pStore.plugins.filter { !$0.builtin }
+            check(builtinPlugins.count == 3 && thirdPartyPlugins.isEmpty && builtinPlugins.allSatisfy({ $0.manifest.group == "插件" }),
+                  "0.8.24 插件分类：内置插件（命运之骰 / 叙事阻尼器 / 剧情罗盘 + 原生侧边导演）不混入酒馆插件列表")
+
             // 改卡记忆：保存前快照 + 一键恢复
             let memBefore = isoStore.cardMemories["char-iso-test"]?.count ?? 0
             var changedCard = isoCard

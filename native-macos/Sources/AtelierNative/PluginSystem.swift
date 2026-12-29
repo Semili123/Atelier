@@ -587,7 +587,7 @@ final class PluginManager {
     func uninstall(_ id: String) {
         guard let store, let i = store.plugins.firstIndex(where: { $0.id == id }) else { return }
         guard !store.plugins[i].builtin else {
-            store.pluginNotice = "内置插件随酒馆更新，不可删除（可在列表里停用）。"
+            store.pluginNotice = "内置插件随灯下更新，不可删除（不属于酒馆插件）。"
             return
         }
         instances.removeValue(forKey: id)
@@ -1034,7 +1034,7 @@ final class PluginManager {
         guard let store else { return }
         let candidates = store.plugins.filter { PluginManager.parseGitHubRepo($0.sourceURL) != nil }
         if candidates.isEmpty {
-            store.pluginNotice = "没有可从 GitHub 检查更新的插件（内置插件随酒馆更新）。"
+            store.pluginNotice = "没有可从 GitHub 检查更新的第三方酒馆插件（内置插件随灯下更新）。"
             return
         }
         var found = 0
