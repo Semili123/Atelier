@@ -208,6 +208,8 @@ struct AutoCheckRequest: Equatable {
     var dice: String
     var modifier: Int
     var note: String
+    /// 可选骰制（2d6 / d10 / d20 / d100）；给出时走 FateDiceEngine 五档规则，缺省保持旧 d100 语义。
+    var rule: String? = nil
 }
 
 struct AutoCheckResult: Identifiable, Hashable, Codable {
@@ -297,7 +299,9 @@ enum AutoCheckEngine {
             let difficulty = map["difficulty"] ?? map["level"] ?? "普通"
             let dice = map["dice"] ?? "1d100"
             let modifier = map["modifier"].flatMap { Int($0) } ?? map["mod"].flatMap { Int($0) } ?? 0
-            out.append(AutoCheckRequest(ability: ability, target: target, difficulty: difficulty, dice: dice, modifier: modifier, note: note.isEmpty ? (map["reason"] ?? "") : note))
+            let ruleRaw = (map["rule"] ?? "").lowercased()
+            let rule = FateDiceEngine.rules.contains(ruleRaw) ? ruleRaw : nil
+            out.append(AutoCheckRequest(ability: ability, target: target, difficulty: difficulty, dice: dice, modifier: modifier, note: note.isEmpty ? (map["reason"] ?? "") : note, rule: rule))
             if out.count >= 3 { break }
         }
         return out
@@ -371,6 +375,31 @@ enum AutoCheckEngine {
     }
 
     static func resolve(request: AutoCheckRequest, profile: AutoCheckProfile, messageId: String, source: String) -> AutoCheckResult {
+        // 新版四骰制（2d6 / d10 / d20 / d100）五档裁定：<Check rule="2d6" ...>
+        if let rule = request.rule, FateDiceEngine.rules.contains(rule) {
+            let diffKey = FateDiceEngine.normalizeDifficultyLabel(profile.difficulty.isEmpty ? request.difficulty : profile.difficulty)
+            let ruleDice = FateDiceEngine.drawRuleDice(rule: rule)
+            let ev = FateDiceEngine.evaluateOutcome(rule: rule, dice: ruleDice, skillBonus: 0, modifier: Double(request.modifier), difficulty: diffKey, customTarget: request.target.map { Double($0) })
+            let outcome = FateDiceEngine.outcomeLabels[ev.tier] ?? "失败"
+            let success = ev.tier == "critical" || ev.tier == "success"
+            let modText = request.modifier == 0 ? "" : (request.modifier > 0 ? "+\(request.modifier)" : "\(request.modifier)")
+            let detail = "\(profile.ability) \(FateDiceEngine.ruleLabel(rule)) 骰面 [\(ruleDice.map(String.init).joined(separator: ", "))]\(modText) → \(ev.total) / 目标 \(ev.target)（\(FateDiceEngine.difficultyLabels[diffKey] ?? "中等")）\(profile.reason.isEmpty ? "" : " · \(profile.reason)")"
+            return AutoCheckResult(
+                id: "chk-\(UUID().uuidString.lowercased())",
+                at: isoNowString(),
+                messageId: messageId,
+                ability: profile.ability,
+                target: ev.target,
+                roll: ruleDice.first ?? ev.rawTotal,
+                modifier: request.modifier,
+                total: ev.total,
+                success: success,
+                outcome: outcome,
+                difficulty: profile.difficulty,
+                detail: detail,
+                source: source
+            )
+        }
         let dice = rollDice(spec: request.dice)
         let target = max(1, min(99, profile.target))
         let total = dice.total + request.modifier

@@ -676,6 +676,32 @@ final class PluginManager {
             }.resume()
             _ = sem.wait(timeout: .now() + 9)
             return reply(box)
+        case "fate.roll":
+            let rule = JSONField.string(args["rule"], default: "2d6")
+            let difficulty = JSONField.string(args["difficulty"], default: "moderate")
+            let rawName = JSONField.string(args["checkName"]).isEmpty ? JSONField.string(args["skillName"]) : JSONField.string(args["checkName"])
+            let skillBonus = (args["skillBonus"] as? NSNumber)?.doubleValue ?? 0
+            let modifier = (args["modifier"] as? NSNumber)?.doubleValue ?? 0
+            let customTarget: Double? = (args["customTarget"] is NSNull) ? nil : (args["customTarget"] as? NSNumber)?.doubleValue
+            let rivalBonus: Double? = (args["rivalBonus"] is NSNull) ? nil : (args["rivalBonus"] as? NSNumber)?.doubleValue
+            let checkType = JSONField.string(args["checkType"], default: "normal")
+            let forceRoll = JSONField.bool(args["forceRoll"], default: false)
+            let hidden = JSONField.bool(args["hidden"], default: false)
+            let allowAuto = JSONField.bool(args["allowAutoSuccess"], default: true)
+            let reason = JSONField.string(args["reason"])
+            let res = FateDiceEngine.rollCheck(rule: rule, difficulty: difficulty, checkName: rawName, skillBonus: skillBonus, modifier: modifier, customTarget: customTarget, checkType: checkType, rivalBonus: rivalBonus, allowAutoSuccess: allowAuto, forceRoll: forceRoll, hidden: hidden, reason: reason)
+            return reply(res.toDict())
+        case "fate.expression":
+            let expr = JSONField.string(args["expression"])
+            guard let res = FateDiceEngine.rollExpression(expr) else { return reply(["ok": false, "error": "骰子表达式无效，请写成如 2d6+1、1d20、d100 的形式"]) }
+            let modText = res.bonus == 0 ? "" : (res.bonus > 0 ? "+\(res.bonus)" : "\(res.bonus)")
+            return reply(["ok": true, "expression": res.expression, "dice": res.dice, "bonus": res.bonus, "total": res.total, "detail": "\(res.expression)：[\(res.dice.map(String.init).joined(separator: ", "))]\(modText) = \(res.total)"])
+        case "fate.tape":
+            let rule = JSONField.string(args["rule"], default: "2d6")
+            let count = JSONField.int(args["count"], default: 6)
+            let start = JSONField.int(args["startIndex"], default: 1)
+            let tape = FateDiceEngine.generateFateTape(rule: rule, count: count, startIndex: start)
+            return reply(["ok": true, "rule": tape.rule, "sides": tape.sides, "startIndex": tape.startIndex, "slots": tape.slots.map { ["index": $0.index, "symbol": $0.symbol, "dice": $0.dice, "rawTotal": $0.rawTotal] }])
         default:
             recordAudit(pluginId: pluginId, op: op, allowed: false, detail: "未知宿主操作")
             return reply(["error": "未知宿主操作：\(op)"])

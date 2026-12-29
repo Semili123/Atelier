@@ -131,6 +131,7 @@ extension Store {
             ["id": g.id, "text": g.text, "remainingTurns": g.remainingTurns, "createdAt": g.createdAt]
         }
         settings["customSkills"] = customSkillsArray()
+        settings["sideDirector"] = sideDirectorDict()
         meta["settings"] = settings
         meta["activePresetId"] = activePresetId
         meta["globalMacroVariables"] = globalMacroVariables

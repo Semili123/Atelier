@@ -23,9 +23,11 @@ struct ToolPanelHomeView: View {
     }
 
     private var pluginItems: [ToolPanelCardItem] {
-        store.plugins.filter { $0.enabled && $0.panel != nil }.map { p in
+        var items: [ToolPanelCardItem] = [ToolPanelCardItem(id: "director", title: "侧边导演", icon: "movieclapper.fill")]
+        items.append(contentsOf: store.plugins.filter { $0.enabled && $0.panel != nil }.map { p in
             ToolPanelCardItem(id: "plugin:\(p.id)", title: p.panel?.title ?? p.manifest.name, icon: p.panel?.icon ?? p.manifest.icon)
-        }
+        })
+        return items
     }
 
     private var otherItems: [ToolPanelCardItem] {
@@ -133,6 +135,7 @@ struct ToolPanelDetailView: View {
                 case "cardMemories": CardMemoryPanel()
                 case "regex": RegexLibraryPanel()
                 case "skill": SkillLibraryPanel()
+                case "director": SideDirectorPanel()
                 default:
                     if let id = store.activeToolPanel, id.hasPrefix("plugin:") {
                         PluginPanelView(pluginId: String(id.dropFirst("plugin:".count)))
@@ -641,5 +644,139 @@ private func panelTitle(_ title: String, _ detail: String, icon: String) -> some
             }
         }
         Spacer(minLength: 0)
+    }
+}
+
+// MARK: - 侧边导演（v0.8.23）
+
+struct SideDirectorPanel: View {
+    @EnvironmentObject var store: Store
+    @State private var input = ""
+
+    private let quickPrompts = [
+        "分析当前剧情节奏，给出下一步建议",
+        "为下一个场景设计一个转折",
+        "给在场 NPC 设计隐藏动机",
+        "检查人物行为是否前后一致"
+    ]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                panelTitle("侧边导演", "在正文之外与导演模型讨论剧情、人物与节奏；导演给出的 <Guide> 建议可一键写入当前会话的 Guide 队列。", icon: "movieclapper.fill")
+                if let err = store.sideDirectorError, !err.isEmpty {
+                    SettingsNotice(text: err, isError: true)
+                }
+                let messages = store.sideDirectorActiveMessages
+                HStack(spacing: 6) {
+                    Text(store.currentSession == nil ? "未选中会话（讨论按全局保存）" : "当前会话：\(store.currentCharacter?.name ?? "未命名") · \(messages.count) 条讨论")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button("清空讨论") { store.clearSideDirector() }
+                        .lmButton(.danger, size: .mini)
+                        .disabled(messages.isEmpty)
+                }
+                if messages.isEmpty {
+                    Text("还没有讨论。可以点下方快捷问题，或直接输入你的想法。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(quickPrompts, id: \.self) { q in
+                            Button {
+                                Task { await store.sendSideDirectorMessage(q) }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "sparkles").font(.system(size: 10)).foregroundStyle(Brand.accent)
+                                    Text(q).font(.caption)
+                                    Spacer()
+                                }
+                                .padding(8)
+                                .background(panelBox)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(store.sideDirectorBusy)
+                        }
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(messages) { m in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(m.role == "user" ? "你" : "侧边导演")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Text(m.content)
+                                    .font(.caption)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(9)
+                            .background(panelBox)
+                        }
+                    }
+                }
+                if store.sideDirectorBusy {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text("侧边导演思考中…").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if !store.sideDirectorDrafts.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("可写入 Guide 队列的建议（\(store.sideDirectorDrafts.count)）")
+                            .font(.system(size: 12, weight: .semibold))
+                        ForEach(store.sideDirectorDrafts) { d in
+                            HStack(alignment: .top, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(d.text).font(.caption).fixedSize(horizontal: false, vertical: true)
+                                    Text("持续 \(d.turns) 轮").font(.caption2).foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 4)
+                                Button(d.accepted ? "已加入" : "加入 Guide 队列") { store.acceptSideDirectorDraft(d.id) }
+                                    .lmButton(d.accepted ? .soft : .primary, size: .mini)
+                                    .disabled(d.accepted || store.currentSession == nil)
+                            }
+                            .padding(8)
+                            .background(panelBox)
+                        }
+                    }
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("和侧边导演讨论剧情…（如：让下一轮出现一个意外访客）", text: $input, axis: .vertical)
+                        .lineLimit(2...5)
+                        .textFieldStyle(.plain)
+                        .settingsFieldBackground()
+                    HStack(spacing: 6) {
+                        Text("使用后台模型配置").font(.caption2).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("发送") {
+                            let t = input
+                            input = ""
+                            Task { await store.sendSideDirectorMessage(t) }
+                        }
+                        .lmButton(.primary, size: .small)
+                        .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.sideDirectorBusy)
+                    }
+                }
+                .padding(10)
+                .background(panelBox)
+                if let session = store.currentSession, !session.guideQueue.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("当前会话 Guide 队列（\(session.guideQueue.count)）")
+                            .font(.system(size: 12, weight: .semibold))
+                        ForEach(session.guideQueue) { g in
+                            Text("· \(g.text)（剩 \(g.remainingTurns) 轮）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(9)
+                    .background(panelBox)
+                }
+            }
+            .padding(12)
+        }
     }
 }

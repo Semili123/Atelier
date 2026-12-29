@@ -9,28 +9,28 @@ enum PluginBuiltins {
     }
 
     static var all: [Builtin] {
-        var dice = PluginManifest(id: "dsh-dice", name: "命运之骰", version: "1.0.0")
+        var dice = PluginManifest(id: "dsh-dice", name: "命运之骰", version: "1.1.0")
         dice.builtin = true
         dice.author = "Atelier"
         dice.icon = "die.face.5"
         dice.group = "插件"
-        dice.detail = "CSPRNG 掷骰与 d100 检定，记录最近 12 次掷骰历史。"
+        dice.detail = "四骰制检定面板（2d6 / d10 / d20 / d100）：五档难度、技能加值、修正、对抗交锋、实力碾压免骰、自由骰表达式与宿命序列骰带；规则内核移植自 dsh-tavern-fate-dice（MIT）。"
         dice.permissions = PluginPermissions(network: [], storage: true, readLibrary: false, writeData: false, promptInject: false, modelCall: false)
 
-        var damper = PluginManifest(id: "narrative-damper", name: "叙事阻尼器", version: "1.0.0")
+        var damper = PluginManifest(id: "narrative-damper", name: "叙事阻尼器", version: "1.1.0")
         damper.builtin = true
         damper.author = "Atelier"
         damper.icon = "dial.medium"
         damper.group = "插件"
-        damper.detail = "检测最近文本里的套路化表达，并在每轮提示词中注入叙事约束。"
+        damper.detail = "检测最近文本里的套路化表达与高频重复用词，在每轮提示词中注入叙事约束，并在回复生成后记录命中历史。"
         damper.permissions = PluginPermissions(network: [], storage: true, readLibrary: true, writeData: false, promptInject: true, modelCall: false)
 
-        var compass = PluginManifest(id: "story-compass", name: "剧情罗盘", version: "1.0.0")
+        var compass = PluginManifest(id: "story-compass", name: "剧情罗盘", version: "1.1.0")
         compass.builtin = true
         compass.author = "Atelier"
         compass.icon = "safari"
         compass.group = "插件"
-        compass.detail = "维护进行中的剧情目标，并作为方向指引注入每轮提示词。"
+        compass.detail = "多路线剧情罗盘：明线直接注入、暗线以盲盒形式隐藏并在揭晓前只给伏笔提示；支持盲盒随机揭晓、完成与清理。"
         compass.permissions = PluginPermissions(network: [], storage: true, readLibrary: true, writeData: false, promptInject: true, modelCall: false)
 
         return [
@@ -42,20 +42,28 @@ enum PluginBuiltins {
 
     private static let diceJS = #"""
     (function(){
+      var DIFF = { '极易': 'trivial', '容易': 'easy', '中等': 'moderate', '困难': 'hard', '极难': 'extreme' };
       exports.panel = {
         title: '命运之骰',
         icon: 'die.face.5',
-        description: '使用系统安全随机数的掷骰与 d100 检定；结果同时写入本地历史。',
+        description: '四骰制真骰检定由宿主 CSPRNG 裁定：2d6 / 1d10 / 1d20 / 1d100，五档结果（大成功 / 成功 / 代价成功 / 失败 / 大失败）。',
         controls: [
-          { type: 'picker', id: 'sides', label: '骰子面数', options: ['4','6','8','10','12','20','100'], default: '20' },
-          { type: 'stepper', id: 'count', label: '骰子数量', min: 1, max: 8, step: 1, default: '1' },
-          { type: 'stepper', id: 'modifier', label: '修正值', min: -20, max: 20, step: 1, default: '0' },
-          { type: 'picker', id: 'mode', label: '掷骰模式', options: ['普通掷骰', 'd100 检定'], default: '普通掷骰' },
-          { type: 'stepper', id: 'target', label: '检定目标值（d100）', min: 1, max: 99, step: 1, default: '60' }
+          { type: 'picker', id: 'rule', label: '检定骰制', options: ['2d6', 'd10', 'd20', 'd100'], default: '2d6' },
+          { type: 'picker', id: 'difficulty', label: '难度', options: ['极易', '容易', '中等', '困难', '极难'], default: '中等' },
+          { type: 'picker', id: 'checkType', label: '检定类型', options: ['普通检定', '对抗交锋'], default: '普通检定' },
+          { type: 'text', id: 'skillName', label: '检定名称（如 侦查 / 说服）', default: '侦查' },
+          { type: 'stepper', id: 'skillBonus', label: '技能加值', min: -20, max: 100, step: 1, default: '0' },
+          { type: 'stepper', id: 'modifier', label: '情景修正', min: -8, max: 8, step: 1, default: '0' },
+          { type: 'stepper', id: 'customTarget', label: '自定义目标（0 = 按难度表）', min: 0, max: 99, step: 1, default: '0' },
+          { type: 'text', id: 'rivalBonus', label: '对手加值（对抗交锋用，留空按难度）', default: '' },
+          { type: 'picker', id: 'forceRoll', label: '实力碾压免骰', options: ['允许免骰', '强制掷骰'], default: '允许免骰' },
+          { type: 'text', id: 'expression', label: '自由骰表达式（如 2d6+1、3d6、d20）', default: '2d6+1' }
         ],
         actions: [
           { id: 'refresh', label: '刷新记录' },
-          { id: 'roll', label: '掷骰', primary: true }
+          { id: 'roll', label: '检定掷骰', primary: true },
+          { id: 'rollExpr', label: '掷自由骰' },
+          { id: 'tape', label: '预掷宿命带' }
         ],
         fields: [
           { id: 'result', label: '结果' },
@@ -63,34 +71,58 @@ enum PluginBuiltins {
         ]
       };
       function history() { var h = Atelier.storage.get('history', []); return Array.isArray(h) ? h : []; }
-      function pushHistory(line) { var h = history(); h.unshift(line); if (h.length > 12) h = h.slice(0, 12); Atelier.storage.set('history', h); }
+      function pushHistory(line) { var h = history(); h.unshift(new Date().toISOString().slice(11, 19) + ' ' + line); if (h.length > 10) h = h.slice(0, 10); Atelier.storage.set('history', h); }
+      function stamp() { return new Date().toISOString().slice(11, 19); }
       exports.actions = {
         refresh: function(state) {
           var h = history();
           return { state: state, fields: { result: state.lastResult || '—', detail: h.length ? h.join('\n') : '还没有掷骰记录。' } };
         },
         roll: function(state) {
-          var sides = Math.max(2, Math.min(1000, Number(state.sides) || 20));
-          var mod = Math.max(-100, Math.min(100, Number(state.modifier) || 0));
-          var mode = state.mode || '普通掷骰';
-          var resultText, detail;
-          if (mode === 'd100 检定') {
-            var roll = Atelier.randomInt(100);
-            var target = Math.max(1, Math.min(99, Number(state.target) || 60)) + mod;
-            var outcome = roll === 1 ? '大成功' : (roll >= 96 ? '大失败' : (roll <= target ? '成功' : '失败'));
-            resultText = outcome + '（d100=' + roll + '，目标 ' + (Number(state.target) || 60) + '）';
-            detail = 'd100 检定：掷出 ' + roll + '，修正 ' + mod + ' → 有效目标 ' + target + ' → ' + outcome;
-          } else {
-            var count = Math.max(1, Math.min(8, Number(state.count) || 1));
-            var rolls = [], sum = 0;
-            for (var i = 0; i < count; i++) { var v = Atelier.randomInt(sides); rolls.push(v); sum += v; }
-            var total = sum + mod;
-            resultText = String(total);
-            detail = count + 'd' + sides + '：[' + rolls.join(', ') + ']' + (mod !== 0 ? (mod > 0 ? ' + ' + mod : ' - ' + Math.abs(mod)) : '') + ' = ' + total;
+          var opts = {
+            rule: state.rule || '2d6',
+            difficulty: DIFF[state.difficulty] || 'moderate',
+            checkName: String(state.skillName || '').trim() || '行动',
+            skillBonus: Number(state.skillBonus) || 0,
+            modifier: Number(state.modifier) || 0,
+            customTarget: (Number(state.customTarget) || 0) > 0 ? Number(state.customTarget) : null,
+            checkType: state.checkType === '对抗交锋' ? 'contest' : 'normal',
+            rivalBonus: String(state.rivalBonus == null ? '' : state.rivalBonus).trim() === '' ? null : Number(state.rivalBonus),
+            forceRoll: state.forceRoll === '强制掷骰',
+            allowAutoSuccess: state.forceRoll !== '强制掷骰'
+          };
+          var r = Atelier.host('fate.roll', opts);
+          if (!r || r.error || r.ok === false) {
+            return { state: state, fields: { result: '裁定失败', detail: (r && r.error) || '宿主未返回结果' }, toast: '裁定失败' };
           }
+          var resultText = String(r.tierLabel || '结果');
+          if (r.checkType === 'contest' && typeof r.margin === 'number') resultText += '（对抗 ' + (r.margin >= 0 ? '+' : '') + r.margin + '）';
+          if (r.checkType !== 'auto') resultText += ' · ' + r.total + '/' + r.target;
           state.lastResult = resultText;
-          pushHistory(new Date().toISOString().slice(11, 19) + ' ' + detail);
-          return { state: state, fields: { result: resultText, detail: history().join('\n') }, toast: detail };
+          pushHistory(String(r.detail || ''));
+          var h = history();
+          return { state: state, fields: { result: resultText, detail: String(r.detail || '') + '\n\n—— 最近记录 ——\n' + h.join('\n') }, toast: String(r.detail || resultText) };
+        },
+        rollExpr: function(state) {
+          var r = Atelier.host('fate.expression', { expression: String(state.expression || '') });
+          if (!r || r.error || r.ok === false) {
+            return { state: state, fields: { result: '表达式无效', detail: (r && r.error) || '请写成如 2d6+1、1d20、d100 的形式' }, toast: '表达式无效' };
+          }
+          var line = r.detail + ' = ' + r.total;
+          state.lastResult = line;
+          pushHistory(line);
+          return { state: state, fields: { result: String(r.total), detail: line + '\n\n—— 最近记录 ——\n' + history().join('\n') }, toast: line };
+        },
+        tape: function(state) {
+          var r = Atelier.host('fate.tape', { rule: state.rule || '2d6', count: 6, startIndex: 1 });
+          if (!r || r.error || r.ok === false) {
+            return { state: state, fields: { result: '预掷失败', detail: (r && r.error) || '宿主未返回骰带' }, toast: '预掷失败' };
+          }
+          var lines = (r.slots || []).map(function(s) {
+            return s.symbol + ' [' + (s.dice || []).join(', ') + '] = ' + s.rawTotal;
+          });
+          var text = '宿命序列（' + r.rule + '，' + lines.length + ' 格）：\n' + lines.join('\n') + '\n\n模型正文可用 <!-- fate-dice-tape: ① check=侦查 diff=hard mod=2 --> 从 ① 起顺位取骰。';
+          return { state: state, fields: { result: '已预掷 ' + lines.length + ' 格', detail: text }, toast: '已预掷宿命带（' + r.rule + '）' };
         }
       };
     })();
@@ -101,9 +133,9 @@ enum PluginBuiltins {
       exports.panel = {
         title: '叙事阻尼器',
         icon: 'dial.medium',
-        description: '检测最近文本中的套路化表达，并在下一轮提示词中注入叙事约束。',
+        description: '检测最近文本里的套路化表达与高频重复用词，在下一轮提示词中注入叙事约束，并在回复生成后记录命中历史。',
         controls: [
-          { type: 'picker', id: 'level', label: '阻尼强度', options: ['关','轻','中','强'], default: '中' },
+          { type: 'picker', id: 'level', label: '阻尼强度', options: ['关', '轻', '中', '强'], default: '中' },
           { type: 'textarea', id: 'extra', label: '自定义禁用表达（每行一条）', default: '' }
         ],
         actions: [
@@ -111,7 +143,7 @@ enum PluginBuiltins {
           { id: 'save', label: '保存设置', primary: true }
         ],
         fields: [
-          { id: 'preview', label: '当前生效强度', multiline: true }
+          { id: 'preview', label: '当前生效强度与命中记录', multiline: true }
         ]
       };
       var LEVELS = {
@@ -121,31 +153,68 @@ enum PluginBuiltins {
       };
       var CLICHES = [
         { re: /嘴角.{0,4}(微微|轻轻)?上扬|勾起.{0,3}弧度/, tip: '「嘴角上扬 / 勾起弧度」' },
-        { re: /眼中闪过|眼眸里闪过|眼底闪过/, tip: '「眼中闪过」' },
-        { re: /不由自主|情不自禁/, tip: '「不由自主 / 情不自禁」' },
+        { re: /眼中闪过|眼眸里闪过|眼底闪过|眸色.{0,3}一暗/, tip: '「眼中闪过 / 眸色一暗」' },
+        { re: /不由自主|情不自禁|不受控制地/, tip: '「不由自主 / 情不自禁」' },
         { re: /仿佛时间(都)?静止|时间仿佛/, tip: '「时间静止」' },
         { re: /空气(仿佛|似乎|一下子)?凝固/, tip: '「空气凝固」' },
         { re: /深吸了?一口气/, tip: '「深吸一口气」' },
-        { re: /一丝.{0,4}(不易察觉的)?(笑意|尴尬|慌乱)/, tip: '「一丝…」' }
+        { re: /一丝.{0,4}(不易察觉的)?(笑意|尴尬|慌乱)/, tip: '「一丝…」' },
+        { re: /不由得|忍不住/, tip: '「不由得 / 忍不住」' },
+        { re: /心跳(漏了)?(一)?拍|小鹿乱撞/, tip: '「心跳漏拍」' },
+        { re: /眼神(变得)?(复杂|深邃|幽深)|目光(变得)?(复杂|深邃)/, tip: '「眼神复杂 / 深邃」' },
+        { re: /声音(变得)?(低沉|沙哑|磁性地)/, tip: '「声音低沉 / 沙哑」' },
+        { re: /身体(不由自主地)?(一僵|微微颤抖|僵住)/, tip: '「身体一僵 / 颤抖」' }
+      ];
+      var FILLERS = [
+        { word: '仿佛', limit: 3, tip: '「仿佛」' },
+        { word: '似乎', limit: 3, tip: '「似乎」' },
+        { word: '微微', limit: 3, tip: '「微微」' },
+        { word: '缓缓', limit: 3, tip: '「缓缓」' },
+        { word: '轻轻', limit: 3, tip: '「轻轻」' },
+        { word: '然后', limit: 3, tip: '「然后」' },
+        { word: '接着', limit: 2, tip: '「接着」' }
       ];
       function level() { var v = Atelier.storage.get('level', '中'); return LEVELS[v] ? v : '中'; }
       function extraLines() { var v = Atelier.storage.get('extra', ''); return String(v || '').split('\n').map(function(s){ return s.trim(); }).filter(Boolean); }
-      function escaped(line) { return line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+      function history() { var h = Atelier.storage.get('hits', []); return Array.isArray(h) ? h : []; }
+      function pushHit(entry) { var h = history(); h.unshift(entry); if (h.length > 10) h = h.slice(0, 10); Atelier.storage.set('hits', h); }
+      function detect(text) {
+        var hits = [];
+        CLICHES.forEach(function(c){ if (c.re.test(text)) hits.push(c.tip); });
+        extraLines().forEach(function(line){ if (line && text.indexOf(line) >= 0) hits.push('「' + line + '」'); });
+        FILLERS.forEach(function(f) {
+          var count = text.split(f.word).length - 1;
+          if (count >= f.limit) hits.push(f.tip + '×' + count);
+        });
+        return hits;
+      }
       function preview(lv) {
         if (lv === '关') return '已关闭：不会注入任何约束。';
-        return '当前强度：' + lv + '\n' + LEVELS[lv] + (extraLines().length ? '\n自定义禁用：' + extraLines().join('、') : '');
+        var lines = ['当前强度：' + lv, LEVELS[lv]];
+        if (extraLines().length) lines.push('自定义禁用：' + extraLines().join('、'));
+        var h = history();
+        lines.push('');
+        lines.push(h.length ? '—— 最近回复命中记录 ——\n' + h.join('\n') : '最近回复里还没有命中套路表达。');
+        return lines.join('\n');
       }
       exports.beforePrompt = function(payload) {
         var lv = level();
         if (lv === '关') return null;
         var msgs = (payload && payload.recentMessages) || [];
         var text = msgs.map(function(m){ return String(m.content || ''); }).join('\n');
-        var hits = [];
-        CLICHES.forEach(function(c){ if (c.re.test(text)) hits.push(c.tip); });
-        extraLines().forEach(function(line){ if (line && text.indexOf(line) >= 0) hits.push('「' + line + '」'); });
+        var hits = detect(text);
         var lines = ['【叙事阻尼器 · ' + lv + '】', LEVELS[lv]];
-        if (hits.length) lines.push('最近文本出现了这些套路表达：' + hits.slice(0, 6).join('、') + '。本轮请换用更具体的动作、细节或留白，不要重复它们。');
-        return { injections: [{ title: '叙事阻尼器', content: lines.join('\n'), priority: 62, position: 'system', role: 'system', maxTokens: 240 }] };
+        if (hits.length) lines.push('最近文本出现了这些套路表达：' + hits.slice(0, 8).join('、') + '。本轮请换用更具体的动作、细节或留白，不要重复它们。');
+        lines.push('句式要求：避免连续使用相同的句首与比喻，每段至少有一处具体可感的动作或环境细节。');
+        return { injections: [{ title: '叙事阻尼器', content: lines.join('\n'), priority: 62, position: 'system', role: 'system', maxTokens: 260 }] };
+      };
+      exports.afterReply = function(payload) {
+        if (level() === '关') return null;
+        var text = String((payload && payload.text) || '');
+        if (!text) return null;
+        var hits = detect(text);
+        if (hits.length) pushHit(new Date().toISOString().slice(11, 19) + ' ' + hits.slice(0, 5).join('、'));
+        return null;
       };
       exports.actions = {
         refresh: function(state) {
@@ -167,68 +236,122 @@ enum PluginBuiltins {
       exports.panel = {
         title: '剧情罗盘',
         icon: 'safari',
-        description: '维护进行中的剧情目标，并作为方向指引注入每轮提示词。',
+        description: '多路线剧情罗盘：明线直接注入方向；暗线作为盲盒隐藏，揭晓前只提示「有暗线在酝酿」，可随机揭晓。',
         controls: [
-          { type: 'textarea', id: 'newGoal', label: '新增目标（每行一条）', default: '' },
-          { type: 'stepper', id: 'index', label: '目标序号（标记完成 / 删除用）', min: 1, max: 50, step: 1, default: '1' }
+          { type: 'textarea', id: 'newRoute', label: '新增路线（每行一条）', default: '' },
+          { type: 'picker', id: 'kind', label: '路线类型', options: ['明线（可见）', '暗线（盲盒，揭晓前不注入内容）'], default: '明线（可见）' },
+          { type: 'stepper', id: 'index', label: '路线序号（完成 / 揭晓 / 删除用）', min: 1, max: 50, step: 1, default: '1' }
         ],
         actions: [
-          { id: 'addGoal', label: '添加目标', primary: true },
-          { id: 'completeGoal', label: '标记完成 / 恢复' },
-          { id: 'removeGoal', label: '删除' },
+          { id: 'addRoute', label: '添加路线', primary: true },
+          { id: 'revealRoute', label: '揭晓 / 隐藏' },
+          { id: 'blindReveal', label: '盲盒随机揭晓' },
+          { id: 'completeRoute', label: '标记完成 / 恢复' },
+          { id: 'removeRoute', label: '删除' },
           { id: 'clearDone', label: '清除已完成' }
         ],
         fields: [
-          { id: 'goals', label: '目标列表', multiline: true }
+          { id: 'routes', label: '路线列表', multiline: true }
         ]
       };
-      function goals() {
-        var g = Atelier.storage.get('goals', []);
-        return Array.isArray(g) ? g.filter(function(x){ return x && typeof x.text === 'string'; }) : [];
+      function readRoutes() {
+        var list = Atelier.storage.get('routes', null);
+        if (!Array.isArray(list)) {
+          // 从旧版 goals 迁移为明线
+          var goals = Atelier.storage.get('goals', []);
+          list = Array.isArray(goals) ? goals.map(function(g, i) {
+            return { id: g.id || ('g' + i), title: String(g.text || ''), detail: '', kind: 'open', revealed: true, done: !!g.done };
+          }) : [];
+          Atelier.storage.set('routes', list);
+        }
+        return list.filter(function(r){ return r && typeof r.title === 'string'; });
       }
-      function saveGoals(list) { Atelier.storage.set('goals', list); }
+      function saveRoutes(list) { Atelier.storage.set('routes', list); }
       function render(list) {
-        if (!list.length) return '还没有剧情目标。输入目标后点「添加目标」。';
-        return list.map(function(g, i){ return (i + 1) + '. ' + (g.done ? '✓ ' : '○ ') + g.text; }).join('\n');
+        if (!list.length) return '还没有剧情路线。输入路线后点「添加路线」。';
+        return list.map(function(r, i) {
+          var head = (i + 1) + '. ' + (r.done ? '✓ ' : '○ ');
+          if (r.kind === 'hidden' && !r.revealed) return head + '[暗线 · 盲盒未揭晓] ???';
+          var tag = r.kind === 'hidden' ? '[暗线 · 已揭晓] ' : '[明线] ';
+          return head + tag + r.title + (r.detail ? ' —— ' + r.detail : '');
+        }).join('\n');
+      }
+      function idxOf(list, state) {
+        return Math.max(1, Math.min(list.length || 1, Number(state.index) || 1)) - 1;
       }
       exports.beforePrompt = function(payload) {
-        var active = goals().filter(function(g){ return !g.done; });
+        var list = readRoutes();
+        var active = list.filter(function(r){ return !r.done; });
         if (!active.length) return null;
-        var lines = active.slice(0, 8).map(function(g, i){ return (i + 1) + '. ' + g.text; });
-        return { injections: [{ title: '剧情罗盘', content: '【剧情罗盘 · 进行中的剧情方向】\n' + lines.join('\n') + '\n请让故事自然朝这些方向推进，不要直接复述目标清单，也不要强行在一轮内全部收束。', priority: 70, position: 'system', role: 'system', maxTokens: 260 }] };
+        var visible = active.filter(function(r){ return r.kind !== 'hidden' || r.revealed; });
+        var hiddenCount = active.filter(function(r){ return r.kind === 'hidden' && !r.revealed; }).length;
+        var lines = [];
+        if (visible.length) {
+          lines.push('【剧情罗盘 · 进行中的剧情方向】');
+          visible.slice(0, 8).forEach(function(r, i) {
+            lines.push((i + 1) + '. ' + (r.kind === 'hidden' ? '（暗线已揭晓）' : '') + r.title + (r.detail ? '：' + r.detail : ''));
+          });
+          lines.push('请让故事自然朝这些方向推进，不要直接复述清单，也不要强行在一轮内全部收束。');
+        }
+        if (hiddenCount > 0) {
+          if (lines.length) lines.push('');
+          lines.push('【暗线提示】还有 ' + hiddenCount + ' 条未揭晓的暗线正在后台发展。本轮可以自然埋下 1 个与它们呼应的细节或伏笔，但不要直接揭示其内容。');
+        }
+        if (!lines.length) return null;
+        return { injections: [{ title: '剧情罗盘', content: lines.join('\n'), priority: 72, position: 'system', role: 'system', maxTokens: 320 }] };
       };
       exports.actions = {
-        refresh: function(state) { return { state: state, fields: { goals: render(goals()) } }; },
-        addGoal: function(state) {
-          var lines = String(state.newGoal || '').split('\n').map(function(s){ return s.trim(); }).filter(Boolean);
-          if (!lines.length) return { state: state, fields: { goals: render(goals()) }, toast: '请先填写新目标' };
-          var list = goals();
-          lines.slice(0, 10).forEach(function(line){ if (list.length < 50) list.push({ id: 'g' + Date.now() + '_' + list.length, text: line.slice(0, 120), done: false }); });
-          saveGoals(list);
-          state.newGoal = '';
-          return { state: state, fields: { goals: render(list) }, toast: '已添加 ' + Math.min(lines.length, 10) + ' 条剧情目标' };
+        refresh: function(state) { return { state: state, fields: { routes: render(readRoutes()) } }; },
+        addRoute: function(state) {
+          var lines = String(state.newRoute || '').split('\n').map(function(s){ return s.trim(); }).filter(Boolean);
+          if (!lines.length) return { state: state, fields: { routes: render(readRoutes()) }, toast: '请先填写新路线' };
+          var list = readRoutes();
+          var hidden = state.kind && String(state.kind).indexOf('暗线') === 0;
+          lines.slice(0, 8).forEach(function(line, i) {
+            if (list.length >= 50) return;
+            var title = line, detail = '';
+            var parts = line.split(/[：:]|——/);
+            if (parts.length > 1 && parts[0].trim().length <= 24) { title = parts.shift().trim(); detail = parts.join('：').trim(); }
+            list.push({ id: 'r' + Date.now() + '_' + (list.length + i), title: title.slice(0, 80), detail: detail.slice(0, 160), kind: hidden ? 'hidden' : 'open', revealed: !hidden, done: false });
+          });
+          saveRoutes(list);
+          state.newRoute = '';
+          return { state: state, fields: { routes: render(list) }, toast: '已添加 ' + Math.min(lines.length, 8) + ' 条' + (hidden ? '暗线' : '明线') };
         },
-        completeGoal: function(state) {
-          var list = goals();
-          var idx = Math.max(1, Math.min(list.length || 1, Number(state.index) || 1)) - 1;
-          if (list[idx]) { list[idx].done = !list[idx].done; saveGoals(list); }
-          return { state: state, fields: { goals: render(list) }, toast: list[idx] ? (list[idx].done ? '已标记完成：第 ' + (idx + 1) + ' 条' : '已恢复为进行中：第 ' + (idx + 1) + ' 条') : '没有对应序号的目标' };
-        },
-        removeGoal: function(state) {
-          var list = goals();
-          var idx = Math.max(1, Math.min(list.length || 1, Number(state.index) || 1)) - 1;
-          if (list[idx]) {
-            var removed = list.splice(idx, 1)[0];
-            saveGoals(list);
-            return { state: state, fields: { goals: render(list) }, toast: '已删除：' + removed.text.slice(0, 24) };
+        revealRoute: function(state) {
+          var list = readRoutes(); var i = idxOf(list, state);
+          if (list[i]) {
+            if (list[i].kind === 'hidden') {
+              list[i].revealed = !list[i].revealed; saveRoutes(list);
+              return { state: state, fields: { routes: render(list) }, toast: list[i].revealed ? '已揭晓暗线：' + list[i].title.slice(0, 20) : '已重新隐藏为盲盒' };
+            }
+            return { state: state, fields: { routes: render(list) }, toast: '明线无需揭晓' };
           }
-          return { state: state, fields: { goals: render(list) }, toast: '没有对应序号的目标' };
+          return { state: state, fields: { routes: render(list) }, toast: '没有对应序号的路线' };
+        },
+        blindReveal: function(state) {
+          var list = readRoutes();
+          var candidates = [];
+          list.forEach(function(r, i){ if (r.kind === 'hidden' && !r.revealed && !r.done) candidates.push(i); });
+          if (!candidates.length) return { state: state, fields: { routes: render(list) }, toast: '没有未揭晓的暗线' };
+          var pick = candidates[(Math.max(1, Atelier.randomInt(candidates.length)) - 1) % candidates.length];
+          list[pick].revealed = true; saveRoutes(list);
+          return { state: state, fields: { routes: render(list) }, toast: '盲盒揭晓第 ' + (pick + 1) + ' 条：' + list[pick].title.slice(0, 24) };
+        },
+        completeRoute: function(state) {
+          var list = readRoutes(); var i = idxOf(list, state);
+          if (list[i]) { list[i].done = !list[i].done; saveRoutes(list); }
+          return { state: state, fields: { routes: render(list) }, toast: list[i] ? (list[i].done ? '已标记完成：第 ' + (i + 1) + ' 条' : '已恢复为进行中：第 ' + (i + 1) + ' 条') : '没有对应序号的路线' };
+        },
+        removeRoute: function(state) {
+          var list = readRoutes(); var i = idxOf(list, state);
+          if (list[i]) { var removed = list.splice(i, 1)[0]; saveRoutes(list); return { state: state, fields: { routes: render(list) }, toast: '已删除：' + removed.title.slice(0, 24) }; }
+          return { state: state, fields: { routes: render(list) }, toast: '没有对应序号的路线' };
         },
         clearDone: function(state) {
-          var list = goals();
-          var kept = list.filter(function(g){ return !g.done; });
-          saveGoals(kept);
-          return { state: state, fields: { goals: render(kept) }, toast: '已清除 ' + (list.length - kept.length) + ' 条已完成目标' };
+          var list = readRoutes(); var kept = list.filter(function(r){ return !r.done; });
+          saveRoutes(kept);
+          return { state: state, fields: { routes: render(kept) }, toast: '已清除 ' + (list.length - kept.length) + ' 条已完成路线' };
         }
       };
     })();

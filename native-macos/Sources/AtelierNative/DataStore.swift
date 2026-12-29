@@ -181,6 +181,12 @@ final class Store: ObservableObject {
     @Published var pluginPanelFields: [String: [String: String]] = [:]
     @Published var pluginPanelToast: [String: String] = [:]
     @Published var activeToolPanel: String? = nil
+
+    // 侧边导演（v0.8.23）：按会话 key 保存讨论记录
+    @Published var sideDirectorMessages: [String: [WorkbenchMessage]] = [:]
+    @Published var sideDirectorDrafts: [SideDirectorDraft] = []
+    @Published var sideDirectorBusy: Bool = false
+    @Published var sideDirectorError: String? = nil
     @Published var cardMemories: [String: [CardMemoryEntry]] = [:]
     @Published var guideLibraryTemplates: [GuideItem] = []
     @Published var customSkills: [CustomSkill] = []
@@ -607,6 +613,7 @@ final class Store: ObservableObject {
             recordAutoBackupIfNeeded()
             loadCardMemories(from: settings)
             loadToolLibrary(from: settings)
+            loadSideDirector(from: settings)
             pluginManager.configure(store: self)
         } catch {
             loadError = error.localizedDescription
@@ -3392,21 +3399,28 @@ enum SelfTest {
                   && pStore.plugins.allSatisfy({ $0.builtin && $0.enabled && $0.panel != nil && $0.loadError == nil }),
                   "0.8.22 插件清单与生命周期：3 个内置插件自动落盘 data/plugins、JSContext 加载并注册声明式面板")
 
-            // 命运之骰：2d6 普通掷骰与 d100 检定
+            // 命运之骰：2d6 检定与 d100 检定（v1.1.0 四骰制面板）
             pm.ensurePanelState(pluginId: "dsh-dice", autoRefresh: false)
-            pStore.setPluginPanelValue("6", pluginId: "dsh-dice", controlId: "sides")
-            pStore.setPluginPanelValue("2", pluginId: "dsh-dice", controlId: "count")
+            pStore.setPluginPanelValue("2d6", pluginId: "dsh-dice", controlId: "rule")
+            pStore.setPluginPanelValue("中等", pluginId: "dsh-dice", controlId: "difficulty")
+            pStore.setPluginPanelValue("普通检定", pluginId: "dsh-dice", controlId: "checkType")
+            pStore.setPluginPanelValue("侦查", pluginId: "dsh-dice", controlId: "skillName")
+            pStore.setPluginPanelValue("0", pluginId: "dsh-dice", controlId: "skillBonus")
             pStore.setPluginPanelValue("0", pluginId: "dsh-dice", controlId: "modifier")
-            pStore.setPluginPanelValue("普通掷骰", pluginId: "dsh-dice", controlId: "mode")
+            pStore.setPluginPanelValue("0", pluginId: "dsh-dice", controlId: "customTarget")
+            pStore.setPluginPanelValue("", pluginId: "dsh-dice", controlId: "rivalBonus")
+            pStore.setPluginPanelValue("强制掷骰", pluginId: "dsh-dice", controlId: "forceRoll")
             pm.runPanelAction(pluginId: "dsh-dice", actionId: "roll")
-            let diceResult = Int(pStore.pluginPanelFields["dsh-dice"]?["result"] ?? "") ?? -1
+            let diceResultText = pStore.pluginPanelFields["dsh-dice"]?["result"] ?? ""
             let diceDetail = pStore.pluginPanelFields["dsh-dice"]?["detail"] ?? ""
-            check((2...12).contains(diceResult) && diceDetail.contains("2d6"), "0.8.22 命运之骰插件：JS 通过 Atelier SDK 调用宿主 CSPRNG 完成 2d6 掷骰并写入面板字段")
-            pStore.setPluginPanelValue("d100 检定", pluginId: "dsh-dice", controlId: "mode")
-            pStore.setPluginPanelValue("60", pluginId: "dsh-dice", controlId: "target")
+            let diceTierHit = ["大成功", "成功", "代价成功", "失败", "大失败"].contains(where: { diceResultText.hasPrefix($0) })
+            check(diceTierHit && diceDetail.contains("2d6") && diceDetail.contains("侦查"), "0.8.22 命运之骰插件：JS 通过 Atelier SDK 调用宿主 CSPRNG 完成 2d6 检定并写入五档结果与面板字段")
+            pStore.setPluginPanelValue("d100", pluginId: "dsh-dice", controlId: "rule")
+            pStore.setPluginPanelValue("60", pluginId: "dsh-dice", controlId: "customTarget")
             pm.runPanelAction(pluginId: "dsh-dice", actionId: "roll")
             let d100Text = pStore.pluginPanelFields["dsh-dice"]?["result"] ?? ""
-            check(["大成功", "大失败", "成功", "失败"].contains(where: { d100Text.hasPrefix($0) }), "0.8.22 命运之骰插件：d100 检定输出大成功 / 大失败 / 成功 / 失败并记录历史")
+            let d100Detail = pStore.pluginPanelFields["dsh-dice"]?["detail"] ?? ""
+            check(["大成功", "大失败", "成功", "代价成功", "失败"].contains(where: { d100Text.hasPrefix($0) }) && d100Detail.contains("d100"), "0.8.22 命运之骰插件：d100 检定输出五档结果并记录历史")
 
             // SDK 桥接：beforePrompt 注入 + 套路检测
             let damperFolder = plugDir.appendingPathComponent("plugins/narrative-damper")
@@ -3427,22 +3441,22 @@ enum SelfTest {
             let compassFolder = plugDir.appendingPathComponent("plugins/story-compass")
             if let compassManifest = pStore.plugins.first(where: { $0.id == "story-compass" })?.manifest,
                let inst = PluginInstance(manifest: compassManifest, folderURL: compassFolder, dataDirectory: plugDir, manager: pm) {
-                let add = inst.runAction("addGoal", stateJSON: "{\"newGoal\":\"找到失踪的向导\",\"index\":\"1\"}")
+                let add = inst.runAction("addRoute", stateJSON: "{\"newRoute\":\"找到失踪的向导\",\"kind\":\"明线（可见）\",\"index\":\"1\"}")
                 let fieldsAfterAdd = add["fields"] as? [String: Any]
-                let goalsText = JSONField.string(fieldsAfterAdd?["goals"])
+                let goalsText = JSONField.string(fieldsAfterAdd?["routes"])
                 let hookRes = inst.dispatch(event: "beforePrompt", payloadJSON: "{}")
                 let hookInj = ((hookRes["result"] as? [String: Any])?["injections"] as? [[String: Any]])?.first
                 let hookContent = JSONField.string(hookInj?["content"])
-                let done = inst.runAction("completeGoal", stateJSON: "{\"newGoal\":\"\",\"index\":\"1\"}")
-                let doneGoals = JSONField.string((done["fields"] as? [String: Any])?["goals"])
+                let done = inst.runAction("completeRoute", stateJSON: "{\"newRoute\":\"\",\"index\":\"1\"}")
+                let doneGoals = JSONField.string((done["fields"] as? [String: Any])?["routes"])
                 var persistedAcrossInstance = false
                 if let second = PluginInstance(manifest: compassManifest, folderURL: compassFolder, dataDirectory: plugDir, manager: pm) {
                     let refresh = second.runAction("refresh", stateJSON: "{}")
-                    persistedAcrossInstance = JSONField.string((refresh["fields"] as? [String: Any])?["goals"]).contains("找到失踪的向导")
+                    persistedAcrossInstance = JSONField.string((refresh["fields"] as? [String: Any])?["routes"]).contains("找到失踪的向导")
                 }
                 check(JSONField.bool(add["ok"], default: false) && goalsText.contains("找到失踪的向导") && hookContent.contains("剧情罗盘") && hookContent.contains("找到失踪的向导")
-                      && doneGoals.contains("✓ 找到失踪的向导") && persistedAcrossInstance,
-                      "0.8.22 SDK 桥接：剧情罗盘经 Atelier.storage 持久化目标，beforePrompt 注入方向指引，新实例可恢复")
+                      && doneGoals.contains("✓") && doneGoals.contains("找到失踪的向导") && persistedAcrossInstance,
+                      "0.8.22 SDK 桥接：剧情罗盘经 Atelier.storage 持久化路线，beforePrompt 注入方向指引，新实例可恢复")
             } else {
                 check(false, "0.8.22 SDK 桥接：剧情罗盘插件实例无法创建")
             }
@@ -3542,6 +3556,135 @@ enum SelfTest {
             if let gid = isoStore.guideLibraryTemplates.first(where: { $0.text == "自检 Guide 模板" })?.id { isoStore.deleteGuideTemplate(gid) }
             let guideTplOK = guideTplAdded && !isoStore.guideLibraryTemplates.contains(where: { $0.text == "自检 Guide 模板" })
             check(regexOK && skillOK && guideTplOK, "0.8.22 资料库面板：正则模板去重添加、自定义 Skill 可被 load_skill 读取、Guide 模板增删")
+
+            // 0.8.23：命运之骰规则内核（四骰制五档裁定 / 免骰 / 对抗 / 表达式 / 宿命带）
+            let f2 = FateDiceEngine.evaluateOutcome(rule: "2d6", dice: [6, 6], difficulty: "moderate")
+            let f2low = FateDiceEngine.evaluateOutcome(rule: "2d6", dice: [1, 1], difficulty: "moderate")
+            let f2cost = FateDiceEngine.evaluateOutcome(rule: "2d6", dice: [3, 4], difficulty: "moderate")
+            let f2ok = FateDiceEngine.evaluateOutcome(rule: "2d6", dice: [5, 5], difficulty: "moderate")
+            let fd20crit = FateDiceEngine.evaluateOutcome(rule: "d20", dice: [20], difficulty: "moderate")
+            let fd20fum = FateDiceEngine.evaluateOutcome(rule: "d20", dice: [1], difficulty: "moderate")
+            let fd20cost = FateDiceEngine.evaluateOutcome(rule: "d20", dice: [13], difficulty: "moderate")
+            let fd100crit = FateDiceEngine.evaluateOutcome(rule: "d100", dice: [5], difficulty: "moderate")
+            let fd100fum = FateDiceEngine.evaluateOutcome(rule: "d100", dice: [96], difficulty: "moderate")
+            let fd100cost = FateDiceEngine.evaluateOutcome(rule: "d100", dice: [65], difficulty: "moderate")
+            let clampOK = FateDiceEngine.clampModifier(99) == 8 && FateDiceEngine.clampSkillBonus(500, rule: "d100") == 100 && FateDiceEngine.clampSkillBonus(9, rule: "2d6") == 4
+                && FateDiceEngine.resolveTarget(rule: "d100", difficulty: "moderate", customTarget: 200) == 99
+                && FateDiceEngine.resolveTarget(rule: "2d6", difficulty: "moderate", customTarget: nil) == 7
+            check(f2.tier == "critical" && f2low.tier == "fumble" && f2cost.tier == "costly" && f2ok.tier == "success"
+                  && fd20crit.tier == "critical" && fd20fum.tier == "fumble" && fd20cost.tier == "costly"
+                  && fd100crit.tier == "critical" && fd100fum.tier == "fumble" && fd100cost.tier == "costly" && clampOK,
+                  "0.8.23 命运之骰内核：2d6 / d20 / d100 五档结果裁定与修正/技能加值区间收敛")
+            let autoOK = FateDiceEngine.canAutoSucceed(rule: "2d6", skillBonus: 4, modifier: 0, difficulty: "easy")
+                && !FateDiceEngine.canAutoSucceed(rule: "2d6", skillBonus: 4, modifier: 0, difficulty: "moderate")
+                && !FateDiceEngine.canAutoSucceed(rule: "2d6", skillBonus: 4, modifier: 0, difficulty: "easy", checkType: "contest")
+                && !FateDiceEngine.canAutoSucceed(rule: "2d6", skillBonus: 4, modifier: 0, difficulty: "easy", allowAutoSuccess: false)
+            check(autoOK, "0.8.23 命运之骰内核：实力碾压仅在简单/极易且非对抗时触发免骰直通")
+            let contestCrit = FateDiceEngine.evaluateContestOutcome(rule: "2d6", dice: [6, 6], rivalDice: [1, 1], skillBonus: 0, modifier: 0, difficulty: "moderate")
+            let contestCost = FateDiceEngine.evaluateContestOutcome(rule: "2d6", dice: [3, 3], rivalDice: [2, 4], skillBonus: 0, modifier: 0, difficulty: "moderate")
+            let contestFail = FateDiceEngine.evaluateContestOutcome(rule: "2d6", dice: [2, 2], rivalDice: [3, 3], skillBonus: 0, modifier: 0, difficulty: "moderate")
+            check(contestCrit.tier == "critical" && contestCost.tier == "costly" && contestCost.margin == 0 && contestFail.tier == "failure" && contestFail.margin == -2,
+                  "0.8.23 命运之骰内核：交锋对抗按双方净差值裁定大成功 / 代价成功 / 失败")
+            let expr = FateDiceEngine.rollExpression("2d6+3", draw: { _ in 2 })
+            let exprBad = FateDiceEngine.rollExpression("abc") == nil
+            check(expr?.dice == [3, 3] && expr?.total == 9 && expr?.expression == "2d6+3" && exprBad, "0.8.23 命运之骰内核：自由骰表达式解析与真骰投掷（2d6+3）")
+            let tape = FateDiceEngine.generateFateTape(rule: "2d6", count: 3, startIndex: 2, draw: { _ in 1 })
+            let tapeText = "动作 <!-- fate-dice-tape: ② check=侦查 diff=hard mod=4 --> 结果 <!-- fate-dice-tape: ③ check=潜行 diff=easy mod=0 --> 结束"
+            let tapeUsages = FateDiceEngine.parseAllTapeUsagesFromText(tapeText, tape: tape)
+            let tapeOutOfOrder = FateDiceEngine.parseAllTapeUsagesFromText("<!-- fate-dice-tape: ② check=侦查 diff=hard --> <!-- fate-dice-tape: ④ check=潜行 diff=easy -->", tape: tape)
+            check(tape.slots.count == 3 && tape.slots.first?.symbol == "②" && tape.slots.first?.rawTotal == 4
+                  && tapeUsages.count == 2 && tapeUsages.first?.checkName == "侦查" && tapeUsages.first?.difficulty == "hard" && tapeUsages.first?.tierLabel == "代价成功" && tapeUsages.first?.skillBonus == 4
+                  && tapeOutOfOrder.count == 1 && FateDiceEngine.aggregateRollTier(["critical", "costly", "success"]) == "costly",
+                  "0.8.23 命运之骰内核：宿命序列骰带预掷、顺位取骰解析与多检定短板聚合")
+
+            // 0.8.23 自动检定 <Check rule="..."> 走四骰制，缺省保持旧 d100 语义
+            let ruleReqs = AutoCheckEngine.extractChecks(from: "<Check ability=\"侦查\" difficulty=\"困难\" rule=\"2d6\" target=\"9\" modifier=\"1\">潜行靠近</Check>")
+            let ruleOutcomeValid: Bool
+            var ruleTarget = -1
+            var ruleDetail = ""
+            if let rq = ruleReqs.first {
+                let rr = AutoCheckEngine.resolve(request: rq, profile: AutoCheckProfile(ability: "侦查", target: 9, difficulty: "困难", reason: "自检"), messageId: "m-rule", source: "tag")
+                ruleOutcomeValid = ["大成功", "成功", "代价成功", "失败", "大失败"].contains(rr.outcome) && rr.displayLine.contains("目标 9")
+                ruleTarget = rr.target
+                ruleDetail = rr.detail
+            } else {
+                ruleOutcomeValid = false
+            }
+            check(ruleReqs.first?.rule == "2d6" && ruleOutcomeValid && ruleTarget == 9 && ruleDetail.contains("2d6"),
+                  "0.8.23 自动检定：<Check rule=\"2d6\"> 走四骰制五档裁定并采用显式目标值")
+
+            // 0.8.23 插件升级：四骰制面板（对抗 / 表达式 / 宿命带）、叙事阻尼器命中记录、剧情罗盘暗线盲盒
+            pStore.setPluginPanelValue("2d6", pluginId: "dsh-dice", controlId: "rule")
+            pStore.setPluginPanelValue("困难", pluginId: "dsh-dice", controlId: "difficulty")
+            pStore.setPluginPanelValue("对抗交锋", pluginId: "dsh-dice", controlId: "checkType")
+            pStore.setPluginPanelValue("说服", pluginId: "dsh-dice", controlId: "skillName")
+            pStore.setPluginPanelValue("2", pluginId: "dsh-dice", controlId: "skillBonus")
+            pStore.setPluginPanelValue("-1", pluginId: "dsh-dice", controlId: "modifier")
+            pStore.setPluginPanelValue("0", pluginId: "dsh-dice", controlId: "customTarget")
+            pStore.setPluginPanelValue("", pluginId: "dsh-dice", controlId: "rivalBonus")
+            pStore.setPluginPanelValue("强制掷骰", pluginId: "dsh-dice", controlId: "forceRoll")
+            pStore.setPluginPanelValue("3d6+2", pluginId: "dsh-dice", controlId: "expression")
+            pm.runPanelAction(pluginId: "dsh-dice", actionId: "roll")
+            let contestText = pStore.pluginPanelFields["dsh-dice"]?["result"] ?? ""
+            let contestDetail = pStore.pluginPanelFields["dsh-dice"]?["detail"] ?? ""
+            pm.runPanelAction(pluginId: "dsh-dice", actionId: "rollExpr")
+            let exprText = pStore.pluginPanelFields["dsh-dice"]?["detail"] ?? ""
+            pm.runPanelAction(pluginId: "dsh-dice", actionId: "tape")
+            let tapeDetail = pStore.pluginPanelFields["dsh-dice"]?["detail"] ?? ""
+            check(contestDetail.contains("对抗：对手") && contestDetail.contains("2d6") && contestText.contains("对抗")
+                  && exprText.contains("3d6+2") && tapeDetail.contains("宿命序列") && tapeDetail.contains("①"),
+                  "0.8.23 命运之骰面板：对抗交锋、自由骰表达式与宿命带预掷经宿主内核执行")
+
+            if let damperManifest = pStore.plugins.first(where: { $0.id == "narrative-damper" })?.manifest,
+               let damperInst = PluginInstance(manifest: damperManifest, folderURL: plugDir.appendingPathComponent("plugins/narrative-damper"), dataDirectory: plugDir, manager: pm) {
+                _ = damperInst.dispatch(event: "afterReply", payloadJSON: "{\"text\":\"她嘴角微微上扬，仿佛时间静止了。仿佛一切都慢了下来。她微微低头，轻轻笑了。\"}")
+                let refreshD = damperInst.runAction("refresh", stateJSON: "{}")
+                let previewD = JSONField.string((refreshD["fields"] as? [String: Any])?["preview"])
+                let r2 = damperInst.dispatch(event: "beforePrompt", payloadJSON: "{\"recentMessages\":[{\"role\":\"assistant\",\"content\":\"仿佛 仿佛 仿佛 仿佛\"}]}")
+                let inj2 = JSONField.string(((r2["result"] as? [String: Any])?["injections"] as? [[String: Any]])?.first?["content"])
+                check(previewD.contains("命中记录") && previewD.contains("嘴角上扬") && inj2.contains("仿佛"),
+                      "0.8.23 叙事阻尼器：回复后记录套路命中历史并在面板预览，beforePrompt 识别高频重复用词")
+            } else {
+                check(false, "0.8.23 叙事阻尼器：插件实例无法创建")
+            }
+
+            if let compassManifest = pStore.plugins.first(where: { $0.id == "story-compass" })?.manifest,
+               let compassInst = PluginInstance(manifest: compassManifest, folderURL: plugDir.appendingPathComponent("plugins/story-compass"), dataDirectory: plugDir, manager: pm) {
+                let addHidden = compassInst.runAction("addRoute", stateJSON: "{\"newRoute\":\"幕后黑手其实是导师\",\"kind\":\"暗线（盲盒，揭晓前不注入内容）\",\"index\":\"1\"}")
+                let routesHidden = JSONField.string((addHidden["fields"] as? [String: Any])?["routes"])
+                let hookHidden = ((compassInst.dispatch(event: "beforePrompt", payloadJSON: "{}")["result"] as? [String: Any])?["injections"] as? [[String: Any]])?.first
+                let hiddenInj = JSONField.string(hookHidden?["content"])
+                let reveal = compassInst.runAction("blindReveal", stateJSON: "{}")
+                let revealedText = JSONField.string((reveal["fields"] as? [String: Any])?["routes"])
+                let hookRevealed = ((compassInst.dispatch(event: "beforePrompt", payloadJSON: "{}")["result"] as? [String: Any])?["injections"] as? [[String: Any]])?.first
+                let revealedInj = JSONField.string(hookRevealed?["content"])
+                check(routesHidden.contains("盲盒未揭晓") && !routesHidden.contains("幕后黑手") && hiddenInj.contains("暗线") && !hiddenInj.contains("幕后黑手")
+                      && revealedText.contains("已揭晓") && revealedText.contains("幕后黑手") && revealedInj.contains("幕后黑手"),
+                      "0.8.23 剧情罗盘：暗线盲盒揭晓前不注入具体内容，盲盒随机揭晓后进入注入")
+            } else {
+                check(false, "0.8.23 剧情罗盘：插件实例无法创建")
+            }
+
+            // 0.8.23 侧边导演：草稿解析、一键写入 Guide 队列、提示词与会话持久化
+            let drafts = Store.parseSideDirectorDrafts(from: "建议：\n<Guide turns=\"3\">让角色在下一轮主动提起旧照片</Guide>\n<Guide>加快节奏</Guide>")
+            isoStore.sideDirectorDrafts = drafts
+            if let firstDraft = drafts.first { isoStore.acceptSideDirectorDraft(firstDraft.id) }
+            let acceptedFlag = isoStore.sideDirectorDrafts.first?.accepted == true
+            let acceptedGuide = isoStore.currentSession?.guideQueue.contains(where: { $0.text.contains("旧照片") && $0.remainingTurns == 3 }) == true
+            let sdKey = isoStore.sideDirectorSessionKey
+            isoStore.sideDirectorMessages[sdKey] = [WorkbenchMessage(role: "user", content: "测试讨论"), WorkbenchMessage(role: "assistant", content: "建议如下")]
+            let sdSaved = isoStore.persistMetaSettings()
+            isoStore.sideDirectorMessages = [:]
+            var sdReloadOK = false
+            if let data = try? Data(contentsOf: isoStore.shardsDirectory.appendingPathComponent("meta.json")),
+               let metaObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let settingsObj = metaObj["settings"] as? [String: Any] {
+                isoStore.loadSideDirector(from: settingsObj)
+                sdReloadOK = isoStore.sideDirectorActiveMessages.count == 2
+            }
+            let sdPrompt = isoStore.buildSideDirectorPrompt()
+            check(drafts.count == 2 && drafts[0].turns == 3 && drafts[1].turns == 1 && acceptedFlag && acceptedGuide && sdSaved && sdReloadOK && sdPrompt.contains("侧边导演") && sdPrompt.contains("输出要求"),
+                  "0.8.23 侧边导演：解析 <Guide> 建议草稿、一键写入 Guide 队列、提示词含当前会话信息并按会话持久化")
 
             try? FileManager.default.removeItem(at: plugDir)
         }
