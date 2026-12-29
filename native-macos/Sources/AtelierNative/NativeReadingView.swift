@@ -237,7 +237,7 @@ struct NativeReadingView: NSViewRepresentable {
             let partLastVersion = String(last?.versionIndex ?? 0)
             let partFont = String(Int(view.fontSize * 10))
             let partSerif = view.useSerifFont ? "serif1" : "serif0"
-            let partChar = (view.character?.name ?? "") + "|" + (view.groupName ?? "") + "|" + (view.pendingSpeakerName ?? "")
+            let partChar = (view.character?.name ?? "") + "|" + (view.groupName ?? "") + "|" + (view.pendingSpeakerName ?? "") + "|" + view.personaName
             let partRules = String(view.displayRules.hashValue)
             let partAccent = view.accentColor.description
             let partDialogue = (view.dialogueHighlight ? "d1" : "d0") + view.dialogueHighlightColor.description
@@ -317,7 +317,12 @@ struct NativeReadingView: NSViewRepresentable {
                     style.lineSpacing = 5.5
                     style.paragraphSpacing = 12
                     style.lineBreakMode = .byWordWrapping
-                    let sanitized = MessageTextSanitizer.displayText(msg.content, renderOptions: true)
+                    let sanitizedRaw = MessageTextSanitizer.displayText(msg.content, renderOptions: true)
+                    let sanitized = MacroEngine.resolveIdentity(
+                        sanitizedRaw,
+                        charName: view.groupName != nil ? (msg.speakerName.isEmpty ? (view.groupName ?? "角色") : msg.speakerName) : (view.character?.name ?? "角色"),
+                        userName: view.personaName
+                    )
                     let text = RegexTextEngine.applyDisplay(sanitized, rules: view.displayRules, role: msg.role, depth: view.messages.count - 1 - idx)
                     attr.append(self.dialogueStyledString(text + "\n", font: bodyFont, color: NSColor.labelColor, paragraphStyle: style, dialogueColor: dialogueColor))
 
@@ -365,7 +370,16 @@ struct NativeReadingView: NSViewRepresentable {
                     style.paragraphSpacing = 12
                     style.lineBreakMode = .byWordWrapping
                     let live: String
-                    let cleanedStream = RegexTextEngine.applyDisplay(MessageTextSanitizer.displayText(view.streamingText, renderOptions: true), rules: view.displayRules, role: "assistant", depth: 0)
+                    let cleanedStream = RegexTextEngine.applyDisplay(
+                        MacroEngine.resolveIdentity(
+                            MessageTextSanitizer.displayText(view.streamingText, renderOptions: true),
+                            charName: view.groupName != nil ? (view.pendingSpeakerName ?? view.groupName ?? "角色") : (view.character?.name ?? "角色"),
+                            userName: view.personaName
+                        ),
+                        rules: view.displayRules,
+                        role: "assistant",
+                        depth: 0
+                    )
                     if cleanedStream.isEmpty {
                         live = view.isStreaming && !view.streamingText.isEmpty ? "…" : (view.streamingText.isEmpty ? "…" : "")
                     } else {

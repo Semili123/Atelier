@@ -64,9 +64,41 @@ extension Store {
         }
     }
 
+    // MARK: - 会话身份宏（{{user}} / <user> / {{char}}）
+
+    /// 解析某个会话绑定的玩家名字：会话级人格绑定优先，其次默认人格，最后回退 current persona。
+    func resolvedPersonaName(for session: SessionItem?) -> String {
+        if let pid = session?.contextBinding?.personaId, !pid.isEmpty,
+           let p = userPersonas.first(where: { $0.id == pid }),
+           !p.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return p.name
+        }
+        if let p = userPersonas.first(where: { $0.id == defaultPersonaId }) ?? userPersonas.first,
+           !p.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return p.name
+        }
+        let fallback = personaName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return fallback.isEmpty ? "玩家" : fallback
+    }
+
+    func resolvedCharacterName(for session: SessionItem?) -> String {
+        guard let session else { return currentCharacter?.name ?? "角色" }
+        if session.characterId.hasPrefix("group:") {
+            return currentGroup?.name ?? "群聊"
+        }
+        if let c = characters.first(where: { $0.id == session.characterId }) { return c.name }
+        return currentCharacter?.name ?? "角色"
+    }
+
+    /// 把正文/提示词历史中的 `{{user}}`/`<user>`/`{{char}}`/`<char>` 替换成真实名字。
+    func resolveIdentityText(_ raw: String, sessionKey: String? = nil) -> String {
+        let session = sessionKey.flatMap { key in sessions.first(where: { $0.key == key }) } ?? currentSession
+        return MacroEngine.resolveIdentity(raw, charName: resolvedCharacterName(for: session), userName: resolvedPersonaName(for: session))
+    }
+
     // MARK: - 会话管理
 
-    /// 为角色卡新建游玩会话（旧 current 自动移入 archived 保留）。
+    /// 为角色卡新建游玩会话（旧 current 移入 active 继续「进行中」，不再自动归档；归档只由用户手动触发）。
     @discardableResult
     func createNewSession(
         for characterId: String,
@@ -80,12 +112,14 @@ extension Store {
         ShardIO.lock.lock()
         defer { ShardIO.lock.unlock() }
         var file = readSessionShard(for: characterId)
+        var activeList = (file["active"] as? [[String: Any]]) ?? JSONField.list(file["active"]).compactMap { $0 as? [String: Any] }
         if let cur = file["current"] as? [String: Any] {
-            var archived = (file["archived"] as? [[String: Any]]) ?? JSONField.list(file["archived"]).compactMap { $0 as? [String: Any] }
-            archived.insert(cur, at: 0)
-            file["archived"] = archived
+            let curId = JSONField.string(cur["id"])
+            activeList.removeAll { JSONField.string($0["id"]) == curId }
+            if !curId.isEmpty { activeList.insert(cur, at: 0) }
             file.removeValue(forKey: "current")
         }
+        if activeList.isEmpty { file.removeValue(forKey: "active") } else { file["active"] = activeList }
         let now = isoNowString()
         let sid = "sess-\(UUID().uuidString.lowercased())"
         var messagesDicts: [[String: Any]] = []
@@ -170,19 +204,42 @@ extension Store {
 
     @discardableResult
     func renameSession(_ session: SessionItem, title: String) -> Bool {
+        ShardIO.lock.lock()
+        defer { ShardIO.lock.unlock() }
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         var file = readSessionShard(for: session.characterId)
         var current = file["current"] as? [String: Any]
+        var active = (file["active"] as? [[String: Any]]) ?? JSONField.list(file["active"]).compactMap { $0 as? [String: Any] }
         var archived = (file["archived"] as? [[String: Any]]) ?? []
         let now = isoNowString()
+        var found = false
+        func applyTitle(_ dict: inout [String: Any]) {
+            if trimmed.isEmpty {
+                dict.removeValue(forKey: "title")
+            } else {
+                dict["title"] = trimmed
+            }
+            dict["updatedAt"] = now
+        }
         if !session.isArchived, JSONField.string(current?["id"]) == session.id {
-            if trimmed.isEmpty { current?.removeValue(forKey: "title") } else { current?["title"] = trimmed }
-            current?["updatedAt"] = now
+            var copy = current ?? [:]
+            applyTitle(&copy)
+            current = copy
             file["current"] = current
+            found = true
+        } else if let idx = active.firstIndex(where: { JSONField.string($0["id"]) == session.id }) {
+            applyTitle(&active[idx])
+            archived.removeAll { JSONField.string($0["id"]) == session.id }
+            file["active"] = active
+            found = true
         } else if let idx = archived.firstIndex(where: { JSONField.string($0["id"]) == session.id }) {
-            if trimmed.isEmpty { archived[idx].removeValue(forKey: "title") } else { archived[idx]["title"] = trimmed }
-            archived[idx]["updatedAt"] = now
+            applyTitle(&archived[idx])
             file["archived"] = archived
+            found = true
+        }
+        guard found else {
+            statusBanner = "未找到要重命名的会话。"
+            return false
         }
         guard writeSessionShard(file, for: session.characterId) else { return false }
         if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
@@ -193,67 +250,101 @@ extension Store {
         return true
     }
 
-    /// 归档或取消归档；取消归档时若已有 current，则把原 current 移入 archived。
+    /// 归档或取消归档。
+    /// - 归档：从 current/active 移入 archived（只读保留）；若归档的是 current，则自动把 active 中最近会话提升为 current。
+    /// - 恢复：从 archived 移回 active；若当前没有 current 则直接成为 current，否则保留现有 current 并把恢复的会话接入 active。
     @discardableResult
     func toggleArchive(_ session: SessionItem) -> Bool {
         ShardIO.lock.lock()
         defer { ShardIO.lock.unlock() }
-        if !session.isArchived && currentSession?.key == session.key { _ = persistSession(key: session.key) }
+        if !session.isArchived, currentSession?.key == session.key { _ = persistSession(key: session.key) }
         var file = readSessionShard(for: session.characterId)
         var current = file["current"] as? [String: Any]
+        var active = (file["active"] as? [[String: Any]]) ?? JSONField.list(file["active"]).compactMap { $0 as? [String: Any] }
         var archived = (file["archived"] as? [[String: Any]]) ?? []
-        if !session.isArchived, JSONField.string(current?["id"]) == session.id {
-            guard let moved = current else { return false }
-            archived.insert(moved, at: 0)
-            file.removeValue(forKey: "current")
-            file["archived"] = archived
-        } else if session.isArchived, let idx = archived.firstIndex(where: { JSONField.string($0["id"]) == session.id }) {
+        var tieToSelect: String? = nil
+        if !session.isArchived {
+            if let cur = current, JSONField.string(cur["id"]) == session.id {
+                archived.insert(cur, at: 0)
+                current = nil
+                active.sort { JSONField.string($0["updatedAt"], default: JSONField.string($0["createdAt"])) > JSONField.string($1["updatedAt"], default: JSONField.string($1["createdAt"])) }
+                if !active.isEmpty { current = active.removeFirst() }
+            } else if let idx = active.firstIndex(where: { JSONField.string($0["id"]) == session.id }) {
+                archived.insert(active.remove(at: idx), at: 0)
+            } else {
+                statusBanner = "未找到要归档的会话。"
+                return false
+            }
+        } else if let idx = archived.firstIndex(where: { JSONField.string($0["id"]) == session.id }) {
             let target = archived.remove(at: idx)
-            if let cur = current { archived.insert(cur, at: 0) }
-            current = target
-            file["current"] = current
-            file["archived"] = archived
+            if current == nil {
+                current = target
+            } else {
+                active.insert(target, at: 0)
+            }
+            tieToSelect = "\(session.characterId):\(session.id)"
         } else {
-            statusBanner = "未找到要归档的会话。"
+            statusBanner = "未找到要恢复的会话。"
             return false
         }
+        active.removeAll { item in JSONField.string(item["id"]) == JSONField.string(current?["id"]) }
+        if let current { file["current"] = current } else { file.removeValue(forKey: "current") }
+        if active.isEmpty { file.removeValue(forKey: "active") } else { file["active"] = active }
+        file["archived"] = archived
         guard writeSessionShard(file, for: session.characterId) else { return false }
-        reloadKeepingSelection(current.map { "\(session.characterId):\(JSONField.string($0["id"]))" } ?? nil)
+        let fallbackKey = current.map { "\(session.characterId):\(JSONField.string($0["id"]))" }
+        // 恢复归档时选中恢复后的会话；归档当前正在查看的会话时切到新的 current/进行中会话；
+        // 归档/恢复其他会话时保持用户当前选中的会话不变。
+        let preferred: String?
+        if session.isArchived {
+            preferred = tieToSelect
+        } else if selectedSessionKey == session.key {
+            preferred = fallbackKey
+        } else {
+            preferred = selectedSessionKey
+        }
+        reloadKeepingSelection(preferred ?? fallbackKey)
         statusBanner = session.isArchived ? "已恢复会话到进行中。" : "已归档会话（只读保留）。"
         return true
     }
 
+    /// 删除会话（任意 current / active / archived 槽位）；若删除 current 则提升 active 中最近的会话。
     @discardableResult
     func deleteSession(_ session: SessionItem) -> Bool {
         ShardIO.lock.lock()
         defer { ShardIO.lock.unlock() }
         var file = readSessionShard(for: session.characterId)
         var current = file["current"] as? [String: Any]
+        var active = (file["active"] as? [[String: Any]]) ?? JSONField.list(file["active"]).compactMap { $0 as? [String: Any] }
         var archived = (file["archived"] as? [[String: Any]]) ?? []
-        if !session.isArchived, JSONField.string(current?["id"]) == session.id {
+        if !session.isArchived, let cur = current, JSONField.string(cur["id"]) == session.id {
             current = nil
-            // 若还有归档，提升最新一条为 current；否则角色回到无会话状态。
-            if !archived.isEmpty {
-                archived.sort { JSONField.string($0["updatedAt"], default: JSONField.string($0["createdAt"])) > JSONField.string($1["updatedAt"], default: JSONField.string($1["createdAt"])) }
-                current = archived.removeFirst()
-            }
+            active.sort { JSONField.string($0["updatedAt"], default: JSONField.string($0["createdAt"])) > JSONField.string($1["updatedAt"], default: JSONField.string($1["createdAt"])) }
+            if !active.isEmpty { current = active.removeFirst() }
+        } else if !session.isArchived, let idx = active.firstIndex(where: { JSONField.string($0["id"]) == session.id }) {
+            active.remove(at: idx)
         } else if let idx = archived.firstIndex(where: { JSONField.string($0["id"]) == session.id }) {
             archived.remove(at: idx)
         } else {
             return false
         }
+        active.removeAll { item in JSONField.string(item["id"]) == JSONField.string(current?["id"]) }
         if let current { file["current"] = current } else { file.removeValue(forKey: "current") }
+        if active.isEmpty { file.removeValue(forKey: "active") } else { file["active"] = active }
         file["archived"] = archived
         let url = sessionShardPath(for: session.characterId)
-        if current == nil && archived.isEmpty {
+        let currentKey = current.map { "\(session.characterId):\(JSONField.string($0["id"]))" }
+        let deletedKey = "\(session.characterId):\(session.id)\(session.isArchived ? ":archived" : "")"
+        let deletedSelected = selectedSessionKey == deletedKey
+        let preferred = deletedSelected ? currentKey : selectedSessionKey
+        if current == nil && active.isEmpty && archived.isEmpty {
             try? FileManager.default.removeItem(at: url)
             rawFileDicts.removeValue(forKey: url.path)
             sessionFileMtimes.removeValue(forKey: url.path)
-            let newKey = current.map { "\(session.characterId):\(JSONField.string($0["id"]))" }
-            reloadKeepingSelection(newKey)
+            reloadKeepingSelection(preferred ?? currentKey)
         } else {
             guard writeSessionShard(file, for: session.characterId) else { return false }
-            reloadKeepingSelection(current.map { "\(session.characterId):\(JSONField.string($0["id"]))" } ?? nil)
+            reloadKeepingSelection(preferred ?? currentKey)
         }
         statusBanner = "已删除会话「\(session.displayTitle)」。"
         return true

@@ -8,102 +8,110 @@ struct SidebarView: View {
     @EnvironmentObject var store: Store
     @State private var collapsedCards: Set<String> = []
     @State private var pendingDeleteCard: CharacterCard? = nil
+    @State private var renameTarget: SessionItem? = nil
+    @State private var renameText: String = ""
+    @State private var deleteSessionTarget: SessionItem? = nil
+    @State private var collapsedArchivedCards: Set<String> = []
 
     var body: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 9) {
-                    BrandMark(size: 28)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(Brand.chineseName)
-                            .font(.system(size: 14.5, weight: .semibold, design: .rounded))
-                        Text(Brand.englishName.uppercased())
-                            .font(.system(size: 7.5, weight: .semibold, design: .rounded))
-                            .tracking(1.7)
-                            .foregroundStyle(.tertiary)
-                    }
-                    Spacer(minLength: 4)
-                    Text("\(store.characters.count) 张卡 · \(store.sessions.count) 个游玩")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.tertiary)
-                }
-                .padding(.horizontal, 4)
-
-                Button {
-                    store.cardEditorId = nil
-                    store.showCardEditor = true
-                } label: {
-                    Label("选择人物卡 · 新建 / 导入", systemImage: "plus.circle.fill")
-                        .font(.callout)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .lmButton(.primary, size: .regular, fullWidth: true)
-                .help("打开人物卡编辑器：选择开场白、新建、导入 PNG/JSON")
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 8)
-            .padding(.bottom, 6)
-
+            sidebarHeader
             if let err = store.loadError {
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                        .font(.caption)
-                    Text("读取数据分片失败：\(err)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color.orange.opacity(0.12))
+                loadErrorRow(err)
             }
-
             unifiedList
         }
         .searchable(text: $store.sidebarQuery, placement: .sidebar, prompt: "搜索角色或游玩记录")
-        .alert("删除人物卡", isPresented: Binding(get: { pendingDeleteCard != nil }, set: { if !$0 { pendingDeleteCard = nil } }), presenting: pendingDeleteCard) { card in
-            Button("删除", role: .destructive) {
-                store.deleteCharacterCard(card)
-                pendingDeleteCard = nil
-            }
-            Button("取消", role: .cancel) { pendingDeleteCard = nil }
-        } message: { card in
-            let count = store.sessions.filter { $0.characterId == card.id }.count
-            Text("将永久删除人物卡「\(card.name)」\(count > 0 ? "及其 \(count) 条游玩会话" : "")，并从群聊成员中移除。头像与本地图片原文件会保留不删。此操作不可撤销。")
-        }
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 0) {
-                Divider()
-                HStack(spacing: 8) {
-                    Button {
-                        openNativeSettingsWindow()
-                    } label: {
-                        Label("设置", systemImage: "gearshape")
-                            .font(.callout)
-                    }
-                    .lmButton(.ghost, size: .small)
-                    .help("打开系统设置窗口 (⌘,)")
+        .modifier(SidebarSessionAlertsModifier(
+            pendingDeleteCard: $pendingDeleteCard,
+            renameTarget: $renameTarget,
+            renameText: $renameText,
+            deleteSessionTarget: $deleteSessionTarget
+        ))
+        .safeAreaInset(edge: .bottom) { bottomBar }
+    }
 
-                    Spacer()
-
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(Color.secondary.opacity(0.2))
-                            .frame(width: 22, height: 22)
-                            .overlay(Text(String(store.personaName.prefix(1))).font(.caption2))
-                        Text(store.personaName)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .help("当前用户人格")
+    private var sidebarHeader: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 9) {
+                BrandMark(size: 28)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(Brand.chineseName)
+                        .font(.system(size: 14.5, weight: .semibold, design: .rounded))
+                    Text(Brand.englishName.uppercased())
+                        .font(.system(size: 7.5, weight: .semibold, design: .rounded))
+                        .tracking(1.7)
+                        .foregroundStyle(.tertiary)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
+                Spacer(minLength: 4)
+                Text("\(store.characters.count) 张卡 · \(store.sessions.count) 个游玩")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
             }
-            .background(.bar)
+            .padding(.horizontal, 4)
+
+            Button {
+                store.cardEditorId = nil
+                store.showCardEditor = true
+            } label: {
+                Label("选择人物卡 · 新建 / 导入", systemImage: "plus.circle.fill")
+                    .font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .lmButton(.primary, size: .regular, fullWidth: true)
+            .help("打开人物卡编辑器：选择开场白、新建、导入 PNG/JSON")
         }
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+    }
+
+    private func loadErrorRow(_ err: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .font(.caption)
+            Text("读取数据分片失败：\(err)")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(3)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.12))
+    }
+
+    private var bottomBar: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 8) {
+                Button {
+                    openNativeSettingsWindow()
+                } label: {
+                    Label("设置", systemImage: "gearshape")
+                        .font(.callout)
+                }
+                .lmButton(.ghost, size: .small)
+                .help("打开系统设置窗口 (⌘,)")
+
+                Spacer()
+
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.secondary.opacity(0.2))
+                        .frame(width: 22, height: 22)
+                        .overlay(Text(String(store.personaName.prefix(1))).font(.caption2))
+                    Text(store.personaName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .help("当前用户人格")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+        }
+        .background(.bar)
     }
 
     private var unifiedList: some View {
@@ -137,7 +145,9 @@ struct SidebarView: View {
                             .contextMenu {
                                 Button("打开会话") { store.selectSession(s) }
                                 Button("会话管理与检查点…") { store.selectSession(s); store.showSessionManager = true }
-                                Button("归档 / 取消归档") { _ = store.toggleArchive(s) }
+                                Button("重命名…") { renameTarget = s; renameText = s.title }
+                                Button(s.isArchived ? "恢复到进行中" : "归档（只读保留）") { _ = store.toggleArchive(s) }
+                                Button("删除会话…", role: .destructive) { deleteSessionTarget = s }
                             }
                     }
                 }
@@ -170,6 +180,7 @@ struct SidebarView: View {
                     if let own = store.sessionForCharacter(card) {
                         Button("打开最近游玩") { store.selectSession(own) }
                     }
+                    Button("新建空白会话") { _ = store.createNewSession(for: card.id) }
                     Button(isCollapsed ? "展开游玩记录" : "折叠游玩记录") {
                         Motion.animate(Motion.snappy) { toggle(card.id) }
                     }
@@ -203,8 +214,9 @@ struct SidebarView: View {
                                 }
                                 Divider()
                                 Button("会话管理与检查点…") { store.selectSession(s); store.showSessionManager = true }
-                                Button("重命名…") { store.selectSession(s); store.showSessionManager = true }
-                                Button("归档 / 取消归档") { _ = store.toggleArchive(s) }
+                                Button("重命名…") { renameTarget = s; renameText = s.title }
+                                Button(s.isArchived ? "恢复到进行中" : "归档（只读保留）") { _ = store.toggleArchive(s) }
+                                Button("删除会话…", role: .destructive) { deleteSessionTarget = s }
                                 Divider()
                                 Button("打开人物卡详情") { store.openCardDetail(card) }
                                 Button("编辑人物卡…") { store.cardEditorId = card.id; store.showCardEditor = true }
@@ -284,7 +296,10 @@ struct SidebarView: View {
     }
 
     private func filteredSessions(for card: CharacterCard) -> [SessionItem] {
-        let all = (store.sessionsByCharacter[card.id] ?? []).sorted { $0.createdAt > $1.createdAt }
+        let all = (store.sessionsByCharacter[card.id] ?? []).sorted { a, b in
+            if a.isArchived != b.isArchived { return !a.isArchived }
+            return a.updatedAt > b.updatedAt
+        }
         let q = store.sidebarQuery.trimmingCharacters(in: .whitespaces)
         if q.isEmpty || cardMatches(card, q: q) { return all }
         return all.filter { s in
@@ -293,8 +308,65 @@ struct SidebarView: View {
     }
 }
 
+/// 侧栏的人物卡删除 / 会话重命名 / 会话删除确认弹窗，拆成独立 Modifier 降低 SwiftUI 类型检查复杂度。
+private struct SidebarSessionAlertsModifier: ViewModifier {
+    @EnvironmentObject var store: Store
+    @Binding var pendingDeleteCard: CharacterCard?
+    @Binding var renameTarget: SessionItem?
+    @Binding var renameText: String
+    @Binding var deleteSessionTarget: SessionItem?
+
+    private var cardDeleteBinding: Binding<Bool> {
+        Binding(get: { pendingDeleteCard != nil }, set: { if !$0 { pendingDeleteCard = nil } })
+    }
+
+    private var renameBinding: Binding<Bool> {
+        Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })
+    }
+
+    private var sessionDeleteBinding: Binding<Bool> {
+        Binding(get: { deleteSessionTarget != nil }, set: { if !$0 { deleteSessionTarget = nil } })
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .alert("删除人物卡", isPresented: cardDeleteBinding, presenting: pendingDeleteCard) { card in
+                Button("删除", role: .destructive) {
+                    store.deleteCharacterCard(card)
+                    pendingDeleteCard = nil
+                }
+                Button("取消", role: .cancel) { pendingDeleteCard = nil }
+            } message: { card in
+                let count = store.sessions.filter { $0.characterId == card.id }.count
+                Text("将永久删除人物卡「\(card.name)」\(count > 0 ? "及其 \(count) 条游玩会话" : "")，并从群聊成员中移除。头像与本地图片原文件会保留不删。此操作不可撤销。")
+            }
+            .alert("重命名会话", isPresented: renameBinding) {
+                TextField("会话标题", text: $renameText)
+                Button("保存") {
+                    if let target = renameTarget {
+                        _ = store.renameSession(target, title: renameText)
+                    }
+                    renameTarget = nil
+                }
+                Button("取消", role: .cancel) { renameTarget = nil }
+            } message: {
+                Text("留空则恢复为默认的「日期 开局」标题。")
+            }
+            .alert("删除会话", isPresented: sessionDeleteBinding, presenting: deleteSessionTarget) { target in
+                Button("删除", role: .destructive) {
+                    _ = store.deleteSession(target)
+                    deleteSessionTarget = nil
+                }
+                Button("取消", role: .cancel) { deleteSessionTarget = nil }
+            } message: { target in
+                Text("将永久删除会话「\(target.displayTitle)」及其 \(target.messages.count) 条消息，此操作不可撤销。")
+            }
+    }
+}
+
 struct SessionRow: View {
     let session: SessionItem
+    @EnvironmentObject var store: Store
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -312,7 +384,7 @@ struct SessionRow: View {
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.tertiary)
             }
-            Text(session.previewLine)
+            Text(MacroEngine.resolveIdentity(session.previewLine, charName: store.resolvedCharacterName(for: session), userName: store.resolvedPersonaName(for: session)))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)

@@ -369,7 +369,7 @@ struct MainContentView: View {
                 groupName: store.currentGroup?.name,
                 pendingSpeakerName: store.pendingSpeakerName,
                 displayRules: store.textRules,
-                personaName: store.personaName,
+                personaName: store.resolvedPersonaName(for: store.currentSession),
                 messages: msgs,
                 sessionKey: store.selectedSessionKey ?? "",
                 fontSize: store.fontSize,

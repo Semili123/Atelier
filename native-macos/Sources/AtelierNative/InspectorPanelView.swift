@@ -249,7 +249,7 @@ struct CardDetailPanel: View {
                                             .font(.caption)
                                             .help(canReuseEmpty || own == nil
                                                   ? "把这段开场白写入这个角色的会话并开始对话"
-                                                  : "保留当前会话到历史归档，新建一个以这段开场白开始的会话")
+                                                  : "保留当前会话在进行中列表，新建一个以这段开场白开始的会话")
                                         }
                                         let shownGreeting = MessageTextSanitizer.displayText(g)
                                         Text(String(shownGreeting.prefix(140)) + (shownGreeting.count > 140 ? "…" : ""))

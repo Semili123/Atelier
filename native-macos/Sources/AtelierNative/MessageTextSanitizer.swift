@@ -2,6 +2,35 @@ import Foundation
 
 /// 清理角色卡开场白/模型回复中夹带的 MVU 变量脚本、状态栏占位符等运行时控制标签。
 /// 只作用于“显示、复制与发送给模型的上下文”，磁盘中的原始消息保持不变，便于与旧 Tauri 版互通。
+/// 清理部分上游模型代理/网关在内容审核或检索失败时注入到 content 的固定拒绝文案，
+/// 防止它们被当作正文拼进角色回复（续写）、玩家发言（扮演我）或继续喂给模型。
+enum UpstreamNoiseFilter {
+    static let phrases: [String] = [
+        "Inappropriate input/output rejected for security reasons.",
+        "Inappropriate input/output rejected for security reasons",
+        "抱歉，您的问题我无法识别。",
+        "抱歉，我无法回答这个问题。",
+        "抱歉，没有找到相关的结果。",
+        "抱歉，没有找到相关结果。"
+    ]
+
+    static func isNoiseOnly(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return strip(trimmed).isEmpty
+    }
+
+    static func strip(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        var out = raw
+        for phrase in phrases {
+            out = out.replacingOccurrences(of: phrase, with: "", options: [.caseInsensitive])
+        }
+        out = out.replacingOccurrences(of: "\\n{3,}", with: "\n\n", options: .regularExpression)
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 enum MessageTextSanitizer {
     /// 成对出现、连标签带内容一起隐藏的控制区块。
     private static let pairedControlTags = [
@@ -33,6 +62,7 @@ enum MessageTextSanitizer {
         var text = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
+        text = UpstreamNoiseFilter.strip(text)
         guard text.contains("<") else {
             return text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -98,6 +128,6 @@ enum MessageTextSanitizer {
         // 清理行尾空白与因移除标签产生的多余空行，避免开场白末尾留下大片空白。
         text = text.replacingOccurrences(of: "[ \\t]+\\n", with: "\n", options: .regularExpression)
         text = text.replacingOccurrences(of: "\\n{3,}", with: "\n\n", options: .regularExpression)
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return UpstreamNoiseFilter.strip(text)
     }
 }

@@ -43,6 +43,25 @@ struct MacroContext {
 }
 
 enum MacroEngine {
+    /// 仅替换玩家/角色称呼类宏（`{{user}}`、`<user>`、`<USER>`、`{{char}}`、`<char>`、`<BOT>`），
+    /// 不执行 EJS/变量/条件宏。用于开场白落盘、历史消息送入提示词、正文渲染与模型输出兜底，
+    /// 避免角色卡里小写 `<user>` 占位符以原文残留在对话或回复中。
+    static func resolveIdentity(_ input: String, charName: String, userName: String) -> String {
+        guard !input.isEmpty else { return input }
+        let c = charName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let u = userName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let charNameSafe = c.isEmpty ? "角色" : c
+        let userNameSafe = u.isEmpty ? "玩家" : u
+        var out = input
+        for key in ["{{user}}", "<USER>", "<user>"] {
+            out = out.replacingOccurrences(of: key, with: userNameSafe, options: [.caseInsensitive])
+        }
+        for key in ["{{char}}", "<BOT>", "<CHAR>", "<char>"] {
+            out = out.replacingOccurrences(of: key, with: charNameSafe, options: [.caseInsensitive])
+        }
+        return out
+    }
+
     static func resolve(_ input: String, context: inout MacroContext) -> String {
         var text = applyVariableDirectives(input, context: &context)
         for _ in 0..<8 {
@@ -745,6 +764,10 @@ enum PromptEngine {
         let extra = expand(input.extraInstruction.trimmingCharacters(in: .whitespacesAndNewlines))
         let extraBlock = extra.isEmpty ? "" : "[本轮指令]\n" + extra
         addSection("extra", "本轮指令", extraBlock)
+        // 续写 / 扮演我：把指令作为最后一条 user 轮次发送，保证请求以 user 结尾，
+        // 避免部分上游（DeepSeek 代理等）拒绝以 assistant 结尾的请求或把请求误判为续写角色台词。
+        let directiveAsFinalUserTurn = ["continue", "impersonate"].contains(input.generationType.lowercased()) && !extra.isEmpty
+        let extraSystemBlock = directiveAsFinalUserTurn ? "" : extraBlock
 
         let mvuBlock = input.mvuSnapshot.trimmingCharacters(in: .whitespacesAndNewlines)
         addSection("mvu", "当前状态变量", mvuBlock)
@@ -760,8 +783,11 @@ enum PromptEngine {
         var keptReversed: [ChatMessage] = []
         var used = 0
         var droppedMessages: [ChatMessage] = []
+        let identityChar = cardName
+        let identityUser = input.userName
         for msg in cleanHistory.reversed() {
-            let content = applyPromptRules(MessageTextSanitizer.displayText(msg.content), rules: input.textRules, depth: 0)
+            let base = MacroEngine.resolveIdentity(MessageTextSanitizer.displayText(msg.content), charName: identityChar, userName: identityUser)
+            let content = applyPromptRules(base, rules: input.textRules, depth: 0)
             guard !content.isEmpty else { continue }
             let display = msg.speakerName.isEmpty ? content : "【\(msg.speakerName)】\(content)"
             let cost = TokenEstimator.estimate(display) + 4
@@ -796,7 +822,7 @@ enum PromptEngine {
             if !recallBlock.isEmpty { systemParts.append(recallBlock) }
             if !authorBlock.isEmpty { systemParts.append(authorBlock) }
             if !extText.isEmpty { systemParts.append(extText) }
-            if !extraBlock.isEmpty { systemParts.append(extraBlock) }
+            if !extraSystemBlock.isEmpty { systemParts.append(extraSystemBlock) }
             if !mvuBlock.isEmpty { systemParts.append(mvuBlock) }
             for (idx, p) in legacyPresetParts.enumerated() {
                 sections.append(PromptSectionDiag(id: "preset-\(idx)", name: p.name, chars: p.text.count, tokens: TokenEstimator.estimate(p.text), included: true, detail: ""))
@@ -899,7 +925,7 @@ enum PromptEngine {
             if !recallBlock.isEmpty { pushText(recallBlock) }
             if !sawAuthor && !authorBlock.isEmpty { pushText(authorBlock) }
             if !extText.isEmpty { pushText(extText) }
-            if !extraBlock.isEmpty { pushText(extraBlock) }
+            if !extraSystemBlock.isEmpty { pushText(extraSystemBlock) }
             if !mvuBlock.isEmpty { pushText(mvuBlock) }
         }
 
@@ -910,7 +936,8 @@ enum PromptEngine {
         var chatTurns: [ChatTurnMessage] = []
         chatTurns.append(contentsOf: preHistoryTurns)
         for msg in keptMessages {
-            let content = applyPromptRules(MessageTextSanitizer.displayText(msg.content), rules: input.textRules, depth: 0)
+            let base = MacroEngine.resolveIdentity(MessageTextSanitizer.displayText(msg.content), charName: identityChar, userName: identityUser)
+            let content = applyPromptRules(base, rules: input.textRules, depth: 0)
             guard !content.isEmpty else { continue }
             let display = msg.speakerName.isEmpty ? content : "【\(msg.speakerName)】\(content)"
             chatTurns.append(ChatTurnMessage(role: msg.role.lowercased(), content: display))
@@ -933,6 +960,11 @@ enum PromptEngine {
             let pos = max(0, min(chatTurns.count, chatTurns.count - max(0, block.depth)))
             chatTurns.insert(ChatTurnMessage(role: block.role, content: text), at: pos)
             sections.append(PromptSectionDiag(id: "inject-\(block.name)-\(sections.count)", name: block.name, chars: text.count, tokens: TokenEstimator.estimate(text), included: true, detail: "深度 \(block.depth) · \(block.role)"))
+        }
+
+        if directiveAsFinalUserTurn {
+            chatTurns.append(ChatTurnMessage(role: "user", content: extra))
+            sections.append(PromptSectionDiag(id: "extra-final-user", name: "本轮指令（末尾 user 轮次）", chars: extra.count, tokens: TokenEstimator.estimate(extra), included: true, detail: "续写/扮演我"))
         }
 
         var turns: [ChatTurnMessage] = [ChatTurnMessage(role: "system", content: system)]

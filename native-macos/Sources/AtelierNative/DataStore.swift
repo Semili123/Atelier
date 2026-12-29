@@ -519,14 +519,28 @@ final class Store: ObservableObject {
                 }
                 newRawFiles[url.path] = dict
                 let charId = JSONField.string(dict["characterId"])
+                var seenIds = Set<String>()
                 if let cur = dict["current"] as? [String: Any] {
                     let parsed = parseSession(cur, charId: charId, archived: false)
+                    seenIds.insert(parsed.id)
                     loadedSessions.append(parsed)
                     newSessionPaths[parsed.key] = url.path
+                }
+                // 进行中的其余会话（新建会话不再归档旧会话，统一放在 active 数组）
+                for item in JSONField.list(dict["active"]) {
+                    if let s = item as? [String: Any] {
+                        let parsed = parseSession(s, charId: charId, archived: false)
+                        guard !seenIds.contains(parsed.id) else { continue }
+                        seenIds.insert(parsed.id)
+                        loadedSessions.append(parsed)
+                        newSessionPaths[parsed.key] = url.path
+                    }
                 }
                 for item in JSONField.list(dict["archived"]) {
                     if let s = item as? [String: Any] {
                         let parsed = parseSession(s, charId: charId, archived: true)
+                        guard !seenIds.contains(parsed.id) else { continue }
+                        seenIds.insert(parsed.id)
                         loadedSessions.append(parsed)
                         newSessionPaths[parsed.key] = url.path
                     }
@@ -1084,7 +1098,9 @@ final class Store: ObservableObject {
         guard let character = currentCharacter else { return }
         guard let (provider, model, key) = validateProviderAndKey() else { return }
         captureAutoCheckpoint("续写前")
-        let baseInstruction = "请紧接上一条角色回复的结尾自然续写，保持角色口吻、时态与情境连贯；不要重复已经写过的内容，不要重新开场，也不要代替 {{user}} 发言或行动。只输出续写的正文。"
+        let baseInstruction = """
+        请紧接上一条角色回复的结尾自然续写，保持角色口吻、时态、文风与情境连贯；不要重复已经写过的内容，不要重新开场，也不要代替 {{user}} 发言或行动。只输出续写的正文，不要输出任何解释、思考过程或拒绝说明。
+        """
         let combinedExtra = consumePendingSystemInstruction(extraInstruction)
         let instruction = combinedExtra.isEmpty ? baseInstruction : baseInstruction + "\n\n[附加指令]\n" + combinedExtra
         let built = buildPromptForCurrent(
@@ -1120,8 +1136,10 @@ final class Store: ObservableObject {
         let persona = userPersonas.first(where: { $0.id == (session.contextBinding?.personaId ?? defaultPersonaId) }) ?? userPersonas.first
         let speaker = (persona?.name ?? personaName).trimmingCharacters(in: .whitespacesAndNewlines)
         let who = speaker.isEmpty ? "玩家" : speaker
-        captureAutoCheckpoint("AI 代写玩家发言前")
-        let baseInstruction = "请以玩家「\(who)」的身份，写出下一条用户发言或行动。只输出该玩家消息的正文，不要代替角色回应，不要添加「\(who)：」之类的前缀，不要续写角色台词。"
+        let baseInstruction = """
+        现在请你完全代入玩家「\(who)」的身份，直接写出玩家接下来的一条发言或行动。
+        只输出该玩家消息的正文，不要代替角色回应、不要续写角色台词，不要添加「\(who)：」之类的前缀，也不要输出任何解释、思考过程或拒绝说明。
+        """
         let combinedExtra = consumePendingSystemInstruction(extraInstruction)
         let instruction = combinedExtra.isEmpty ? baseInstruction : baseInstruction + "\n\n[附加指令]\n" + combinedExtra
         let built = buildPromptForCurrent(
@@ -1286,10 +1304,29 @@ final class Store: ObservableObject {
             streamingText = ""
             streamBuffer = ""
         }
-        let rawCleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleaned = applyExtensionAfterResponse(rawCleaned, speakerName: speaker).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTrimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withoutNoise = UpstreamNoiseFilter.strip(rawTrimmed)
+        if withoutNoise.isEmpty {
+            if stopped {
+                statusBanner = "已停止生成。"
+            } else if rawTrimmed.isEmpty {
+                statusBanner = "模型没有返回任何正文内容。"
+            } else {
+                statusBanner = "上游模型拒绝了这次请求（可能是内容审核或服务端限制），未写入对话。可切换模型或稍后重试。"
+            }
+            return
+        }
+        let rawCleaned = withoutNoise
+        let hooked = applyExtensionAfterResponse(rawCleaned, speakerName: speaker).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = resolveIdentityText(UpstreamNoiseFilter.strip(hooked), sessionKey: sessionKey).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
             statusBanner = stopped ? "已停止生成。" : "模型没有返回任何正文内容。"
+            return
+        }
+        // 扮演我：把生成结果放进输入框供玩家修改，不直接写入会话（与 SillyTavern Impersonate 一致）。
+        if case .appendUser = target {
+            draftText = cleaned
+            statusBanner = stopped ? "已停止生成，已把已生成的部分保留到输入框。" : "已生成你的发言，可直接修改后点击发送。"
             return
         }
         let now = FormattingHelpers.nowISO()
@@ -1310,21 +1347,13 @@ final class Store: ObservableObject {
                 generatedMessageId = newId
                 didApply = true
             case .appendUser:
-                let newId = "msg-\(UUID().uuidString.lowercased())"
-                s.messages.append(ChatMessage(
-                    id: newId,
-                    role: "user",
-                    content: cleaned,
-                    createdAt: now
-                ))
-                generatedMessageId = newId
-                didApply = true
+                break
             case .continueLast(let messageIndex):
                 guard s.messages.indices.contains(messageIndex),
                       s.messages[messageIndex].role == "assistant",
                       !s.messages[messageIndex].excludeFromContext else { return }
                 var targetMsg = s.messages[messageIndex]
-                let merged = targetMsg.content + cleaned
+                let merged = self.joinContinuation(existing: targetMsg.content, addition: cleaned)
                 targetMsg.content = merged
                 if !targetMsg.alternatives.isEmpty, targetMsg.alternatives.indices.contains(targetMsg.alternativeIndex) {
                     targetMsg.alternatives[targetMsg.alternativeIndex] = merged
@@ -1364,6 +1393,28 @@ final class Store: ObservableObject {
         }
     }
 
+    /// 续写拼接：若模型把原文结尾又重复输出了一遍，剪掉重叠部分；英文单词相邻时补一个空格。
+    private func joinContinuation(existing: String, addition: String) -> String {
+        let add = addition.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !add.isEmpty else { return existing }
+        let maxOverlap = min(existing.count, add.count, 600)
+        if maxOverlap >= 4 {
+            for k in stride(from: maxOverlap, through: 4, by: -1) {
+                let suffix = String(existing.suffix(k))
+                if add.hasPrefix(suffix) {
+                    let rest = String(add.dropFirst(k)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return existing + rest
+                }
+            }
+        }
+        if let last = existing.unicodeScalars.last, let first = add.unicodeScalars.first,
+           last.isASCII, first.isASCII,
+           CharacterSet.letters.contains(last), CharacterSet.letters.contains(first) {
+            return existing + " " + add
+        }
+        return existing + add
+    }
+
     func switchAlternative(step: Int) {
         guard !isGenerating, let s = currentSession, !s.isArchived,
               let idx = s.messages.lastIndex(where: { $0.role == "assistant" && !$0.excludeFromContext }) else { return }
@@ -1384,7 +1435,7 @@ final class Store: ObservableObject {
 
     func copyLastAssistant() -> Bool {
         guard let msg = lastAssistantMessage else { return false }
-        let shown = MessageTextSanitizer.displayText(msg.content)
+        let shown = resolveIdentityText(MessageTextSanitizer.displayText(msg.content))
         guard !shown.isEmpty else { return false }
         let pb = NSPasteboard.general
         pb.clearContents()
@@ -1394,8 +1445,8 @@ final class Store: ObservableObject {
     }
 
     /// 使用指定开场白开始游玩：
-    /// 1. 该角色已有空会话 → 直接写入并初始化状态；
-    /// 2. 尚无会话，或当前会话已有消息 → 新建会话（旧 current 自动归档），保证任何角色卡都能从任意开场白开始。
+    /// 1. 该角色已有空会话 → 直接写入并初始化状态（写前把 `<user>`/`{{user}}` 替换为玩家名）；
+    /// 2. 否则新建会话；旧会话保留为「进行中」并在侧栏可切换/归档/删除，不再自动归档。
     /// 若未指定具体开场白，使用角色卡第一条非空开场白（先 firstMessage，再 alternateGreetings）。
     @discardableResult
     func startWithGreeting(_ greeting: String? = nil, for card: CharacterCard? = nil) -> Bool {
@@ -1408,12 +1459,13 @@ final class Store: ObservableObject {
             return false
         }
         let raw = greeting ?? card.allGreetings.first ?? ""
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
             statusBanner = "这张人物卡没有可用的开场白。"
             return false
         }
-        if let s = currentSession, s.characterId == card.id, !s.isArchived, s.messages.isEmpty {
+        if let s = sessions.first(where: { $0.characterId == card.id && !$0.isArchived && $0.messages.isEmpty }) {
+            let text = MacroEngine.resolveIdentity(trimmed, charName: card.name, userName: resolvedPersonaName(for: s))
             let now = FormattingHelpers.nowISO()
             let msg = ChatMessage(id: "msg-\(UUID().uuidString.lowercased())", role: "assistant", content: text, createdAt: now)
             mutateSession(key: s.key) { session in
@@ -1422,11 +1474,15 @@ final class Store: ObservableObject {
                 session.mvuReceipts = []
                 session.updatedAt = now
             }
+            selectedCharacterId = card.id
+            selectedSessionKey = s.key
+            sidebarSelection = "sess:\(s.key)"
             settleMvu(sessionKey: s.key, messageId: msg.id, persist: false)
             _ = persistSession(key: s.key)
             statusBanner = "已载入开场白，可以开始对话了。"
             return true
         }
+        let text = MacroEngine.resolveIdentity(trimmed, charName: card.name, userName: resolvedPersonaName(for: nil))
         guard let key = createNewSession(for: card.id, greetingText: text) else {
             return false
         }
@@ -1452,10 +1508,22 @@ final class Store: ObservableObject {
         ShardIO.lock.lock()
         defer { ShardIO.lock.unlock() }
         guard let idx = sessions.firstIndex(where: { $0.key == key }), let session = Optional(sessions[idx]), !session.isArchived else { return false }
-        guard let path = sessionFilePathByKey[key], var fileDict = rawFileDicts[path],
-              var current = fileDict["current"] as? [String: Any],
-              JSONField.string(current["id"]) == session.id else {
+        guard let path = sessionFilePathByKey[key], var fileDict = rawFileDicts[path] else {
             statusBanner = "存档写入失败：找不到对应的磁盘分片。"
+            return false
+        }
+        // 进行中会话可能位于 current（最近活跃）或 active 数组（其他未归档会话），按 id 定位实际槽位。
+        var current: [String: Any]?
+        var activeIndex: Int?
+        if let cur = fileDict["current"] as? [String: Any], JSONField.string(cur["id"]) == session.id {
+            current = cur
+        } else if let active = fileDict["active"] as? [[String: Any]],
+                  let slot = active.firstIndex(where: { JSONField.string($0["id"]) == session.id }) {
+            current = active[slot]
+            activeIndex = slot
+        }
+        guard var current else {
+            statusBanner = "存档写入失败：找不到对应的会话槽位。"
             return false
         }
         // 外部修改保护：写前核对文件 mtime，若被其他进程/备份编辑改动则拒绝覆盖。
@@ -1495,7 +1563,13 @@ final class Store: ObservableObject {
             if binding.personaId.isEmpty && binding.worldBookIds.isEmpty && binding.promptOverrides.isEmpty { bd = [:] }
             if bd.isEmpty { current.removeValue(forKey: "contextBinding") } else { current["contextBinding"] = bd }
         } else { current.removeValue(forKey: "contextBinding") }
-        fileDict["current"] = current
+        if let activeIndex {
+            var active = (fileDict["active"] as? [[String: Any]]) ?? []
+            if active.indices.contains(activeIndex) { active[activeIndex] = current }
+            fileDict["active"] = active
+        } else {
+            fileDict["current"] = current
+        }
         do {
             let data = try JSONSerialization.data(withJSONObject: fileDict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
             let fileURL = URL(fileURLWithPath: path)
@@ -2171,7 +2245,7 @@ enum SelfTest {
         let cid = store.characters.first?.id ?? "fixture-card"
         let oldSessionCount = store.sessions.count
         let newKey = store.createNewSession(for: cid, greetingText: "开场白文本", title: "自检会话")
-        check(newKey != nil && store.sessions.count >= oldSessionCount + 1 && store.currentSession?.messages.count == 1, "新建会话写入 current 并把旧会话归档保留")
+        check(newKey != nil && store.sessions.count >= oldSessionCount + 1 && store.currentSession?.messages.count == 1, "新建会话写入 current 且不减少旧会话")
         _ = store.addManualCheckpoint(label: "自检检查点")
         if let sk = store.selectedSessionKey {
             store.mutateSession(key: sk) { s in
@@ -2601,24 +2675,135 @@ enum SelfTest {
         let srError = StScriptEngine.run("/unknown-command", context: StScriptContext())
         check(sr.ok && sr.actions == [.send("我推开门")] && sr.chatVariables["mood"] == "平静" && sr.chatVariables["mood_count"] == "3" && sr.globalVariables["turns"] == "2" && sr.output == "安静" && sr2.actions == [.system("保持克制"), .continueGeneration] && sr3.output == "第一句\n管道:第一句" && !srError.ok, "STScript 子集：变量/条件块/管道/宏与 /send /sys /continue 动作")
 
+        // 0.8.17：<user> / {{user}} / <char> 身份宏解析
+        let identityResolved = MacroEngine.resolveIdentity("你好，<user>；{{user}} 与 <USER> / <char> / {{char}} / <BOT>。", charName: "阿雨", userName: "龙飞")
+        check(identityResolved == "你好，龙飞；龙飞 与 龙飞 / 阿雨 / 阿雨 / 阿雨。", "身份宏：<user>/{{user}}/<char>/{{char}}/<BOT> 均替换为玩家名与角色名")
+        let identityFallback = MacroEngine.resolveIdentity("<user> 和 {{char}}", charName: "  ", userName: "")
+        check(identityFallback == "玩家 和 角色", "身份宏：空名字时回退为 玩家 / 角色")
+
+        // 0.8.17：上游代理注入的拒绝/检索失败固定文案过滤
+        let noisyContinuation = "抱歉，您的问题我无法识别。抱歉，我无法回答这个问题。妈妈别过脸去。Inappropriate input/output rejected for security reasons"
+        check(UpstreamNoiseFilter.strip(noisyContinuation) == "妈妈别过脸去。", "上游拒绝文案过滤：保留正常正文，移除中英文固定噪音")
+        check(UpstreamNoiseFilter.isNoiseOnly("抱歉，没有找到相关的结果。") && !UpstreamNoiseFilter.isNoiseOnly("她笑了笑。"), "上游拒绝文案过滤：纯噪音可识别，正常正文不误伤")
+        check(MessageTextSanitizer.displayText("她含了一会儿，察觉到Inappropriate input/output rejected for security reasons") == "她含了一会儿，察觉到", "displayText 清理既有历史消息中混入的上游拒绝文案")
+
+        // 0.8.17：续写 / 扮演我的提示词以 user 指令轮结尾，历史中的 <user> 已替换
+        let directiveHistory = [
+            ChatMessage(id: "dh1", role: "user", content: "{{user}}推门进屋。", createdAt: FormattingHelpers.nowISO()),
+            ChatMessage(id: "dh2", role: "assistant", content: "「<user>，你回来了。」<char>轻声说。", createdAt: FormattingHelpers.nowISO())
+        ]
+        func assembleDirective(_ type: String, _ extra: String) -> [ChatTurnMessage] {
+            PromptEngine.assemble(PromptEngine.Input(
+                card: fixtureCard, preset: fixturePreset, userName: "龙飞", userDescription: "",
+                history: directiveHistory, contextLength: 4096, extraInstruction: extra,
+                worldBooks: [], sessionWorldBookIds: [], memorySummary: "", memoryBook: [],
+                ragDocuments: [], sessionMacroVariables: [:], globalMacroVariables: [:],
+                extensions: [], textRules: [], model: "fixture-model", contextBudgetRatio: 0.5,
+                ragTopK: 4, vectorEnabled: false, sessionMessages: directiveHistory,
+                generationType: type
+            )).messages
+        }
+        let continueTurns = assembleDirective("continue", "请紧接上文续写，只输出正文。")
+        let impersonateTurns = assembleDirective("impersonate", "请以玩家龙飞的身份写玩家下一条发言。")
+        let historyNoTag = directiveHistory.allSatisfy { msg in
+            !directiveHistory.isEmpty && (continueTurns.contains(where: { $0.content.contains("龙飞推门进屋") }) && !continueTurns.contains(where: { $0.content.contains("<user>") || $0.content.contains("{{user}}") || $0.content.contains("<char>") }))
+        }
+        check(continueTurns.last?.role == "user" && continueTurns.last?.content.contains("续写") == true
+              && continueTurns.filter { $0.role == "user" && $0.content.contains("续写") }.count == 1
+              && continueTurns.contains(where: { $0.role == "assistant" && $0.content.contains("龙飞，你回来了") }),
+              "续写提示词：指令作为最后一条 user 轮次，历史 <user>/<char> 替换为真实名字")
+        check(impersonateTurns.last?.role == "user" && impersonateTurns.last?.content.contains("龙飞") == true
+              && impersonateTurns.contains(where: { $0.role == "system" && $0.content.contains("[本轮指令]") == false }),
+              "扮演我提示词：指令作为末尾 user 轮次，系统提示词不重复拼接本轮指令")
+        check(historyNoTag && !continueTurns.contains(where: { $0.content.contains("龙飞，你回来了") == false && $0.content.contains("<user>") }), "续写历史保留正常上下文且无残留占位符")
+
+        // 0.8.17：开场白宏替换 + 多活跃会话（新建不归档、重命名/归档/恢复/删除与 active 槽位持久化）
+        let isoDir = FileManager.default.temporaryDirectory.appendingPathComponent("atelier-selftest-\(UUID().uuidString)")
+        let isoShardsDir = isoDir.appendingPathComponent("shards")
+        try? FileManager.default.createDirectory(at: isoShardsDir.appendingPathComponent("characters"), withIntermediateDirectories: true)
+        try? "{}".data(using: .utf8)?.write(to: isoShardsDir.appendingPathComponent("meta.json"))
+        try? "{}".data(using: .utf8)?.write(to: isoShardsDir.appendingPathComponent("library.json"))
+        let previousDataDir = ProcessInfo.processInfo.environment["ATELIER_DATA_DIR"]
+        setenv("ATELIER_DATA_DIR", isoDir.path, 1)
+        let isoStore = Store()
+        if let previousDataDir { setenv("ATELIER_DATA_DIR", previousDataDir, 1) } else { unsetenv("ATELIER_DATA_DIR") }
+        let isoCard = CharacterCard(id: "char-iso-test", name: "测试角色", description: "{{char}}的好友", personality: "", scenario: "", firstMessage: "你好，<user>。", alternateGreetings: ["备选：{{user}}来了"], tags: [], avatarURL: nil, portraitURL: nil, loreEntries: [], creatorNotes: "")
+        isoStore.characters = [isoCard]
+        isoStore.userPersonas = [UserPersona(id: "persona-iso", name: "龙飞", description: "测试人格", placement: "before", depth: 4)]
+        isoStore.defaultPersonaId = "persona-iso"
+        isoStore.personaName = "龙飞"
+        _ = isoStore.persistLibrary()
+        let firstStart = isoStore.startWithGreeting(nil, for: isoCard)
+        let firstKey = isoStore.selectedSessionKey
+        let firstText = isoStore.currentSession?.messages.first?.content ?? ""
+        let secondStart = isoStore.startWithGreeting("备选：{{user}}来了，<user>。", for: isoCard)
+        let secondKey = isoStore.selectedSessionKey
+        let secondText = isoStore.currentSession?.messages.first?.content ?? ""
+        let activeAfterNew = isoStore.sessions.filter { $0.characterId == isoCard.id && !$0.isArchived }.count
+        let archivedAfterNew = isoStore.sessions.filter { $0.characterId == isoCard.id && $0.isArchived }.count
+        check(firstStart && firstKey != nil && firstText == "你好，龙飞。", "开场白落盘：<user> 替换为当前人格名「龙飞」")
+        check(secondStart && secondKey != firstKey && secondText == "备选：龙飞来了，龙飞。" && activeAfterNew == 2 && archivedAfterNew == 0,
+              "新建会话不归档旧会话：两条均保留为进行中（active=\(activeAfterNew) archived=\(archivedAfterNew)）")
+
+        let emptyKey = isoStore.createNewSession(for: isoCard.id, greetingText: nil)
+        let archivedAfterEmpty = isoStore.sessions.filter { $0.characterId == isoCard.id && $0.isArchived }.count
+        let activeAfterEmpty = isoStore.sessions.filter { $0.characterId == isoCard.id && !$0.isArchived }.count
+        if let emptyKey, let emptySess = isoStore.sessions.first(where: { $0.key == emptyKey }) { isoStore.selectSession(emptySess) }
+        let reuseStart = isoStore.startWithGreeting("备用开场三", for: isoCard)
+        let reuseKey = isoStore.selectedSessionKey
+        let reuseOK = reuseStart && isoStore.selectedSessionKey == emptyKey && isoStore.currentSession?.messages.count == 1 && isoStore.currentSession?.messages.first?.content == "备用开场三" && isoStore.sessions.filter { $0.characterId == isoCard.id && $0.isArchived }.count == archivedAfterEmpty
+        check(emptyKey != nil && activeAfterEmpty == 3 && archivedAfterEmpty == 0 && reuseOK, "空白会话可新建且不归档旧会话；已有空会话直接复用开场白")
+
+        // 旧会话（位于 active 数组）重命名 / 持久化写入 / 归档 / 恢复 / 删除
+        if let firstKey, let firstSession = isoStore.sessions.first(where: { $0.key == firstKey }) {
+            let renamed = isoStore.renameSession(firstSession, title: "旧会话一")
+            let renamedSession = isoStore.sessions.first(where: { $0.key == firstKey })
+            isoStore.mutateSession(key: firstKey) { $0.title = "旧会话一·持久化" }
+            let persisted = isoStore.persistSession(key: firstKey)
+            isoStore.reloadFromDisk()
+            let reloaded = isoStore.sessions.first(where: { $0.key == firstKey })
+            check(renamed && renamedSession?.title == "旧会话一" && persisted && reloaded?.title == "旧会话一·持久化" && reloaded?.isArchived == false,
+                  "active 数组中的旧会话可重命名并通过 persistSession 写回磁盘分片")
+        } else {
+            check(false, "active 数组中的旧会话可重命名并通过 persistSession 写回磁盘分片")
+        }
+        if let firstKey, let firstSession = isoStore.sessions.first(where: { $0.key == firstKey }) {
+            let archivedOK = isoStore.toggleArchive(firstSession)
+            let archivedSession = isoStore.sessions.first(where: { $0.id == firstSession.id })
+            let archivedNow = archivedSession?.isArchived == true
+            let currentStillActive = isoStore.currentSession?.isArchived == false
+            let activeCountAfterArchive = isoStore.sessions.filter { $0.characterId == isoCard.id && !$0.isArchived }.count
+            check(archivedOK && archivedNow && currentStillActive && activeCountAfterArchive == 2 && isoStore.currentSession?.key == reuseKey,
+                  "手动归档旧会话：仅该会话只读归档，其他进行中会话与当前选择保持不变")
+            if let archivedSession {
+                let restoredOK = isoStore.toggleArchive(archivedSession)
+                let restoredSession = isoStore.sessions.first(where: { $0.id == firstSession.id })
+                let restoredActive = restoredSession?.isArchived == false && restoredSession?.key == firstKey
+                let archivedAfterRestore = isoStore.sessions.filter { $0.characterId == isoCard.id && $0.isArchived }.count
+                check(restoredOK && restoredActive && archivedAfterRestore == 0 && isoStore.sessions.filter { $0.characterId == isoCard.id && !$0.isArchived }.count == 3 && isoStore.selectedSessionKey == firstKey,
+                      "恢复归档会话：回到进行中且不挤占/归档其他会话")
+                if let restoredSession {
+                    let deletedOK = isoStore.deleteSession(restoredSession)
+                    let gone = !isoStore.sessions.contains(where: { $0.id == firstSession.id })
+                    let activeAfterDelete = isoStore.sessions.filter { $0.characterId == isoCard.id && !$0.isArchived }.count
+                    check(deletedOK && gone && activeAfterDelete == 2 && isoStore.currentSession != nil, "删除进行中会话：仅删除目标会话，其他会话仍可用")
+                }
+            }
+        }
+        try? FileManager.default.removeItem(at: isoDir)
+
         // 0.8.15：开场白不再依赖已有空会话或非空 firstMessage
         let oldSessionKey = store.currentSession?.key
         let oldCharId = store.selectedCharacterId
         let altOnlyCard = CharacterCard(id: "char-greet-selftest", name: "仅备选开场卡", description: "", personality: "", scenario: "", firstMessage: "   ", alternateGreetings: ["备选开场一", "备选开场二"], tags: [], avatarURL: nil, portraitURL: nil, loreEntries: [], creatorNotes: "")
-        let firstStart = store.startWithGreeting(nil, for: altOnlyCard)
-        let firstKey = store.selectedSessionKey
-        let firstText = store.currentSession?.messages.first?.content ?? ""
-        let secondStart = store.startWithGreeting("备选开场二", for: altOnlyCard)
-        let secondKey = store.selectedSessionKey
-        let secondText = store.currentSession?.messages.first?.content ?? ""
-        let archivedAfterNew = store.sessions.filter { $0.characterId == altOnlyCard.id && $0.isArchived }.count
-        let emptyKey = store.createNewSession(for: altOnlyCard.id, greetingText: nil)
-        let archivedAfterEmpty = store.sessions.filter { $0.characterId == altOnlyCard.id && $0.isArchived }.count
-        if let emptyKey { store.selectSession(store.sessions.first(where: { $0.key == emptyKey })!) }
-        let reuseStart = store.startWithGreeting("备用开场三", for: altOnlyCard)
-        let archivedAfterReuse = store.sessions.filter { $0.characterId == altOnlyCard.id && $0.isArchived }.count
-        let reuseOK = reuseStart && store.selectedSessionKey == emptyKey && store.currentSession?.messages.count == 1 && store.currentSession?.messages.first?.content == "备用开场三" && archivedAfterReuse == archivedAfterEmpty
-        check(firstStart && firstKey != nil && firstText == "备选开场一" && secondStart && secondKey != firstKey && secondText == "备选开场二" && archivedAfterNew >= 1 && emptyKey != nil && reuseOK, "开场白启动：仅备选开场可用、已有会话时新建并归档旧会话、空会话直接复用")
+        let firstStart2 = store.startWithGreeting(nil, for: altOnlyCard)
+        let firstKey2 = store.selectedSessionKey
+        let firstText2 = store.currentSession?.messages.first?.content ?? ""
+        let secondStart2 = store.startWithGreeting("备选开场二", for: altOnlyCard)
+        let secondKey2 = store.selectedSessionKey
+        let secondText2 = store.currentSession?.messages.first?.content ?? ""
+        let archivedAfterNew2 = store.sessions.filter { $0.characterId == altOnlyCard.id && $0.isArchived }.count
+        check(firstStart2 && firstKey2 != nil && firstText2 == "备选开场一" && secondStart2 && secondKey2 != firstKey2 && secondText2 == "备选开场二" && archivedAfterNew2 == 0, "开场白启动：仅备选开场可用、已有会话时新建但不归档旧会话")
         if let oldSessionKey, let old = store.sessions.first(where: { $0.key == oldSessionKey }) {
             store.selectSession(old)
         } else if let oldCharId { store.selectedCharacterId = oldCharId }
