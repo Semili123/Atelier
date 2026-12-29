@@ -133,19 +133,19 @@ struct LamplitAmbientBackground: View {
 /// 所有自定义反馈都尊重「减弱动态效果」。
 enum Motion {
     /// 按压/松开的反馈：短促、跟手。
-    static let press = Animation.easeOut(duration: 0.09)
+    static let press = Animation.easeOut(duration: 0.10)
     /// 悬停过渡：有限时长，不产生长尾帧。
-    static let hover = Animation.easeOut(duration: 0.09)
+    static let hover = Animation.easeOut(duration: 0.11)
     /// 页签、折叠、小元素切换。
-    static let snappy = Animation.easeOut(duration: 0.12)
+    static let snappy = Animation.easeOut(duration: 0.16)
     /// 面板局部反馈（不含窗口分栏约束动画）。
-    static let panel = Animation.easeOut(duration: 0.14)
+    static let panel = Animation.easeOut(duration: 0.18)
     /// 提示条、内容淡入。
-    static let gentle = Animation.easeOut(duration: 0.14)
+    static let gentle = Animation.easeOut(duration: 0.18)
     /// 发送按钮等微动效。
-    static let bouncy = Animation.easeOut(duration: 0.12)
+    static let bouncy = Animation.easeOut(duration: 0.16)
     /// 轻量淡入淡出。
-    static let fade = Animation.easeOut(duration: 0.10)
+    static let fade = Animation.easeOut(duration: 0.14)
 
     @MainActor
     static var systemReduceMotion: Bool {
@@ -345,18 +345,15 @@ private struct LamplitButtonBody: View {
                     .strokeBorder(borderColor, lineWidth: 0.75)
             )
             .clipShape(RoundedRectangle(cornerRadius: size.cornerRadius, style: .continuous))
-            .shadow(color: shadowColor, radius: hovering ? 8 : 3, x: 0, y: hovering ? 3 : 1)
-            .scaleEffect(reduceMotion ? 1 : (configuration.isPressed ? 0.955 : 1))
-            .offset(y: (hovering && isEnabled && !reduceMotion && !configuration.isPressed) ? -0.5 : 0)
+            .shadow(color: shadowColor, radius: (hovering && kind == .primary) ? 7 : 3, x: 0, y: (hovering && kind == .primary) ? 2 : 1)
+            .scaleEffect(reduceMotion ? 1 : (configuration.isPressed ? 0.965 : 1))
             .opacity(isEnabled ? 1 : 0.42)
             .contentShape(RoundedRectangle(cornerRadius: size.cornerRadius, style: .continuous))
             .onHover { inside in
                 guard isEnabled else { return }
-                if reduceMotion { hovering = inside } else {
-                    withAnimation(Motion.hover) { hovering = inside }
-                }
+                hovering = inside
             }
-            .animation(reduceMotion ? nil : Motion.press, value: configuration.isPressed)
+            .animation(reduceMotion ? nil : (configuration.isPressed ? Motion.press : Motion.hover), value: configuration.isPressed)
             .animation(reduceMotion ? nil : Motion.hover, value: hovering)
     }
 }
@@ -438,11 +435,7 @@ private struct LamplitCircleBody: View {
             .scaleEffect(reduceMotion ? 1 : (configuration.isPressed ? 0.90 : (hovering && isEnabled ? 1.045 : 1)))
             .opacity(isEnabled ? 1 : 0.36)
             .contentShape(Circle())
-            .onHover { inside in
-                if reduceMotion { hovering = inside } else {
-                    withAnimation(Motion.hover) { hovering = inside }
-                }
-            }
+            .onHover { hovering = $0 }
             .animation(reduceMotion ? nil : Motion.press, value: configuration.isPressed)
             .animation(reduceMotion ? nil : Motion.hover, value: hovering)
     }
@@ -506,9 +499,7 @@ struct LamplitPillLabel: View {
         .contentShape(Capsule())
         .onHover { inside in
             guard interactive else { return }
-            if reduceMotion { hovering = inside } else {
-                withAnimation(Motion.hover) { hovering = inside }
-            }
+            hovering = inside
         }
         .animation(reduceMotion ? nil : Motion.hover, value: hovering)
     }

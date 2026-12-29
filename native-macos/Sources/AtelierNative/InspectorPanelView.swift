@@ -60,14 +60,9 @@ struct InspectorPanelView: View {
                 }
                 .buttonStyle(LamplitPressableStyle())
                 .onHover { inside in
-                    if reduceMotion {
-                        hoveredTab = inside ? tab : (hoveredTab == tab ? nil : hoveredTab)
-                    } else {
-                        withAnimation(Motion.hover) {
-                            hoveredTab = inside ? tab : (hoveredTab == tab ? nil : hoveredTab)
-                        }
-                    }
+                    hoveredTab = inside ? tab : (hoveredTab == tab ? nil : hoveredTab)
                 }
+                .animation(reduceMotion ? nil : Motion.hover, value: hovered)
             }
             Spacer(minLength: 2)
             Button {

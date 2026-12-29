@@ -11,7 +11,7 @@ struct SidebarView: View {
     @State private var renameTarget: SessionItem? = nil
     @State private var renameText: String = ""
     @State private var deleteSessionTarget: SessionItem? = nil
-    @State private var collapsedArchivedCards: Set<String> = []
+    @State private var expandedArchivedCards: Set<String> = []
 
     var body: some View {
         VStack(spacing: 0) {
@@ -47,6 +47,19 @@ struct SidebarView: View {
                 Text("\(store.characters.count) 张卡 · \(store.sessions.count) 个游玩")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.tertiary)
+                if !visibleCards.isEmpty {
+                    Button {
+                        Motion.animate(Motion.snappy) { toggleAllCardsCollapsed() }
+                    } label: {
+                        Image(systemName: allCardsCollapsed ? "rectangle.expand.vertical" : "rectangle.compress.vertical")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .background(Circle().fill(Color.primary.opacity(0.045)))
+                    }
+                    .buttonStyle(.plain)
+                    .help(allCardsCollapsed ? "展开全部人物卡" : "折叠全部人物卡")
+                }
             }
             .padding(.horizontal, 4)
 
@@ -169,21 +182,22 @@ struct SidebarView: View {
                     .selectionDisabled(true)
             }
             ForEach(visibleCards) { card in
-                let items = filteredSessions(for: card)
+                let allItems = filteredSessions(for: card)
+                let activeItems = allItems.filter { !$0.isArchived }
+                let archivedItems = allItems.filter { $0.isArchived }
                 let isCollapsed = collapsedCards.contains(card.id)
                 let total = (store.sessionsByCharacter[card.id] ?? []).count
+                let showArchived = !archivedItems.isEmpty && (query.isEmpty ? expandedArchivedCards.contains(card.id) : true)
 
                 CardGroupRow(
                     card: card,
                     image: store.cachedImage(for: card.avatarURL, maxPixel: 120),
                     sessionCount: total,
                     isDetailActive: store.cardDetailId == card.id,
-                    isCollapsed: isCollapsed
+                    isCollapsed: isCollapsed,
+                    onOpen: { store.openCardDetail(card) },
+                    onToggleCollapse: { Motion.animate(Motion.snappy) { toggle(card.id) } }
                 )
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    store.openCardDetail(card)
-                }
                 .selectionDisabled(true)
                 .contextMenu {
                     Button("打开人物卡详情与开场白") { store.openCardDetail(card) }
@@ -193,6 +207,11 @@ struct SidebarView: View {
                     Button("新建空白会话") { _ = store.createNewSession(for: card.id) }
                     Button(isCollapsed ? "展开游玩记录" : "折叠游玩记录") {
                         Motion.animate(Motion.snappy) { toggle(card.id) }
+                    }
+                    if !archivedItems.isEmpty {
+                        Button(showArchived ? "折叠已归档会话" : "展开已归档会话（\(archivedItems.count)）") {
+                            Motion.animate(Motion.snappy) { toggleArchived(card.id) }
+                        }
                     }
                     Divider()
                     Button("编辑人物卡…") { store.cardEditorId = card.id; store.showCardEditor = true }
@@ -204,37 +223,57 @@ struct SidebarView: View {
                 }
 
                 if !isCollapsed {
-                    if items.isEmpty {
+                    if activeItems.isEmpty && archivedItems.isEmpty {
                         Text("暂无游玩记录 · 点按卡片选择开场白开始")
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
                             .padding(.leading, 42)
                             .selectionDisabled(true)
-                    }
-                    ForEach(items) { s in
-                        SessionRow(session: s)
-                            .padding(.leading, 42)
-                            .tag("sess:\(s.key)")
-                            .contextMenu {
-                                Button("打开会话") { store.selectSession(s) }
-                                Button("查看本局设置") {
-                                    store.selectSession(s)
-                                    store.inspectorTab = .session
-                                    store.showInspector = true
+                    } else {
+                        ForEach(activeItems) { s in
+                            SessionRow(session: s)
+                                .padding(.leading, 42)
+                                .tag("sess:\(s.key)")
+                                .contextMenu { sessionContextMenu(s, card: card) }
+                        }
+                        if activeItems.isEmpty {
+                            Text("暂无进行中的游玩记录")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .padding(.leading, 42)
+                                .selectionDisabled(true)
+                        }
+                        if !archivedItems.isEmpty {
+                            Button {
+                                Motion.animate(Motion.snappy) { toggleArchived(card.id) }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                        .rotationEffect(.degrees(showArchived ? 90 : 0))
+                                        .animation(Motion.snappy, value: showArchived)
+                                    Text("已归档 \(archivedItems.count)")
+                                        .font(.caption2.weight(.medium))
+                                        .monospacedDigit()
+                                    Spacer(minLength: 0)
                                 }
-                                Divider()
-                                Button("会话管理与检查点…") { store.selectSession(s); store.showSessionManager = true }
-                                Button("重命名…") { renameTarget = s; renameText = s.title }
-                                Button(s.isArchived ? "恢复到进行中" : "归档（只读保留）") { _ = store.toggleArchive(s) }
-                                Button("删除会话…", role: .destructive) { deleteSessionTarget = s }
-                                Divider()
-                                Button("打开人物卡详情") { store.openCardDetail(card) }
-                                Button("编辑人物卡…") { store.cardEditorId = card.id; store.showCardEditor = true }
-                                Button("导出该角色卡 JSON…") { store.exportCardJSON(card) }
-                                Button("导出该角色卡 PNG…") { exportCardPNGFromSidebar(card) }
-                                Divider()
-                                Button("删除人物卡…", role: .destructive) { pendingDeleteCard = card }
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, 42)
+                                .padding(.vertical, 3)
+                                .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+                            .selectionDisabled(true)
+                            .help(showArchived ? "折叠已归档会话" : "展开已归档会话")
+                            if showArchived {
+                                ForEach(archivedItems) { s in
+                                    SessionRow(session: s)
+                                        .padding(.leading, 42)
+                                        .tag("sess:\(s.key)")
+                                        .contextMenu { sessionContextMenu(s, card: card) }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -249,6 +288,48 @@ struct SidebarView: View {
         }
         .onChange(of: store.selectedCharacterId) { _, newId in
             if let id = newId { collapsedCards.remove(id) }
+        }
+    }
+
+    @ViewBuilder
+    private func sessionContextMenu(_ s: SessionItem, card: CharacterCard) -> some View {
+        Button("打开会话") { store.selectSession(s) }
+        Button("查看本局设置") {
+            store.selectSession(s)
+            store.inspectorTab = .session
+            store.showInspector = true
+        }
+        Divider()
+        Button("会话管理与检查点…") { store.selectSession(s); store.showSessionManager = true }
+        Button("重命名…") { renameTarget = s; renameText = s.title }
+        Button(s.isArchived ? "恢复到进行中" : "归档（只读保留）") { _ = store.toggleArchive(s) }
+        Button("删除会话…", role: .destructive) { deleteSessionTarget = s }
+        Divider()
+        Button("打开人物卡详情") { store.openCardDetail(card) }
+        Button("编辑人物卡…") { store.cardEditorId = card.id; store.showCardEditor = true }
+        Button("导出该角色卡 JSON…") { store.exportCardJSON(card) }
+        Button("导出该角色卡 PNG…") { exportCardPNGFromSidebar(card) }
+        Divider()
+        Button("删除人物卡…", role: .destructive) { pendingDeleteCard = card }
+    }
+
+    private var allCardsCollapsed: Bool {
+        !visibleCards.isEmpty && visibleCards.allSatisfy { collapsedCards.contains($0.id) }
+    }
+
+    private func toggleAllCardsCollapsed() {
+        if allCardsCollapsed {
+            collapsedCards.removeAll()
+        } else {
+            collapsedCards = Set(visibleCards.map(\.id))
+        }
+    }
+
+    private func toggleArchived(_ cardId: String) {
+        if expandedArchivedCards.contains(cardId) {
+            expandedArchivedCards.remove(cardId)
+        } else {
+            expandedArchivedCards.insert(cardId)
         }
     }
 
@@ -403,75 +484,87 @@ struct SessionRow: View {
     }
 }
 
-/// 人物卡分组头：头像、名字、游玩/世界书计数，以及折叠指示；
-/// 点按进入右栏人物卡详情（开场白、世界书、人物设定），会话行缩进列在它下方。
+/// 人物卡分组头：头像、名字、游玩/世界书计数；主体点按进入右栏人物卡详情，
+/// 右侧独立的折叠按钮用于展开/收起该角色的游玩记录（不再只能通过右键菜单折叠）。
 struct CardGroupRow: View {
     let card: CharacterCard
     let image: NSImage?
     let sessionCount: Int
     let isDetailActive: Bool
     let isCollapsed: Bool
+    let onOpen: () -> Void
+    let onToggleCollapse: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovered = false
 
     var body: some View {
-        HStack(spacing: 9) {
-            Group {
-                if let image {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(Color.secondary.opacity(0.18))
-                        .overlay(Image(systemName: "person.fill").font(.caption).foregroundStyle(.secondary))
-                }
-            }
-            .frame(width: 30, height: 30)
-            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .scaleEffect(hovered && !reduceMotion ? 1.05 : 1)
-            .shadow(color: .black.opacity(hovered ? 0.18 : 0), radius: 5, y: 2)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(card.name)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .lineLimit(1)
-                    if isDetailActive {
-                        Image(systemName: "info.circle.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(Brand.accent)
-                            .transition(.scale.combined(with: .opacity))
+        HStack(spacing: 4) {
+            Button(action: onOpen) {
+                HStack(spacing: 9) {
+                    Group {
+                        if let image {
+                            Image(nsImage: image)
+                                .resizable()
+                                .scaledToFill()
+                        } else {
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(Color.secondary.opacity(0.18))
+                                .overlay(Image(systemName: "person.fill").font(.caption).foregroundStyle(.secondary))
+                        }
                     }
+                    .frame(width: 30, height: 30)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(Color.white.opacity(hovered ? 0.22 : 0.08), lineWidth: 0.6)
+                    )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(card.name)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .lineLimit(1)
+                            if isDetailActive {
+                                Image(systemName: "info.circle.fill")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(Brand.accent)
+                            }
+                        }
+                        Text("\(sessionCount) 个游玩 · \(card.loreEntries.count) 条世界书")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
                 }
-                Text("\(sessionCount) 个游玩 · \(card.loreEntries.count) 条世界书")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                .contentShape(Rectangle())
             }
-            Spacer(minLength: 0)
-            Image(systemName: "chevron.right")
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(.tertiary)
-                .rotationEffect(.degrees(isCollapsed ? 0 : 90))
-                .motion(Motion.snappy, value: isCollapsed)
+            .buttonStyle(.plain)
+
+            Button(action: onToggleCollapse) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(hovered ? .secondary : .tertiary)
+                    .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                    .animation(reduceMotion ? nil : Motion.snappy, value: isCollapsed)
+                    .frame(width: 24, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(isCollapsed ? "展开游玩记录" : "折叠游玩记录")
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
         .background(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(isDetailActive ? Brand.accent.opacity(0.09) : Color.primary.opacity(hovered ? 0.055 : 0))
+                .fill(isDetailActive ? Brand.accent.opacity(0.09) : Color.primary.opacity(hovered ? 0.045 : 0))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(isDetailActive ? Brand.accent.opacity(0.28) : Color.clear, lineWidth: 0.75)
         )
-        .onHover { inside in
-            if reduceMotion { hovered = inside } else {
-                withAnimation(Motion.hover) { hovered = inside }
-            }
-        }
-        .motion(Motion.hover, value: hovered)
-        .motion(Motion.snappy, value: isDetailActive)
+        .onHover { hovered = $0 }
+        .animation(reduceMotion ? nil : Motion.hover, value: hovered)
+        .animation(reduceMotion ? nil : Motion.snappy, value: isDetailActive)
     }
 }

@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 final class Store: ObservableObject {
     let dataDirectory: URL
     var shardsDirectory: URL { dataDirectory.appendingPathComponent("shards") }
-    /// 密钥存储状态（系统钥匙串迁移成功/失败等）。
+    /// 密钥存储状态说明（本机密钥文件的迁移/一次性提示等）。
     @Published var secretStorageNotice: String? = nil
     /// 最近一次 MVU 变量结算提示。
     @Published var mvuNotice: String? = nil
@@ -184,20 +184,20 @@ final class Store: ObservableObject {
         galleryStylePrompt = UserDefaults.standard.string(forKey: Store.galleryStyleDefaultsKey) ?? ""
         galleryNegativePrompt = UserDefaults.standard.string(forKey: Store.galleryNegativeDefaultsKey) ?? ""
         galleryAutoIllustrate = UserDefaults.standard.bool(forKey: Store.galleryAutoDefaultsKey)
-        migrateLegacySecretsIfNeeded()
         loadFromDisk()
         installBuiltInPresetsIfNeeded()
+        announceLocalSecretStorageIfNeeded()
     }
 
-    /// 把旧版本地明文 `native-api-keys.json` 迁移到 macOS 系统钥匙串，成功后移除明文文件。
-    private func migrateLegacySecretsIfNeeded() {
-        let result = NativeSecretStore.migrateLegacyFileIfNeeded(dataDirectory: dataDirectory)
-        if result.failed > 0 {
-            let reason = NativeSecretStore.lastErrorMessage ?? "钥匙串拒绝写入"
-            secretStorageNotice = "有 \(result.failed) 个 API Key 未能写入系统钥匙串（\(reason)）；旧密钥文件已保留，修复后重启会重试迁移。"
-        } else if result.migrated > 0 {
-            secretStorageNotice = "已将 \(result.migrated) 个 API Key 从旧明文文件迁移到 macOS 系统钥匙串，并清理旧文件。"
-        }
+    /// 当前提供商的 Key 还不在本机密钥文件里时，提示用户重新填写一次（本版不再读取 macOS 钥匙串）。
+    private func announceLocalSecretStorageIfNeeded() {
+        guard !providers.isEmpty else { return }
+        let env = ProcessInfo.processInfo.environment
+        if let injected = env["ATELIER_API_KEY"], !injected.isEmpty { return }
+        guard let active = providers.first(where: { $0.id == activeProviderId }) ?? providers.first else { return }
+        if active.protocolName.lowercased() == "ollama" || isLocalBaseURL(active.baseURL) { return }
+        if NativeSecretStore.hasSecret(dataDirectory: dataDirectory, account: "provider:\(active.id)") { return }
+        secretStorageNotice = "已停用系统钥匙串：API Key 改为保存在本机数据目录的 native-api-keys.json（权限 0600，仅当前用户可读，不随备份导出）。之前存在钥匙串里的 Key 不会被读取，请在「模型与 API」重新填写一次。"
     }
 
     func reloadFromDisk() {
@@ -780,7 +780,7 @@ final class Store: ObservableObject {
 
     func hasStoredAPIKey(for providerId: String) -> Bool {
         if let env = ProcessInfo.processInfo.environment["ATELIER_API_KEY"], !env.isEmpty { return true }
-        return !(NativeSecretStore.read(dataDirectory: dataDirectory, account: "provider:\(providerId)") ?? "").isEmpty
+        return NativeSecretStore.hasSecret(dataDirectory: dataDirectory, account: "provider:\(providerId)")
     }
 
     func apiKeyForProviderID(_ providerId: String) -> String {
@@ -870,7 +870,7 @@ final class Store: ObservableObject {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !key.isEmpty {
             guard NativeSecretStore.save(dataDirectory: dataDirectory, account: "provider:\(cleaned.id)", secret: key) else {
-                statusBanner = "保存通道失败：无法写入系统钥匙串（\(NativeSecretStore.lastErrorMessage ?? "未知错误")）。"
+                statusBanner = "保存通道失败：无法写入本机密钥文件（\(NativeSecretStore.lastErrorMessage ?? "未知错误")）。"
                 return false
             }
         }
@@ -898,6 +898,7 @@ final class Store: ObservableObject {
         if makeActive || activeChanged {
             applyActiveProviderModelToCurrentSession(activeProvider)
         }
+        if !key.isEmpty { secretStorageNotice = nil }
         statusBanner = "已保存 API 通道：\(cleaned.name)"
         return true
     }
@@ -2521,32 +2522,27 @@ enum SelfTest {
         let stAllOK = stInstallOK && stBeforeOK && stAfterOK
         check(stAllOK, "酒馆扩展目录导入、activate/file 钩子、setExtensionPrompt 注入与 MESSAGE_RECEIVED 改写回复\(stAllOK || stDetail.isEmpty ? "" : "（\(stDetail)）")")
 
-        // 0.8.13：钥匙串存储、采样参数透传、MVU、Embedding API、Charx、STScript 与快捷回复
-        let kcService = ProcessInfo.processInfo.environment["ATELIER_KEYCHAIN_SERVICE"] ?? ""
-        let kcIsolated = !kcService.isEmpty || ProcessInfo.processInfo.environment["ATELIER_DATA_DIR"]?.isEmpty == false
-        var kcOK = false
-        var kcMigrateOK = false
-        if kcIsolated {
-            let service = NativeSecretStore.activeService
-            let saved = NativeSecretStore.keychainSave(service: service, account: "selftest-key", secret: "sk-test-123")
-            let readBack = NativeSecretStore.keychainRead(service: service, account: "selftest-key")
-            let deleted = NativeSecretStore.keychainDelete(service: service, account: "selftest-key")
-            kcOK = saved == errSecSuccess && readBack.secret == "sk-test-123" && deleted == errSecSuccess
-
-            let legacyDir = tmpRoot.appendingPathComponent("legacy-secret-test", isDirectory: true)
-            try? FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
-            let account = "selftest-legacy-\(UUID().uuidString.prefix(8))"
-            if let legacyData = try? JSONSerialization.data(withJSONObject: [account: "sk-legacy-777"]) {
-                try? legacyData.write(to: NativeSecretStore.legacyURL(in: legacyDir))
-            }
-            let mig = NativeSecretStore.migrateLegacyFileIfNeeded(dataDirectory: legacyDir)
-            let migratedRead = NativeSecretStore.keychainRead(service: service, account: account).secret
-            let legacyGone = !FileManager.default.fileExists(atPath: NativeSecretStore.legacyURL(in: legacyDir).path)
-            _ = NativeSecretStore.keychainDelete(service: service, account: account)
-            kcMigrateOK = mig.migrated == 1 && mig.failed == 0 && mig.removedLegacy && migratedRead == "sk-legacy-777" && legacyGone
-        }
-        check(kcOK, "API Key 写入 macOS 钥匙串并可读回/删除（隔离命名空间）")
-        check(kcMigrateOK, "旧明文 native-api-keys.json 自动迁移进钥匙串并清理旧文件")
+        // 0.8.19：API Key 改为本机 0600 文件存储，完全不再读取系统钥匙串
+        let secretDir = tmpRoot.appendingPathComponent("local-secret-test", isDirectory: true)
+        try? FileManager.default.createDirectory(at: secretDir, withIntermediateDirectories: true)
+        let secretAccount = "provider:selftest"
+        let secretSaved = NativeSecretStore.save(dataDirectory: secretDir, account: secretAccount, secret: "sk-test-123")
+        let secretURL = NativeSecretStore.fileURL(in: secretDir)
+        let secretAttrs = try? FileManager.default.attributesOfItem(atPath: secretURL.path)
+        let secretMode = (secretAttrs?[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        let secretRead = NativeSecretStore.read(dataDirectory: secretDir, account: secretAccount)
+        let secretRead2 = NativeSecretStore.read(dataDirectory: secretDir, account: secretAccount) == "sk-test-123"
+        let secretDeleted = NativeSecretStore.delete(dataDirectory: secretDir, account: secretAccount)
+        let secretGone = !FileManager.default.fileExists(atPath: secretURL.path)
+            && NativeSecretStore.read(dataDirectory: secretDir, account: secretAccount) == nil
+        check(secretSaved && secretRead == "sk-test-123" && secretRead2 && secretMode == 0o600,
+              "API Key 写入本机 dataDirectory/native-api-keys.json（权限 0600）并可读回，不访问钥匙串")
+        check(secretDeleted && secretGone, "删除 API Key 后清理本机密钥文件条目与空文件")
+        // 静态门禁：源码中不得再出现 Security/Keychain 读取调用
+        let srcDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let secretSrc = (try? String(contentsOf: srcDir.appendingPathComponent("NativeSecrets.swift"), encoding: .utf8)) ?? ""
+        let noKeychainAPI = !secretSrc.contains("SecItem") && !secretSrc.contains("import Security")
+        check(noKeychainAPI, "密钥存储源码不包含 SecItem / Security 钥匙串 API")
 
         let advCfg = ChatStreamConfig(
             provider: fixtureProvider, apiKey: "k", model: "fixture-model", temperature: 0.8, topP: 0.9, maxTokens: nil,

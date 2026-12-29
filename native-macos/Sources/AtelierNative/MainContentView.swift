@@ -288,14 +288,9 @@ struct MainContentView: View {
                 }
                 .buttonStyle(LamplitPressableStyle())
                 .onHover { inside in
-                    if reduceMotion {
-                        hoveredTab = inside ? tab : (hoveredTab == tab ? nil : hoveredTab)
-                    } else {
-                        withAnimation(Motion.hover) {
-                            hoveredTab = inside ? tab : (hoveredTab == tab ? nil : hoveredTab)
-                        }
-                    }
+                    hoveredTab = inside ? tab : (hoveredTab == tab ? nil : hoveredTab)
                 }
+                .animation(reduceMotion ? nil : Motion.hover, value: hovered)
             }
             Spacer()
             if let card = store.currentCharacter {
@@ -775,14 +770,9 @@ struct GalleryTile: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(Color.primary.opacity(hovered ? 0.10 : 0.04), lineWidth: 1)
         )
-        .shadow(color: .black.opacity(hovered ? 0.16 : 0.05), radius: hovered ? 12 : 5, x: 0, y: hovered ? 6 : 2)
-        .scaleEffect(hovered && !reduceMotion ? 1.012 : 1)
-        .onHover { inside in
-            if reduceMotion { hovered = inside } else {
-                withAnimation(Motion.hover) { hovered = inside }
-            }
-        }
-        .motion(Motion.hover, value: hovered)
+        .shadow(color: .black.opacity(hovered ? 0.10 : 0.045), radius: 5, x: 0, y: 2)
+        .onHover { hovered = $0 }
+        .animation(reduceMotion ? nil : Motion.hover, value: hovered)
         .motion(Motion.fade, value: isRedrawing)
         .help("点击预览 \(item.url.lastPathComponent)；标题：\(item.title)")
         .contextMenu {
@@ -1060,11 +1050,7 @@ struct ComposerFooter: View {
                 .contentShape(Circle())
                 .scaleEffect(hoverQuick && !reduceMotion ? 1.06 : 1)
                 .rotationEffect(.degrees(hoverQuick ? 90 : 0))
-                .onHover { inside in
-                    if reduceMotion { hoverQuick = inside } else {
-                        withAnimation(Motion.hover) { hoverQuick = inside }
-                    }
-                }
+                .onHover { hoverQuick = $0 }
                 .animation(reduceMotion ? nil : Motion.hover, value: hoverQuick)
         }
         .menuStyle(.borderlessButton)
@@ -1389,5 +1375,13 @@ struct FooterView: View {
             .background(LamplitAmbientBackground())
         }
         .motion(Motion.snappy, value: store.statusBanner)
+        .task(id: store.statusBanner) {
+            guard let banner = store.statusBanner else { return }
+            let isFailure = ["失败", "错误", "无法", "未能", "异常", "拦截", "不能"].contains { banner.contains($0) }
+            guard !isFailure else { return }
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled, store.statusBanner == banner else { return }
+            Motion.animate(Motion.fade) { store.statusBanner = nil }
+        }
     }
 }

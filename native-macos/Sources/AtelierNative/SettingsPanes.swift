@@ -115,6 +115,7 @@ struct SettingsNavRow: View {
     let item: SettingsNavItem
     let selected: Bool
     let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
 
     var body: some View {
@@ -139,8 +140,8 @@ struct SettingsNavRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .animation(Motion.hover, value: hovering)
-        .animation(Motion.snappy, value: selected)
+        .animation(reduceMotion ? nil : Motion.hover, value: hovering)
+        .animation(reduceMotion ? nil : Motion.snappy, value: selected)
     }
 }
 
@@ -360,6 +361,9 @@ struct ModelSettingsPane: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    if let warning = store.secretStorageNotice, !warning.isEmpty {
+                        SettingsNotice(text: warning)
+                    }
                     connectionCard
                     modelsCard
                 }
@@ -420,7 +424,7 @@ struct ModelSettingsPane: View {
     }
 
     private var connectionCard: some View {
-        SettingsCard("连接配置", subtitle: "兼容 OpenAI / Anthropic / Ollama。API Key 保存在 macOS 系统钥匙串（仅本机可读）；旧版明文密钥文件会在启动时自动迁移并清理。", icon: "link") {
+        SettingsCard("连接配置", subtitle: "兼容 OpenAI / Anthropic / Ollama。API Key 保存在本机数据目录的 native-api-keys.json（权限 0600，仅当前用户可读），不读取 macOS 钥匙串，也不随备份导出。", icon: "link") {
             VStack(alignment: .leading, spacing: 10) {
                 fieldRow("显示名称") {
                     TextField("", text: $draftName, prompt: Text("如 DeepSeek / 公司中转 / Ollama"))
@@ -777,8 +781,8 @@ struct ModelSettingsPane: View {
 
     private var draftKeyStatusText: String {
         let pending = draftKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !pending.isEmpty { return "保存时将写入 macOS 系统钥匙串" }
-        if draftKeyConfigured { return "Key 已配置（macOS 系统钥匙串）" }
+        if !pending.isEmpty { return "保存时将写入本机密钥文件（权限 0600）" }
+        if draftKeyConfigured { return "Key 已配置（本机密钥文件）" }
         if draftProtocol == "ollama" || isLocalURL(draftBaseURL) { return "本地接口无需 API Key" }
         return "尚未配置 API Key"
     }
@@ -1103,7 +1107,10 @@ struct DataSettingsPane: View {
                                 Label("在访达中打开", systemImage: "folder")
                             }
                             .lmButton(.secondary, size: .small)
-                            Button { store.reloadFromDisk() } label: {
+                            Button {
+                                store.reloadFromDisk()
+                                notice = store.loadError.map { "重新读取失败：\($0)" } ?? "已重新读取磁盘分片。"
+                            } label: {
                                 Label("重新读取磁盘分片", systemImage: "arrow.clockwise")
                             }
                             .lmButton(.secondary, size: .small)
@@ -1162,8 +1169,8 @@ struct DataSettingsPane: View {
 
             SettingsCard("数据安全与同步", icon: "lock.shield.fill") {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label("API Key 只保存在 macOS 系统钥匙串，不随备份导出；所有数据与备份都只写入本机，不经过灯下服务器。", systemImage: "checkmark.shield")
-                    Label("旧版数据目录里的 native-api-keys.json 会在启动时自动迁移进钥匙串并清理明文文件。", systemImage: "key.fill")
+                    Label("API Key 保存在本机数据目录的 native-api-keys.json（权限 0600，仅当前用户可读），不读取 macOS 系统钥匙串，也不随备份包导出；所有数据只写入本机。", systemImage: "checkmark.shield")
+                    Label("之前保存在 macOS 钥匙串里的 Key 本版不会读取，需要在「模型与 API」重新填写并保存一次。", systemImage: "key.fill")
                     Label("会话分片写入前会校验外部修改，避免覆盖其他程序或手工编辑的内容。", systemImage: "checkmark.shield")
                     Label("备份包含分片与 media 原图；恢复与导入前会自动再做一份安全备份。", systemImage: "checkmark.shield")
                     if let notice = store.secretStorageNotice, !notice.isEmpty {
