@@ -281,6 +281,33 @@ enum ShardParsing {
         }
     }
 
+    static func parseCloudTTSModels(_ raw: Any?) -> [CloudTTSModel] {
+        JSONField.list(raw).compactMap { item in
+            guard let d = item as? [String: Any] else { return nil }
+            let name = JSONField.string(d["name"])
+            let base = JSONField.string(d["baseURL"])
+            guard !name.isEmpty, !base.isEmpty else { return nil }
+            let kind = JSONField.string(d["kind"], default: "openai").lowercased()
+            return CloudTTSModel(
+                id: JSONField.string(d["id"], default: UUID().uuidString),
+                name: name,
+                kind: ["openai", "elevenlabs", "azure"].contains(kind) ? kind : "openai",
+                baseURL: base,
+                modelName: JSONField.string(d["modelName"]),
+                voice: JSONField.string(d["voice"]),
+                notes: JSONField.string(d["notes"]),
+                importedAt: JSONField.string(d["importedAt"], default: isoNowString())
+            )
+        }
+    }
+
+    static func cloudTTSModelDict(_ m: CloudTTSModel) -> [String: Any] {
+        [
+            "id": m.id, "name": m.name, "kind": m.kind, "baseURL": m.baseURL,
+            "modelName": m.modelName, "voice": m.voice, "notes": m.notes, "importedAt": m.importedAt
+        ]
+    }
+
     static func ttsModelDict(_ m: LocalTTSModel) -> [String: Any] {
         [
             "id": m.id, "name": m.name, "kind": m.kind, "modelPath": m.modelPath, "modelName": m.modelName,

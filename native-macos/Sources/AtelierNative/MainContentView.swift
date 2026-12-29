@@ -589,7 +589,19 @@ struct MainContentView: View {
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...3)
                     .font(.callout)
-                    .disabled(store.isGeneratingImage)
+
+                Button {
+                    store.startGalleryGeneration()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: store.isGeneratingImage ? "text.badge.plus" : "sparkles")
+                        Text(store.isGeneratingImage ? "加入队列" : "生成配图")
+                    }
+                    .frame(minWidth: 84)
+                }
+                .lmButton(.primary, size: .regular)
+                .disabled(store.galleryModelChoices.isEmpty || store.currentSession == nil || store.currentSession?.isArchived == true)
+                .help(store.isGeneratingImage ? "当前有配图正在绘制，点击后将按顺序排队执行" : "调用所选模型 /images/generations 生成一张配图并保存到当前会话")
 
                 if store.isGeneratingImage {
                     Button {
@@ -604,20 +616,65 @@ struct MainContentView: View {
                     .lmButton(.secondary, size: .regular)
                     .accessibilityLabel("停止绘制")
                     .help("取消正在进行的配图请求，可稍后重新生成")
-                } else {
-                    Button {
-                        store.startGalleryGeneration()
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "sparkles")
-                            Text("生成配图")
-                        }
-                        .frame(minWidth: 84)
-                    }
-                    .lmButton(.primary, size: .regular)
-                    .disabled(store.galleryModelChoices.isEmpty || store.currentSession == nil || store.currentSession?.isArchived == true)
-                    .help("调用所选模型 /images/generations 生成一张配图并保存到当前会话")
                 }
+            }
+
+            if !store.galleryJobs.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "list.bullet.rectangle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("配图队列：\(store.galleryPendingCount) 项等待" + (store.galleryRunningJob != nil ? " · 1 项绘制中" : ""))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        Button("清理已完成") { store.clearFinishedGalleryJobs() }
+                            .buttonStyle(.plain)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(Array(store.galleryJobs.prefix(5))) { job in
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(job.status == .running ? Color.accentColor : (job.status == .failed ? Color.orange : Color.secondary.opacity(0.5)))
+                                .frame(width: 6, height: 6)
+                            Text(job.status.label)
+                                .font(.caption2)
+                                .foregroundStyle(job.status == .failed ? .orange : .secondary)
+                                .frame(width: 44, alignment: .leading)
+                            Text(job.displayPrompt)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            if let err = job.error, !err.isEmpty {
+                                Text(err)
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                            if job.status == .failed || job.status == .cancelled {
+                                Button("重试") { store.retryGalleryJob(job.id) }
+                                    .buttonStyle(.plain)
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            if job.status != .running {
+                                Button {
+                                    store.removeGalleryJob(job.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                }
+                                .buttonStyle(.plain)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                            }
+                        }
+                    }
+                }
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.03)))
             }
 
             if showGalleryStylePopover {
@@ -697,8 +754,39 @@ private struct GalleryStyleSection: View {
                     TextField("", text: $store.galleryComfyModel, prompt: Text("ckpt_name"))
                         .textFieldStyle(.roundedBorder).font(.caption).frame(width: 130)
                 }
-                TextField("", text: $store.galleryComfyWorkflow, prompt: Text("工作流 JSON（可含 {{prompt}} {{negative}} {{width}} {{height}} 占位；留空用默认 txt2img）"), axis: .vertical)
+                TextField("", text: $store.galleryComfyWorkflow, prompt: Text("工作流 JSON（可含 {{prompt}} {{negative}} {{width}} {{height}} {{reference_image}} {{lora_name}} {{lora_strength}} 占位；留空用默认 txt2img）"), axis: .vertical)
                     .textFieldStyle(.roundedBorder).font(.caption).lineLimit(1...3)
+                HStack(spacing: 8) {
+                    TextField("", text: $store.galleryComfyReferenceImagePath, prompt: Text("参考图路径（ComfyUI LoadImage，可选）"))
+                        .textFieldStyle(.roundedBorder).font(.caption)
+                    Button("选择…") {
+                        let panel = NSOpenPanel()
+                        panel.allowedContentTypes = [.image]
+                        panel.allowsMultipleSelection = false
+                        panel.canChooseDirectories = false
+                        if panel.runModal() == .OK, let url = panel.url {
+                            store.galleryComfyReferenceImagePath = url.path
+                            _ = store.persistMetaSettings()
+                        }
+                    }
+                    .font(.caption)
+                    if !store.galleryComfyReferenceImagePath.isEmpty {
+                        Button("清除") {
+                            store.galleryComfyReferenceImagePath = ""
+                            _ = store.persistMetaSettings()
+                        }
+                        .font(.caption)
+                    }
+                }
+                HStack(spacing: 8) {
+                    TextField("", text: $store.galleryComfyLoRAName, prompt: Text("LoRA 文件名（可选，如 styles/anime.safetensors）"))
+                        .textFieldStyle(.roundedBorder).font(.caption)
+                    Text(String(format: "%.2f", store.galleryComfyLoRAStrength))
+                        .font(.caption2).foregroundStyle(.secondary).frame(width: 36, alignment: .trailing)
+                    Slider(value: $store.galleryComfyLoRAStrength, in: 0...2, step: 0.05)
+                        .frame(width: 110)
+                        .help("LoRA 强度（strength_model / strength_clip）")
+                }
             } else if store.galleryProviderKind == ImageProviderKind.novelai.rawValue || store.galleryProviderKind == ImageProviderKind.gemini.rawValue || store.galleryProviderKind == ImageProviderKind.customHTTP.rawValue {
                 TextField("", text: Binding(
                     get: {
@@ -747,6 +835,11 @@ private struct GalleryStyleSection: View {
                 .strokeBorder(Color(nsColor: .separatorColor).opacity(0.35), lineWidth: 0.75)
         )
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .onChange(of: store.galleryComfyReferenceImagePath) { _, _ in _ = store.persistMetaSettings() }
+        .onChange(of: store.galleryComfyLoRAName) { _, _ in _ = store.persistMetaSettings() }
+        .onChange(of: store.galleryComfyLoRAStrength) { _, _ in _ = store.persistMetaSettings() }
+        .onChange(of: store.galleryComfyWorkflow) { _, _ in _ = store.persistMetaSettings() }
+        .onChange(of: store.galleryComfyEndpoint) { _, _ in _ = store.persistMetaSettings() }
     }
 }
 

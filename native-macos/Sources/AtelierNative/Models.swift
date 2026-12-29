@@ -401,6 +401,53 @@ struct PresetPromptItem: Identifiable, Hashable {
     var isMarker: Bool { marker || role.lowercased() == "marker" }
 }
 
+/// P2：云端 TTS 预设（OpenAI 兼容 / ElevenLabs / Azure OpenAI）。
+struct CloudTTSModel: Identifiable, Hashable {
+    let id: String
+    var name: String
+    /// openai / elevenlabs / azure
+    var kind: String
+    var baseURL: String
+    var modelName: String
+    var voice: String
+    var notes: String
+    let importedAt: String
+
+    init(
+        id: String = UUID().uuidString,
+        name: String,
+        kind: String = "openai",
+        baseURL: String,
+        modelName: String = "",
+        voice: String = "",
+        notes: String = "",
+        importedAt: String = isoNowString()
+    ) {
+        self.id = id; self.name = name; self.kind = kind; self.baseURL = baseURL
+        self.modelName = modelName; self.voice = voice; self.notes = notes; self.importedAt = importedAt
+    }
+
+    var kindLabel: String {
+        switch kind.lowercased() {
+        case "elevenlabs": return "ElevenLabs"
+        case "azure": return "Azure OpenAI"
+        case "openai": return "OpenAI 兼容"
+        default: return kind
+        }
+    }
+
+    static func preset(_ kind: String) -> CloudTTSModel {
+        switch kind.lowercased() {
+        case "elevenlabs":
+            return CloudTTSModel(name: "ElevenLabs", kind: "elevenlabs", baseURL: "https://api.elevenlabs.io", modelName: "eleven_multilingual_v2", voice: "21m00Tcm4TlvDq8ikWAM", notes: "语音 ID 可在 ElevenLabs 控制台复制")
+        case "azure":
+            return CloudTTSModel(name: "Azure OpenAI TTS", kind: "azure", baseURL: "https://your-resource.openai.azure.com", modelName: "tts-deployment", voice: "alloy", notes: "模型一栏填写 Azure 部署名，端点填写资源地址")
+        default:
+            return CloudTTSModel(name: "OpenAI TTS", kind: "openai", baseURL: "https://api.openai.com/v1", modelName: "tts-1", voice: "alloy", notes: "也适用于任何 OpenAI 兼容 /audio/speech 云端服务")
+        }
+    }
+}
+
 /// 导入到本地的 TTS 模型描述：模型文件路径或本地推理接口。
 struct LocalTTSModel: Identifiable, Hashable {
     let id: String

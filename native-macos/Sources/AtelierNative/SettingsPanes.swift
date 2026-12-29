@@ -240,7 +240,7 @@ struct ModelSettingsPane: View {
             Divider()
             Menu {
                 Section("常用云端") {
-                    ForEach(ProviderTemplate.all.filter { ["deepseek", "openai", "anthropic", "openrouter", "gemini", "azure", "vertex", "siliconflow"].contains($0.id) }) { t in
+                    ForEach(ProviderTemplate.all.filter { ["deepseek", "openai", "anthropic", "openrouter", "gemini", "azure", "vertex", "siliconflow", "groq", "xai", "mistral", "moonshot", "zai", "perplexity"].contains($0.id) }) { t in
                         Button { beginNew(template: t) } label: { Label(t.name, systemImage: t.symbol) }
                     }
                 }

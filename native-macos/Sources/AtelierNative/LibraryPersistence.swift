@@ -128,12 +128,17 @@ extension Store {
         settings["ttsSystemVoice"] = ttsSystemVoice
         settings["ttsSelectedModelId"] = ttsSelectedModelId
         settings["ttsLocalModels"] = ttsLocalModels.map { ShardParsing.ttsModelDict($0) }
+        settings["ttsCloudModels"] = ttsCloudModels.map { ShardParsing.cloudTTSModelDict($0) }
+        settings["ttsCloudSelectedModelId"] = ttsCloudSelectedModelId
         settings["ttsCharacterVoices"] = ttsCharacterVoices
         settings["fullVisibleHistory"] = fullVisibleHistory
         settings["galleryProviderKind"] = galleryProviderKind
         settings["galleryComfyEndpoint"] = galleryComfyEndpoint
         settings["galleryComfyWorkflow"] = galleryComfyWorkflow
         settings["galleryComfyModel"] = galleryComfyModel
+        settings["galleryComfyReferenceImagePath"] = galleryComfyReferenceImagePath
+        settings["galleryComfyLoRAName"] = galleryComfyLoRAName
+        settings["galleryComfyLoRAStrength"] = galleryComfyLoRAStrength
         settings["galleryImageCustomEndpoint"] = galleryImageCustomEndpoint
         settings["galleryImageCustomBody"] = galleryImageCustomBody
         settings["galleryGeminiEndpoint"] = galleryGeminiEndpoint

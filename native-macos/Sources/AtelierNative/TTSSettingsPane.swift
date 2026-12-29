@@ -10,11 +10,14 @@ struct TTSSettingsPane: View {
     @State private var systemVoices: [AVSpeechSynthesisVoice] = []
     @State private var editingTTS: LocalTTSModel? = nil
     @State private var showingNewTTS = false
+    @State private var editingCloud: CloudTTSModel? = nil
+    @State private var newCloudPreset: CloudTTSModel? = nil
 
     var body: some View {
-        SettingsPageScaffold("语音朗读", subtitle: "完全离线：可直接使用 macOS 系统语音，或导入本地 TTS 模型（Piper / GPT-SoVITS / 本地 OpenAI 兼容服务）。引擎状态、试听与模型库在同一页闭环。") {
+        SettingsPageScaffold("语音朗读", subtitle: "可选 macOS 系统语音（完全离线）、本地 TTS 模型（Piper / GPT-SoVITS / 本地 OpenAI 兼容）或云端 TTS 预设（OpenAI 兼容 / ElevenLabs / Azure OpenAI）。引擎状态、试听与模型库在同一页闭环。") {
             engineCard
             libraryCard
+            cloudPresetCard
         }
         .onAppear {
             if systemVoices.isEmpty { systemVoices = TTSEngine.systemVoices() }
@@ -40,6 +43,16 @@ struct TTSSettingsPane: View {
                 _ = store.persistMetaSettings()
             }
         }
+        .sheet(item: $editingCloud) { model in
+            CloudTTSModelEditorSheet(original: model, existingKey: store.ttsCloudAPIKey(for: model.id)) { saved, key in
+                store.updateCloudTTSModel(saved, apiKey: key)
+            }
+        }
+        .sheet(item: $newCloudPreset) { preset in
+            CloudTTSModelEditorSheet(original: nil, preset: preset, existingKey: "") { saved, key in
+                _ = store.addCloudTTSModel(saved, apiKey: key ?? "")
+            }
+        }
     }
 
     // MARK: 引擎与试听
@@ -54,10 +67,13 @@ struct TTSSettingsPane: View {
                 HStack(spacing: 10) {
                     engineOption(kind: "system", title: "本机系统语音", subtitle: "macOS 内置语音 · 无需模型", icon: "speaker.wave.2.fill")
                     engineOption(kind: "localModel", title: "本地 TTS 模型", subtitle: store.ttsLocalModels.isEmpty ? "尚未导入 · 在下方模型库导入" : "已导入 \(store.ttsLocalModels.count) 个模型", icon: "waveform.badge.mic")
+                    engineOption(kind: "cloudTTS", title: "云端 TTS 预设", subtitle: store.ttsCloudModels.isEmpty ? "尚未添加 · 在下方云端预设添加" : "已添加 \(store.ttsCloudModels.count) 个预设", icon: "cloud.fill")
                 }
 
                 if store.ttsEngineKind == "system" {
                     systemVoiceBlock
+                } else if store.ttsEngineKind == "cloudTTS" {
+                    activeCloudModelBlock
                 } else {
                     activeLocalModelBlock
                 }
@@ -207,10 +223,47 @@ struct TTSSettingsPane: View {
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color(nsColor: .textBackgroundColor).opacity(0.55)))
     }
 
+    private var activeCloudModelBlock: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if let model = store.selectedCloudTTSModel {
+                let hasKey = !store.ttsCloudAPIKey(for: model.id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                HStack(spacing: 8) {
+                    Image(systemName: model.kind == "elevenlabs" ? "waveform.and.mic" : (model.kind == "azure" ? "square.stack.3d.up.fill" : "cloud.fill"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Brand.accent)
+                    Text("当前预设：\(model.name)")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    SettingsTag(text: model.kindLabel, color: model.kind == "elevenlabs" ? .purple : (model.kind == "azure" ? .blue : .teal))
+                    SettingsTag(text: hasKey ? "Key 已配置" : "缺少 API Key", color: hasKey ? .green : .orange)
+                    Spacer(minLength: 0)
+                    Button("修改") { editingCloud = model }.lmButton(.soft, size: .mini)
+                }
+                Text("\(model.baseURL) · \(model.modelName.isEmpty ? "默认模型" : model.modelName) · 音色 \(model.voice.isEmpty ? "默认" : model.voice)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } else {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+                    Text("当前没有可用的云端 TTS 预设，请在下方「云端 TTS 预设」添加。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color(nsColor: .textBackgroundColor).opacity(0.55)))
+    }
+
     private var statusPill: some View {
-        let engineText: String = store.ttsEngineKind == "localModel"
-            ? (store.selectedLocalTTSModel.map { "本地模型 · \($0.name)" } ?? "本地模型")
-            : "本机系统语音"
+        let engineText: String = {
+            if store.ttsEngineKind == "localModel" { return store.selectedLocalTTSModel.map { "本地模型 · \($0.name)" } ?? "本地模型" }
+            if store.ttsEngineKind == "cloudTTS" { return store.selectedCloudTTSModel.map { "云端预设 · \($0.name)" } ?? "云端 TTS" }
+            return "本机系统语音"
+        }()
         return HStack(spacing: 5) {
             Circle()
                 .fill(store.isSpeaking ? Color.green : Color.secondary.opacity(0.35))
@@ -285,6 +338,104 @@ struct TTSSettingsPane: View {
                     .foregroundStyle(.tertiary)
             }
         }
+    }
+
+    // MARK: 云端 TTS 预设
+
+    private var cloudPresetCard: some View {
+        SettingsCard("云端 TTS 预设", subtitle: "通过 OpenAI 兼容 /audio/speech、ElevenLabs 或 Azure OpenAI 合成语音；文本会发送到对应云端服务。API Key 仅保存在本机 native-api-keys.json（0600），不写入 meta.json。", icon: "cloud.fill") {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 7) {
+                    Text("已添加预设")
+                        .font(.system(size: 12, weight: .semibold))
+                    SettingsTag(text: "\(store.ttsCloudModels.count) 个", color: .secondary)
+                    Spacer()
+                    Menu {
+                        Button("OpenAI TTS 预设（tts-1 / alloy）") { newCloudPreset = CloudTTSModel.preset("openai") }
+                        Button("ElevenLabs 预设（eleven_multilingual_v2）") { newCloudPreset = CloudTTSModel.preset("elevenlabs") }
+                        Button("Azure OpenAI 预设") { newCloudPreset = CloudTTSModel.preset("azure") }
+                        Divider()
+                        Button("自定义 OpenAI 兼容预设") {
+                            newCloudPreset = CloudTTSModel(name: "自定义云端 TTS", kind: "openai", baseURL: "", modelName: "tts-1", voice: "alloy")
+                        }
+                    } label: {
+                        Label("添加云端预设…", systemImage: "plus")
+                    }
+                    .lmButton(.secondary, size: .small)
+                }
+
+                if store.ttsCloudModels.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("还没有添加云端 TTS 预设；当前可使用本机系统语音或本地模型。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Text("预设仅保存端点、模型与音色；API Key 在添加/编辑预设时填写。选择预设后会自动切换为当前朗读引擎。")
+                            .font(.caption2).foregroundStyle(.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor).opacity(0.55)))
+                } else {
+                    VStack(spacing: 5) {
+                        ForEach(store.ttsCloudModels) { model in
+                            cloudModelRow(model)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func cloudModelRow(_ model: CloudTTSModel) -> some View {
+        let isActive = store.ttsEngineKind == "cloudTTS" && store.ttsCloudSelectedModelId == model.id
+        let hasKey = !store.ttsCloudAPIKey(for: model.id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let detail = "\(model.baseURL) · \(model.modelName.isEmpty ? "默认模型" : model.modelName) · 音色 \(model.voice.isEmpty ? "默认" : model.voice)"
+        return HStack(spacing: 9) {
+            Button {
+                store.selectCloudTTSModel(model.id)
+            } label: {
+                Image(systemName: isActive ? "largecircle.fill.circle" : "circle")
+                    .font(.system(size: 13))
+                    .foregroundStyle(isActive ? Brand.accent : .secondary)
+            }
+            .buttonStyle(.plain)
+            .help("设为当前朗读预设")
+
+            ZStack {
+                RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Brand.accent.opacity(0.11))
+                Image(systemName: model.kind == "elevenlabs" ? "waveform.and.mic" : (model.kind == "azure" ? "square.stack.3d.up.fill" : "cloud.fill"))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Brand.accent)
+            }
+            .frame(width: 28, height: 28)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(model.name)
+                        .font(.system(size: 12.5, weight: isActive ? .semibold : .medium))
+                        .lineLimit(1)
+                    SettingsTag(text: model.kindLabel, color: model.kind == "elevenlabs" ? .purple : (model.kind == "azure" ? .blue : .teal))
+                    if isActive { SettingsTag(text: "当前引擎", color: Brand.accent) }
+                    SettingsTag(text: hasKey ? "Key 已配置" : "缺少 API Key", color: hasKey ? .green : .orange)
+                    Spacer(minLength: 0)
+                }
+                Text(detail)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Button("修改") { editingCloud = model }
+                .lmButton(.soft, size: .mini)
+            Button("删除") {
+                store.removeCloudTTSModel(model.id)
+            }
+            .lmButton(.ghost, size: .mini)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(isActive ? Brand.accent.opacity(0.10) : Color(nsColor: .textBackgroundColor).opacity(0.62)))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(isActive ? Brand.accent.opacity(0.38) : Color.primary.opacity(0.06), lineWidth: 1))
     }
 
     private func ttsModelRow(_ model: LocalTTSModel) -> some View {
@@ -532,6 +683,173 @@ struct LocalTTSModelEditorSheet: View {
             importedAt: original?.importedAt ?? isoNowString()
         )
         onSave(model)
+        dismiss()
+    }
+}
+
+
+// MARK: - 云端 TTS 预设编辑 / 添加
+
+struct CloudTTSModelEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let original: CloudTTSModel?
+    var preset: CloudTTSModel? = nil
+    let existingKey: String
+    let onSave: (CloudTTSModel, String?) -> Void
+
+    @State private var name = ""
+    @State private var kind = "openai"
+    @State private var baseURL = ""
+    @State private var modelName = ""
+    @State private var voice = ""
+    @State private var notes = ""
+    @State private var apiKey = ""
+    @State private var didLoad = false
+
+    private var isNew: Bool { original == nil }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isNew ? "添加云端 TTS 预设" : "编辑云端 TTS 预设")
+                        .font(.system(size: 16, weight: .semibold))
+                    Text("文本会发送到所选云端服务合成语音；API Key 只保存在本机数据目录，不写入设置 JSON。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("关闭") { dismiss() }.lmButton(.ghost, size: .small)
+            }
+            .padding(18)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    SettingsCard("预设信息", icon: "cloud.fill") {
+                        VStack(alignment: .leading, spacing: 9) {
+                            HStack(spacing: 10) {
+                                field("显示名称") {
+                                    TextField("", text: $name, prompt: Text("如：OpenAI TTS / ElevenLabs 旁白")).textFieldStyle(.plain).settingsFieldBackground()
+                                }
+                                field("服务类型") {
+                                    Picker("", selection: $kind) {
+                                        Text("OpenAI 兼容 /audio/speech").tag("openai")
+                                        Text("ElevenLabs").tag("elevenlabs")
+                                        Text("Azure OpenAI").tag("azure")
+                                    }.labelsHidden().frame(width: 230)
+                                    .onChange(of: kind) { oldKind, newKind in applyPresetDefaults(newKind, previous: oldKind) }
+                                }
+                            }
+                            field("备注") {
+                                TextField("", text: $notes, prompt: Text("可选：音色说明、套餐限制等")).textFieldStyle(.plain).settingsFieldBackground()
+                            }
+                        }
+                    }
+                    SettingsCard("端点与音色", icon: "link") {
+                        VStack(alignment: .leading, spacing: 9) {
+                            field(kind == "azure" ? "资源端点（如 https://xxx.openai.azure.com）" : (kind == "elevenlabs" ? "API 地址（默认 https://api.elevenlabs.io）" : "API 地址（如 https://api.openai.com/v1）")) {
+                                TextField("", text: $baseURL, prompt: Text(basePrompt)).textFieldStyle(.plain).settingsFieldBackground()
+                            }
+                            HStack(spacing: 10) {
+                                field(kind == "azure" ? "部署名（deployment）" : "模型（model）") {
+                                    TextField("", text: $modelName, prompt: Text(modelPrompt)).textFieldStyle(.plain).settingsFieldBackground()
+                                }
+                                field(kind == "elevenlabs" ? "语音 ID（voice）" : "音色（voice）") {
+                                    TextField("", text: $voice, prompt: Text(voicePrompt)).textFieldStyle(.plain).settingsFieldBackground()
+                                }
+                            }
+                            field("API Key（留空则不修改/不校验，当前状态：\(existingKey.isEmpty ? "未配置" : "已配置")）") {
+                                SecureField("", text: $apiKey, prompt: Text(existingKey.isEmpty ? "粘贴 API Key" : "已保存，留空保持不变")).textFieldStyle(.plain).settingsFieldBackground()
+                            }
+                        }
+                    }
+                    SettingsNotice(text: hintNotice)
+                }
+                .padding(18)
+            }
+            Divider()
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }.lmButton(.secondary, size: .small)
+                Button(isNew ? "添加" : "保存") { save() }.lmButton(.primary, size: .small)
+                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || baseURL.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 11)
+        }
+        .frame(width: 680, height: 570)
+        .onAppear {
+            guard !didLoad else { return }
+            didLoad = true
+            if let m = original {
+                name = m.name; kind = m.kind; baseURL = m.baseURL; modelName = m.modelName
+                voice = m.voice; notes = m.notes
+            } else if let p = preset {
+                name = p.name; kind = p.kind; baseURL = p.baseURL; modelName = p.modelName
+                voice = p.voice; notes = p.notes
+            }
+        }
+    }
+
+    private var basePrompt: String {
+        switch kind {
+        case "elevenlabs": return "https://api.elevenlabs.io"
+        case "azure": return "https://your-resource.openai.azure.com"
+        default: return "https://api.openai.com/v1"
+        }
+    }
+    private var modelPrompt: String {
+        switch kind {
+        case "elevenlabs": return "eleven_multilingual_v2"
+        case "azure": return "tts-deployment（部署名）"
+        default: return "tts-1"
+        }
+    }
+    private var voicePrompt: String {
+        switch kind {
+        case "elevenlabs": return "语音 ID（如 21m00Tcm4TlvDq8ikWAM）"
+        default: return "alloy / nova / shimmer…"
+        }
+    }
+    private var hintNotice: String {
+        switch kind {
+        case "elevenlabs": return "调用 POST {API}/v1/text-to-speech/{voice}?output_format=mp3_44100_128，使用 xi-api-key 请求头，返回 mp3 音频。"
+        case "azure": return "调用 POST {资源端点}/openai/deployments/{部署名}/audio/speech?api-version=2024-10-21，使用 api-key 请求头。"
+        default: return "调用 POST {API}/audio/speech（Base 已含 /v1 时自动补 /audio/speech），使用 Bearer API Key，支持任何兼容 OpenAI TTS 的云端服务。"
+        }
+    }
+
+    private func applyPresetDefaults(_ newKind: String, previous oldKind: String) {
+        let p = CloudTTSModel.preset(newKind)
+        let old = CloudTTSModel.preset(oldKind)
+        if baseURL.trimmingCharacters(in: .whitespaces).isEmpty || old.baseURL == baseURL { baseURL = p.baseURL }
+        if name.trimmingCharacters(in: .whitespaces).isEmpty || old.name == name { name = p.name }
+        if modelName.trimmingCharacters(in: .whitespaces).isEmpty || old.modelName == modelName { modelName = p.modelName }
+        if voice.trimmingCharacters(in: .whitespaces).isEmpty || old.voice == voice { voice = p.voice }
+        if notes.isEmpty || old.notes == notes { notes = p.notes }
+    }
+
+    @ViewBuilder
+    private func field<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            content()
+        }
+    }
+
+    private func save() {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let saved = CloudTTSModel(
+            id: original?.id ?? UUID().uuidString,
+            name: trimmed.isEmpty ? "云端 TTS 预设" : trimmed,
+            kind: kind,
+            baseURL: baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            modelName: modelName.trimmingCharacters(in: .whitespacesAndNewlines),
+            voice: voice.trimmingCharacters(in: .whitespacesAndNewlines),
+            notes: notes.trimmingCharacters(in: .whitespacesAndNewlines),
+            importedAt: original?.importedAt ?? isoNowString()
+        )
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        onSave(saved, trimmedKey.isEmpty ? nil : trimmedKey)
         dismiss()
     }
 }

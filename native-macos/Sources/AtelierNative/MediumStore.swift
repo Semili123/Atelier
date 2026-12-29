@@ -169,8 +169,9 @@ extension Store {
     }
 
     /// 用当前支持视觉的 OpenAI 兼容模型为配图生成 caption（B7）。
-    func captionImage(messageId: String) async {
-        guard !isCaptioningImage, let session = currentSession else { return }
+    func captionImage(messageId: String, overrideSessionKey: String? = nil) async {
+        let activeSession = overrideSessionKey.flatMap { k in sessions.first(where: { $0.key == k }) } ?? currentSession
+        guard !isCaptioningImage, let session = activeSession else { return }
         guard let msg = session.messages.first(where: { $0.id == messageId }), let firstURL = msg.imageURLs.first else {
             captionNotice = "找不到可描述的配图。"
             return
@@ -205,7 +206,7 @@ extension Store {
         req.httpBody = try? JSONSerialization.data(withJSONObject: built.body)
         isCaptioningImage = true
         captionNotice = "正在为配图生成画面描述…"
-        let sessionKey = session.key
+        let targetSessionKey = session.key
         defer { isCaptioningImage = false }
         do {
             let (respData, response) = try await URLSession.shared.data(for: req)
@@ -220,13 +221,13 @@ extension Store {
             }
             let cleaned = TranslateCaptionEngine.cleanCaption(raw)
             guard !cleaned.isEmpty else { captionNotice = "模型没有返回画面描述。"; return }
-            if let idx = sessions.firstIndex(where: { $0.key == sessionKey }),
+            if let idx = sessions.firstIndex(where: { $0.key == targetSessionKey }),
                let mi = sessions[idx].messages.firstIndex(where: { $0.id == messageId }) {
                 var meta = sessions[idx].messages[mi].imageMeta ?? MessageImageMeta(prompt: "", model: activeModel, size: "", negativePrompt: "", caption: cleaned)
                 meta.caption = cleaned
                 sessions[idx].messages[mi].imageMeta = meta
                 sessions[idx].messages[mi].content = "🎨 \(cleaned)"
-                _ = persistSession(key: sessionKey)
+                _ = persistSession(key: targetSessionKey)
             }
             captionNotice = "画面描述已写入配图：\(cleaned.prefix(30))…"
         } catch {
@@ -241,6 +242,86 @@ extension Store {
             return
         }
         Task { [weak self] in await self?.captionImage(messageId: target.id) }
+    }
+
+    // MARK: - P2 配图任务队列
+
+    var galleryPendingCount: Int { galleryJobs.filter { $0.status == .pending }.count }
+    var galleryRunningJob: GalleryJob? { galleryJobs.first(where: { $0.status == .running }) }
+
+    @discardableResult
+    func enqueueGalleryJob(
+        prompt: String,
+        sessionKey: String,
+        auto: Bool = false,
+        anchorMessageId: String? = nil,
+        reusePrompt: String? = nil,
+        replaceMessageId: String? = nil
+    ) -> GalleryJob {
+        let job = GalleryJob(
+            prompt: prompt, sessionKey: sessionKey, auto: auto,
+            anchorMessageId: anchorMessageId, reusePrompt: reusePrompt, replaceMessageId: replaceMessageId,
+            status: .pending
+        )
+        galleryJobs.insert(job, at: 0)
+        // 防止队列无限增长：仅保留最近 30 条记录
+        while galleryJobs.count > 30 {
+            if let drop = galleryJobs.lastIndex(where: { $0.status != .pending && $0.status != .running }) {
+                galleryJobs.remove(at: drop)
+            } else { break }
+        }
+        return job
+    }
+
+    func runGalleryJob(_ job: GalleryJob) {
+        if let idx = galleryJobs.firstIndex(where: { $0.id == job.id }) {
+            galleryJobs[idx].status = .running
+            galleryJobs[idx].error = nil
+        }
+        galleryTask = Task { [weak self] in
+            guard let self else { return }
+            let ok = await self.generateGalleryImage(
+                auto: job.auto,
+                anchorMessageId: job.anchorMessageId,
+                reusePrompt: job.reusePrompt,
+                replaceMessageId: job.replaceMessageId,
+                sessionKey: job.sessionKey,
+                customPrompt: job.prompt
+            )
+            let cancelled = Task.isCancelled
+            self.galleryTask = nil
+            if let idx = self.galleryJobs.firstIndex(where: { $0.id == job.id }) {
+                self.galleryJobs[idx].status = cancelled ? .cancelled : (ok ? .succeeded : .failed)
+                self.galleryJobs[idx].error = ok ? nil : (self.galleryError ?? (cancelled ? "已取消" : "生成失败"))
+            }
+            self.startNextGalleryJobIfNeeded()
+        }
+    }
+
+    func startNextGalleryJobIfNeeded() {
+        guard galleryTask == nil, !isGeneratingImage else { return }
+        guard let idx = galleryJobs.lastIndex(where: { $0.status == .pending }) else { return }
+        var next = galleryJobs[idx]
+        next.status = .running
+        galleryJobs[idx] = next
+        runGalleryJob(next)
+    }
+
+    func retryGalleryJob(_ id: String) {
+        guard let idx = galleryJobs.firstIndex(where: { $0.id == id }) else { return }
+        guard galleryJobs[idx].status == .failed || galleryJobs[idx].status == .cancelled else { return }
+        galleryJobs[idx].status = .pending
+        galleryJobs[idx].error = nil
+        startNextGalleryJobIfNeeded()
+    }
+
+    func removeGalleryJob(_ id: String) {
+        guard let idx = galleryJobs.firstIndex(where: { $0.id == id }), galleryJobs[idx].status != .running else { return }
+        galleryJobs.remove(at: idx)
+    }
+
+    func clearFinishedGalleryJobs() {
+        galleryJobs.removeAll { $0.status == .succeeded || $0.status == .failed || $0.status == .cancelled }
     }
 
     // MARK: - B11 会话书签 / 临时聊天 / 资源库

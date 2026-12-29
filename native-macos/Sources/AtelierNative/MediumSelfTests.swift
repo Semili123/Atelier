@@ -610,5 +610,161 @@ enum MediumSelfTests {
         check(outJailForbid.contains("PRESET_JAIL") && !outJailForbid.contains("CARD_JAIL")
               && outJailNormal.contains("CARD_JAIL") && !outJailNormal.contains("PRESET_JAIL"),
               "R11 预设 jailbreak forbid_overrides：禁止覆盖时预设后置生效；否则角色卡 post_history_instructions 优先")
+
+        // 12. P0 Anthropic 默认 URL 与模型发现 URL 归一
+        let aMsg = (try? ChatEngine.anthropicMessagesURL(base: "https://api.anthropic.com"))?.absoluteString ?? ""
+        let aMsgV1 = (try? ChatEngine.anthropicMessagesURL(base: "https://api.anthropic.com/v1/"))?.absoluteString ?? ""
+        let aMsgFull = (try? ChatEngine.anthropicMessagesURL(base: "https://api.anthropic.com/v1/messages"))?.absoluteString ?? ""
+        let aModels = (try? ChatEngine.anthropicModelsURL(base: "https://api.anthropic.com"))?.absoluteString ?? ""
+        let aModelsProxy = (try? ChatEngine.anthropicModelsURL(base: "https://proxy.example.com/anthropic/v1"))?.absoluteString ?? ""
+        let oaProv = ProviderConfig(id: "oa", name: "OA", protocolName: "openai", baseURL: "https://api.example.com/v1/chat/completions", models: [])
+        let oaModels = (try? ChatEngine.modelsListURL(provider: oaProv))?.absoluteString ?? ""
+        let ollamaProv = ProviderConfig(id: "ol", name: "OL", protocolName: "ollama", baseURL: "http://127.0.0.1:11434/v1", models: [])
+        let ollamaModels = (try? ChatEngine.modelsListURL(provider: ollamaProv))?.absoluteString ?? ""
+        check(aMsg == "https://api.anthropic.com/v1/messages" && aMsgV1 == "https://api.anthropic.com/v1/messages" && aMsgFull == "https://api.anthropic.com/v1/messages"
+              && aModels == "https://api.anthropic.com/v1/models" && aModelsProxy == "https://proxy.example.com/anthropic/v1/models"
+              && oaModels == "https://api.example.com/v1/models" && ollamaModels == "http://127.0.0.1:11434/api/tags",
+              "P0/P1 URL：Anthropic 默认补 /v1 且不重复；/chat/completions 后缀剥离；Ollama /v1 归一")
+
+        // 13. P1 渠道模板扩充
+        let newTemplateIds = ["groq", "xai", "mistral", "moonshot", "perplexity"]
+        let templatesOK = newTemplateIds.allSatisfy { id in
+            ProviderTemplate.all.first(where: { $0.id == id }).map { $0.protocolName == "openai" && !$0.baseURL.isEmpty } ?? false
+        } && ProviderTemplate.all.first(where: { $0.id == "zai" })?.protocolName == "openai"
+        check(templatesOK, "P1 渠道模板：Groq/xAI/Mistral/Moonshot/Z.AI/Perplexity 已加入且走 OpenAI 兼容协议")
+
+        // 14. P1 群聊续写 / 增强提示词 / legacy 候选不再拦截 + extraInstruction 注入群聊提示词
+        withIsolatedStore { s in
+            let c1 = makeCard(id: "gc1", name: "群甲")
+            let c2 = makeCard(id: "gc2", name: "群乙")
+            _ = s.saveCharacterCard(c1); _ = s.saveCharacterCard(c2)
+            guard let g = s.createGroup(name: "续写测试群", memberIds: ["gc1", "gc2"]), let key = s.currentSession?.key else {
+                check(false, "P1 群聊续写：测试群创建失败"); return
+            }
+            s.mutateSession(key: key) { sess in
+                sess.messages = [msg("gu1", "user", "开场"), ChatMessage(id: "ga1", role: "assistant", content: "群甲说到一半", createdAt: isoNowString(), speakerName: "群甲")]
+            }
+            if let sess = s.currentSession, let speaker = s.characters.first(where: { $0.id == "gc1" }) {
+                let built = s.buildGroupPrompt(group: g, session: sess, speaker: speaker, history: sess.messages, extraInstruction: "续写方向：更克制")
+                let joinedText = built.messages.map { $0.content }.joined(separator: "\n")
+                check(joinedText.contains("续写方向：更克制"), "P1 群聊 buildGroupPrompt：extraInstruction 已传入群聊提示词")
+            } else { check(false, "P1 群聊续写：无法读取会话或成员") }
+            s.continueLastMessage(extraInstruction: "接着写")
+            check(!(s.statusBanner ?? "").contains("暂不支持续写"), "P1 群聊续写：continueLastMessage 不再返回群聊拦截提示")
+            s.draftText = "想继续推进剧情"
+            s.enhanceDraftPrompt()
+            check(!(s.statusBanner ?? "").contains("暂不支持增强提示词"), "P1 群聊增强提示词：enhanceDraftPrompt 不再返回群聊拦截提示")
+        }
+
+        // 15. P2 ComfyUI 参考图 / LoRA 工作流增强 & 上传请求
+        let comfyWorkflow: [String: Any] = [
+            "4": ["class_type": "CheckpointLoaderSimple", "inputs": ["ckpt_name": "base.safetensors"]],
+            "3": ["class_type": "KSampler", "inputs": ["model": ["4", 0], "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["5", 0], "seed": 1, "steps": 20]],
+            "6": ["class_type": "CLIPTextEncode", "inputs": ["text": "{{prompt}}", "clip": ["4", 1]]],
+            "7": ["class_type": "CLIPTextEncode", "inputs": ["text": "{{negative}}", "clip": ["4", 1]]],
+            "5": ["class_type": "EmptyLatentImage", "inputs": ["width": 512, "height": 512]],
+            "10": ["class_type": "LoadImage", "inputs": ["image": "old.png"]]
+        ]
+        let enhanced = ImageProviderEngine.applyComfyEnhancements(comfyWorkflow, loraName: "styles/anime.safetensors", loraStrength: 0.8, referenceImage: "refs/r.png")
+        let loraNode = enhanced["11"] as? [String: Any]
+        let loraInputs = loraNode?["inputs"] as? [String: Any]
+        let samplerInputs = (enhanced["3"] as? [String: Any])?["inputs"] as? [String: Any]
+        let textInputs = (enhanced["6"] as? [String: Any])?["inputs"] as? [String: Any]
+        let imgInputs = (enhanced["10"] as? [String: Any])?["inputs"] as? [String: Any]
+        let samplerModel = samplerInputs?["model"] as? [Any]
+        let textClip = textInputs?["clip"] as? [Any]
+        check(loraNode?["class_type"] as? String == "LoraLoader" && loraInputs?["lora_name"] as? String == "styles/anime.safetensors"
+              && (loraInputs?["strength_model"] as? Double ?? 0) == 0.8
+              && samplerModel?.first as? String == "11" && (samplerModel?.last as? Int ?? -1) == 0
+              && textClip?.first as? String == "11" && (textClip?.last as? Int ?? -1) == 1
+              && imgInputs?["image"] as? String == "refs/r.png",
+              "P2 ComfyUI：自动插入 LoraLoader 并改线，LoadImage 写入参考图名")
+        let existingLoraWF: [String: Any] = [
+            "4": ["class_type": "LoraLoader", "inputs": ["lora_name": "old.safetensors", "strength_model": 1.0, "strength_clip": 1.0, "model": ["1", 0], "clip": ["1", 1]]]
+        ]
+        let updatedLora = ImageProviderEngine.applyComfyEnhancements(existingLoraWF, loraName: "new.safetensors", loraStrength: 0.35, referenceImage: "")
+        let updatedInputs = (updatedLora["4"] as? [String: Any])?["inputs"] as? [String: Any]
+        check(updatedInputs?["lora_name"] as? String == "new.safetensors" && (updatedInputs?["strength_model"] as? Double ?? 0) == 0.35,
+              "P2 ComfyUI：已有 LoraLoader 节点直接更新参数而不重复插入")
+        let wfData = try? JSONSerialization.data(withJSONObject: comfyWorkflow)
+        let cfgComfy = ImageProviderConfig(kind: .comfyui, endpoint: "http://127.0.0.1:8188/prompt", workflowJSON: wfData.flatMap { String(data: $0, encoding: .utf8) } ?? "", referenceImageName: "refs/r.png", loraName: "styles/anime.safetensors", loraStrength: 0.8)
+        let comfyReq = try? ImageProviderEngine.buildRequest(cfgComfy, prompt: "猫", negative: "低清")
+        let reqObj = comfyReq?.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let reqPrompt = reqObj?["prompt"] as? [String: Any]
+        check(comfyReq?.url?.absoluteString == "http://127.0.0.1:8188/prompt" && reqPrompt?["11"] != nil,
+              "P2 ComfyUI：buildRequest 将参考图与 LoRA 增强后的工作流写入 prompt 请求体")
+        let noLoadWF: [String: Any] = ["4": ["class_type": "CheckpointLoaderSimple", "inputs": ["ckpt_name": "base.safetensors"]]]
+        let noLoadData = try? JSONSerialization.data(withJSONObject: noLoadWF)
+        let cfgBadRef = ImageProviderConfig(kind: .comfyui, endpoint: "http://127.0.0.1:8188", workflowJSON: noLoadData.flatMap { String(data: $0, encoding: .utf8) } ?? "", referenceImageName: "refs/r.png")
+        var badRefThrown = false
+        do {
+            _ = try ImageProviderEngine.buildRequest(cfgBadRef, prompt: "x", negative: "")
+            badRefThrown = false
+        } catch GalleryEngineError.invalidInput {
+            badRefThrown = true
+        } catch {
+            badRefThrown = false
+        }
+        check(badRefThrown, "P2 ComfyUI：工作流没有 LoadImage 也没有 {{reference_image}} 占位时拒绝注入参考图并给出提示")
+        let uploadReq = ImageProviderEngine.buildComfyUploadRequest(baseURL: "http://127.0.0.1:8188", imageData: Data("PNGDATA".utf8), filename: "ref.png", mime: "image/png", boundary: "BOUND123")
+        let uploadText = uploadReq?.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        let uploadJSON = (try? JSONSerialization.jsonObject(with: Data(#"{"name":"ref.png","subfolder":"atelier"}"#.utf8)) as? [String: Any])
+        let parsedUpload = ImageProviderEngine.parseComfyUploadName(try! JSONSerialization.data(withJSONObject: uploadJSON ?? [:]))
+        check(uploadReq?.url?.absoluteString == "http://127.0.0.1:8188/upload/image" && uploadReq?.httpMethod == "POST"
+              && ((uploadReq?.value(forHTTPHeaderField: "Content-Type") ?? "").contains("multipart/form-data; boundary=BOUND123"))
+              && uploadText.contains("name=\"image\"; filename=\"ref.png\"") && parsedUpload == "atelier/ref.png",
+              "P2 ComfyUI：参考图 multipart 上传请求构造与 subfolder 文件名解析正确")
+
+        // 16. P2 配图任务队列与 ComfyUI 设置持久化
+        withIsolatedStore { s in
+            _ = s.saveCharacterCard(makeCard(id: "q1", name: "队列角色"))
+            guard let key = s.createNewSession(for: "q1", title: "队列会话") else { check(false, "P2 配图队列：会话创建失败"); return }
+            let j1 = s.enqueueGalleryJob(prompt: "第一张", sessionKey: key)
+            let j2 = s.enqueueGalleryJob(prompt: "第二张", sessionKey: key)
+            let enqueueOK = s.galleryJobs.count == 2 && s.galleryPendingCount == 2 && s.galleryJobs.first?.id == j2.id
+            s.removeGalleryJob(j1.id)
+            let removeOK = s.galleryJobs.count == 1 && s.galleryJobs.first?.id == j2.id
+            if let i = s.galleryJobs.firstIndex(where: { $0.id == j2.id }) { s.galleryJobs[i].status = .failed }
+            s.clearFinishedGalleryJobs()
+            s.galleryComfyReferenceImagePath = "/tmp/ref.png"
+            s.galleryComfyLoRAName = "anime.safetensors"
+            s.galleryComfyLoRAStrength = 0.75
+            s.persistMetaSettings()
+            let reloaded = Store()
+            check(enqueueOK && removeOK && s.galleryJobs.isEmpty
+                  && reloaded.galleryComfyReferenceImagePath == "/tmp/ref.png" && reloaded.galleryComfyLoRAName == "anime.safetensors" && abs(reloaded.galleryComfyLoRAStrength - 0.75) < 0.001,
+                  "P2 配图队列：入队/待办计数/移除/清理已完成正常；ComfyUI 参考图与 LoRA 设置持久化往返正确")
+        }
+
+        // 17. P2 云端 TTS 预设（请求构造 + Key 文件隔离 + 持久化归一）
+        let openaiTTS = CloudTTSModel.preset("openai")
+        let oaTTSReq = try? TTSEngine.buildCloudTTSRequest(model: openaiTTS, apiKey: "sk-tts", speed: 1.25, text: "你好")
+        let oaTTSBody = oaTTSReq?.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let elevenTTS = CloudTTSModel.preset("elevenlabs")
+        let elTTSReq = try? TTSEngine.buildCloudTTSRequest(model: elevenTTS, apiKey: "el-key", speed: 1.0, text: "你好")
+        let elTTSBody = elTTSReq?.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let azureTTS = CloudTTSModel.preset("azure")
+        let azTTSReq = try? TTSEngine.buildCloudTTSRequest(model: azureTTS, apiKey: "az-key", speed: 1.0, text: "你好")
+        check(oaTTSReq?.url?.absoluteString == "https://api.openai.com/v1/audio/speech" && oaTTSReq?.value(forHTTPHeaderField: "Authorization") == "Bearer sk-tts"
+              && oaTTSBody?["model"] as? String == "tts-1" && oaTTSBody?["voice"] as? String == "alloy" && oaTTSBody?["response_format"] as? String == "mp3"
+              && elTTSReq?.url?.absoluteString.hasPrefix("https://api.elevenlabs.io/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM?output_format=mp3_44100_128") == true
+              && elTTSReq?.value(forHTTPHeaderField: "xi-api-key") == "el-key" && elTTSBody?["model_id"] as? String == "eleven_multilingual_v2"
+              && azTTSReq?.url?.absoluteString == "https://your-resource.openai.azure.com/openai/deployments/tts-deployment/audio/speech?api-version=2024-10-21"
+              && azTTSReq?.value(forHTTPHeaderField: "api-key") == "az-key",
+              "P2 云端 TTS：OpenAI / ElevenLabs / Azure 三类请求 URL、鉴权头与请求体构造正确")
+        withIsolatedStore { s in
+            let saved = s.addCloudTTSModel(CloudTTSModel.preset("openai"), apiKey: "sk-cloud-secret")
+            s.persistMetaSettings()
+            let metaRaw = (try? String(contentsOf: s.dataDirectory.appendingPathComponent("shards/meta.json"), encoding: .utf8)) ?? ""
+            let keyStored = s.ttsCloudAPIKey(for: saved.id) == "sk-cloud-secret"
+            let keyNotInMeta = !metaRaw.contains("sk-cloud-secret")
+            let parsed = ShardParsing.parseCloudTTSModels([ShardParsing.cloudTTSModelDict(saved)]).first
+            let reloaded = Store()
+            let reloadOK = reloaded.ttsEngineKind == "cloudTTS" && reloaded.ttsCloudModels.count == 1 && reloaded.ttsCloudSelectedModelId == saved.id
+            s.removeCloudTTSModel(saved.id)
+            check(keyStored && keyNotInMeta && parsed?.name == saved.name && reloadOK
+                  && s.ttsCloudModels.isEmpty && s.ttsEngineKind == "system" && s.ttsCloudAPIKey(for: saved.id).isEmpty,
+                  "P2 云端 TTS 预设：API Key 仅存 native-api-keys.json、meta.json 不泄露，持久化/重载归一与删除清理正确")
+        }
     }
 }

@@ -115,7 +115,35 @@ extension Store {
         beginGeneration(sessionKey: session.key, target: .regenerate(messageIndex: assistantIndex), prompt: built, provider: provider, model: model, apiKey: key)
     }
 
-    func buildGroupPrompt(group: GroupInfo, session: SessionItem, speaker: CharacterCard, history: [ChatMessage]) -> PromptBuilder.Result {
+    /// 群聊续写：接续最后一条群成员回复（与单聊 continueLastMessage 对齐）。
+    func continueLastGroup(extraInstruction: String = "") {
+        guard !isGenerating, let session = currentSession, !session.isArchived, let group = currentGroup else { return }
+        guard let assistantIndex = session.messages.lastIndex(where: { $0.role == "assistant" && !$0.excludeFromContext }) else {
+            statusBanner = "还没有角色回复可以续写。"
+            return
+        }
+        let members = groupMembers(group)
+        guard !members.isEmpty else { statusBanner = "群聊没有可用成员。"; return }
+        guard let (provider, model, key) = validateProviderAndKey() else { return }
+        let lastName = session.messages[assistantIndex].speakerName
+        let speaker = members.first(where: { $0.name == lastName }) ?? members.first(where: { $0.id == group.currentSpeakerId }) ?? members[0]
+        captureAutoCheckpoint("群聊续写前")
+        let combinedExtra = consumePendingSystemInstruction(extraInstruction)
+        // 与单聊一致：历史截止到被续写的 assistant 消息，保证模型自然接着写。
+        let history = Array(session.messages.prefix(through: assistantIndex))
+        let built = buildGroupPrompt(group: group, session: session, speaker: speaker, history: history, extraInstruction: combinedExtra)
+        promptDiagnostics = built.diagnostics
+        pendingSpeakerName = speaker.name
+        clearCandidateReplies()
+        beginGeneration(
+            sessionKey: session.key,
+            target: .continueLast(messageIndex: assistantIndex),
+            prompt: built,
+            provider: provider, model: model, apiKey: key
+        )
+    }
+
+    func buildGroupPrompt(group: GroupInfo, session: SessionItem, speaker: CharacterCard, history: [ChatMessage], extraInstruction: String = "") -> PromptBuilder.Result {
         let members = groupMembers(group)
         var lines: [String] = []
         for m in members {
@@ -152,7 +180,7 @@ extension Store {
         return PromptEngine.assemble(PromptEngine.Input(
             card: syntheticCard, preset: groupPreset,
             userName: persona?.name ?? personaName, userDescription: persona?.description ?? "",
-            history: history, contextLength: contextLength, extraInstruction: "",
+            history: history, contextLength: contextLength, extraInstruction: extraInstruction,
             worldBooks: worldBooks, sessionWorldBookIds: session.contextBinding?.worldBookIds ?? [],
             memorySummary: session.memorySummary, memoryBook: session.memoryBook,
             ragDocuments: ragEnabled ? ragDocuments : [],

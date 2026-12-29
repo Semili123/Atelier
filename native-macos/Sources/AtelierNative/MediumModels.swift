@@ -451,6 +451,60 @@ struct ImageProviderConfig: Equatable {
     var negativePrompt: String = ""
     var size: String = "1024x1024"
     var quality: String = ""
+    // P2：ComfyUI 参考图与 LoRA
+    var referenceImageData: Data? = nil
+    var referenceImageFilename: String = "reference.png"
+    var referenceImageName: String = ""
+    var loraName: String = ""
+    var loraStrength: Double = 1.0
+}
+
+/// P2：配图任务队列条目（内存队列，按顺序执行，避免并发请求互相覆盖）。
+struct GalleryJob: Identifiable, Equatable {
+    enum Status: String {
+        case pending, running, succeeded, failed, cancelled
+        var label: String {
+            switch self {
+            case .pending: return "排队中"
+            case .running: return "绘制中"
+            case .succeeded: return "已完成"
+            case .failed: return "失败"
+            case .cancelled: return "已取消"
+            }
+        }
+    }
+    let id: String
+    var prompt: String
+    let sessionKey: String
+    var auto: Bool
+    var anchorMessageId: String?
+    var reusePrompt: String?
+    var replaceMessageId: String?
+    var status: Status
+    var error: String?
+    var createdAt: String
+
+    init(
+        id: String = "gjob-\(UUID().uuidString.lowercased())",
+        prompt: String,
+        sessionKey: String,
+        auto: Bool = false,
+        anchorMessageId: String? = nil,
+        reusePrompt: String? = nil,
+        replaceMessageId: String? = nil,
+        status: Status = .pending,
+        error: String? = nil,
+        createdAt: String = isoNowString()
+    ) {
+        self.id = id; self.prompt = prompt; self.sessionKey = sessionKey; self.auto = auto
+        self.anchorMessageId = anchorMessageId; self.reusePrompt = reusePrompt; self.replaceMessageId = replaceMessageId
+        self.status = status; self.error = error; self.createdAt = createdAt
+    }
+
+    var displayPrompt: String {
+        let t = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? "自动规划剧情画面" : String(t.prefix(36))
+    }
 }
 
 enum ImageProviderEngine {
@@ -497,8 +551,44 @@ enum ImageProviderEngine {
                 // 默认最小 txt2img 工作流
                 workflow = ["3": ["class_type": "KSampler", "inputs": ["seed": 0, "steps": 20, "cfg": 7, "sampler_name": "euler", "scheduler": "normal", "denoise": 1, "model": ["4", 0], "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["5", 0]]], "4": ["class_type": "CheckpointLoaderSimple", "inputs": ["ckpt_name": cfg.model]], "5": ["class_type": "EmptyLatentImage", "inputs": ["width": parts[0], "height": parts[1], "batch_size": 1]], "6": ["class_type": "CLIPTextEncode", "inputs": ["text": prompt, "clip": ["4", 1]]], "7": ["class_type": "CLIPTextEncode", "inputs": ["text": negative, "clip": ["4", 1]]], "8": ["class_type": "VAEDecode", "inputs": ["samples": ["3", 0], "vae": ["4", 2]]], "9": ["class_type": "SaveImage", "inputs": ["filename_prefix": "atelier", "images": ["8", 0]]]]
             }
-            // 自动替换工作流里的提示词占位与尺寸
-            let replaced = replacePlaceholders(in: workflow, values: ["{{prompt}}": prompt, "{{negative}}": negative, "{{width}}": parts[0], "{{height}}": parts[1]])
+            // P2：参考图需要工作流含 LoadImage 节点或 {{reference_image}} 占位
+            if !cfg.referenceImageName.isEmpty {
+                let hasPlaceholder = cfg.workflowJSON.contains("{{reference_image}}")
+                let hasLoadImage = workflow.values.contains { node in
+                    ((node as? [String: Any])?["class_type"] as? String)?.lowercased() == "loadimage"
+                }
+                if !hasPlaceholder && !hasLoadImage {
+                    throw GalleryEngineError.invalidInput("ComfyUI 工作流未包含 LoadImage 节点或 {{reference_image}} 占位，无法注入参考图。")
+                }
+            }
+            // P2：LoRA 需要工作流含 LoraLoader / CheckpointLoaderSimple 或 {{lora_name}} 占位
+            if !cfg.loraName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let hasLoraPlaceholder = cfg.workflowJSON.contains("{{lora_name}}")
+                let hasLoraNode = workflow.values.contains { node in
+                    ((node as? [String: Any])?["class_type"] as? String)?.lowercased().contains("loraloader") == true
+                }
+                let hasCheckpoint = workflow.values.contains { node in
+                    ((node as? [String: Any])?["class_type"] as? String) == "CheckpointLoaderSimple"
+                }
+                if !hasLoraPlaceholder && !hasLoraNode && !hasCheckpoint {
+                    throw GalleryEngineError.invalidInput("ComfyUI 工作流未包含 LoraLoader / CheckpointLoaderSimple 节点或 {{lora_name}} 占位，无法注入 LoRA。")
+                }
+            }
+            // 自动替换工作流里的提示词/尺寸/参考图/LoRA 占位并注入 LoRA 节点
+            let placeholderValues: [String: Any] = [
+                "{{prompt}}": prompt, "{{negative}}": negative,
+                "{{width}}": parts[0], "{{height}}": parts[1],
+                "{{reference_image}}": cfg.referenceImageName,
+                "{{lora_name}}": cfg.loraName,
+                "{{lora_strength}}": cfg.loraStrength
+            ]
+            let replacedRaw = replacePlaceholders(in: workflow, values: placeholderValues)
+            let replaced = applyComfyEnhancements(
+                (replacedRaw as? [String: Any]) ?? workflow,
+                loraName: cfg.loraName,
+                loraStrength: cfg.loraStrength,
+                referenceImage: cfg.referenceImageName
+            )
             req.httpBody = try JSONSerialization.data(withJSONObject: ["prompt": replaced, "client_id": "atelier-native"])
         case .novelai:
             let body: [String: Any] = ["input": prompt, "model": cfg.model.isEmpty ? "nai-diffusion-3" : cfg.model, "action": "generate", "parameters": ["width": parts[0], "height": parts[1], "scale": 5, "sampler": "k_euler", "steps": 28, "n_samples": 1, "ucPreset": 0, "negative_prompt": negative.isEmpty ? "lowres, bad anatomy" : negative]]
@@ -520,6 +610,117 @@ enum ImageProviderEngine {
             }
         }
         return req
+    }
+
+    // MARK: P2 ComfyUI 参考图 / LoRA 增强
+
+    /// 将参考图名写入 LoadImage 节点，并在缺少 LoraLoader 时基于 CheckpointLoaderSimple 自动插入并改线。
+    static func applyComfyEnhancements(_ workflow: [String: Any], loraName: String, loraStrength: Double, referenceImage: String) -> [String: Any] {
+        var w = workflow
+        let ref = referenceImage.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ref.isEmpty {
+            for key in w.keys.sorted() {
+                guard var node = w[key] as? [String: Any], let cls = node["class_type"] as? String, cls.lowercased() == "loadimage" else { continue }
+                var inputs = node["inputs"] as? [String: Any] ?? [:]
+                inputs["image"] = ref
+                node["inputs"] = inputs
+                w[key] = node
+            }
+        }
+        let lora = loraName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !lora.isEmpty else { return w }
+        let strength = max(0.0, min(4.0, loraStrength))
+        // 1) 已有 LoraLoader：更新其参数
+        for key in w.keys.sorted() {
+            guard var node = w[key] as? [String: Any], let cls = node["class_type"] as? String, cls.lowercased().contains("loraloader") else { continue }
+            var inputs = node["inputs"] as? [String: Any] ?? [:]
+            inputs["lora_name"] = lora
+            inputs["strength_model"] = strength
+            inputs["strength_clip"] = strength
+            node["inputs"] = inputs
+            w[key] = node
+            return w
+        }
+        // 2) 没有 LoraLoader：在 CheckpointLoaderSimple 后自动插入并改线
+        guard let ckptKey = w.keys.sorted().first(where: {
+            ((w[$0] as? [String: Any])?["class_type"] as? String) == "CheckpointLoaderSimple"
+        }) else { return w }
+        let intKeys = w.keys.compactMap { Int($0) }
+        let newId = String((intKeys.max() ?? 0) + 1)
+        let loraNode: [String: Any] = [
+            "class_type": "LoraLoader",
+            "inputs": [
+                "lora_name": lora, "strength_model": strength, "strength_clip": strength,
+                "model": [ckptKey, 0], "clip": [ckptKey, 1]
+            ]
+        ]
+        for key in w.keys.sorted() where key != ckptKey && key != newId {
+            guard var node = w[key] as? [String: Any], let inputs = node["inputs"] as? [String: Any] else { continue }
+            node["inputs"] = rewireComfyReferences(inputs, ckptId: ckptKey, loraId: newId)
+            w[key] = node
+        }
+        w[newId] = loraNode
+        return w
+    }
+
+    private static func rewireComfyReferences(_ value: Any, ckptId: String, loraId: String) -> Any {
+        if let arr = value as? [Any], arr.count == 2, let src = arr[0] as? String, src == ckptId {
+            let outIdx: Int = (arr[1] as? Int) ?? (arr[1] as? NSNumber)?.intValue ?? 0
+            if outIdx == 0 || outIdx == 1 { return [loraId, outIdx] }
+        }
+        if let dict = value as? [String: Any] {
+            var out: [String: Any] = [:]
+            for (k, v) in dict { out[k] = rewireComfyReferences(v, ckptId: ckptId, loraId: loraId) }
+            return out
+        }
+        if let arr = value as? [Any] { return arr.map { rewireComfyReferences($0, ckptId: ckptId, loraId: loraId) } }
+        return value
+    }
+
+    /// 构造 ComfyUI /upload/image multipart 请求（纯函数便于自检）。
+    static func buildComfyUploadRequest(baseURL: String, imageData: Data, filename: String, mime: String, boundary: String) -> URLRequest? {
+        let base = comfyBaseURL(from: baseURL)
+        guard let url = URL(string: base + "/upload/image") else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 60
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        let safeName = filename.replacingOccurrences(of: "\"", with: "_").replacingOccurrences(of: "\r", with: "_").replacingOccurrences(of: "\n", with: "_")
+        var body = Data()
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"image\"; filename=\"\(safeName)\"\r\n".utf8))
+        body.append(Data("Content-Type: \(mime)\r\n\r\n".utf8))
+        body.append(imageData)
+        body.append(Data("\r\n--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n".utf8))
+        body.append(Data("--\(boundary)--\r\n".utf8))
+        req.httpBody = body
+        return req
+    }
+
+    /// 解析 /upload/image 响应，返回可供 LoadImage 使用的名称（含 subfolder 前缀）。
+    static func parseComfyUploadName(_ data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let name = JSONField.string(obj["name"])
+        guard !name.isEmpty else { return nil }
+        let sub = JSONField.string(obj["subfolder"]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if sub.isEmpty || sub == "." { return name }
+        return sub + "/" + name
+    }
+
+    static func uploadComfyReferenceImage(base: String, imageData: Data, filename: String) async throws -> String {
+        let boundary = "AtelierBoundary\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        let mime = mimeType(from: imageData)
+        guard let req = buildComfyUploadRequest(baseURL: base, imageData: imageData, filename: filename, mime: mime, boundary: boundary) else {
+            throw GalleryEngineError.invalidURL(base)
+        }
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw GalleryEngineError.server("ComfyUI 上传参考图没有返回 HTTP 响应") }
+        guard (200..<300).contains(http.statusCode) else {
+            throw GalleryEngineError.http(status: http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
+        }
+        guard let name = parseComfyUploadName(data) else { throw GalleryEngineError.server("ComfyUI 上传参考图响应无法解析文件名") }
+        return name
     }
 
     private static func replacePlaceholders(in obj: Any, values: [String: Any]) -> Any {
@@ -719,6 +920,12 @@ enum ImageProviderEngine {
         if cfg.kind == .openai {
             let provider = ProviderConfig(id: "img", name: "生图", protocolName: "openai", baseURL: cfg.endpoint, models: [cfg.model])
             return try await GalleryEngine.generate(provider: provider, model: cfg.model, apiKey: cfg.apiKey, prompt: prompt, size: cfg.size, quality: cfg.quality)
+        }
+        var cfg = cfg
+        if cfg.kind == .comfyui, let refData = cfg.referenceImageData, !refData.isEmpty, cfg.referenceImageName.isEmpty {
+            let base = comfyBaseURL(from: cfg.endpoint)
+            let filename = cfg.referenceImageFilename.isEmpty ? "reference.png" : cfg.referenceImageFilename
+            cfg.referenceImageName = try await uploadComfyReferenceImage(base: base, imageData: refData, filename: filename)
         }
         let req = try buildRequest(cfg, prompt: prompt, negative: negative)
         let (data, response) = try await URLSession.shared.data(for: req)

@@ -454,9 +454,8 @@ enum ChatEngine {
     }
 
     private static func streamAnthropic(config: ChatStreamConfig, messages: [ChatTurnMessage], onDelta: (String) -> Void) async throws {
-        let base = try normalizedBase(config.provider.baseURL)
         guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
-        guard let url = URL(string: base + "/messages") else { throw ChatEngineError.invalidURL(base) }
+        let url = try anthropicMessagesURL(base: config.provider.baseURL)
         let body = buildAnthropicBody(config: config, messages: messages)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -516,27 +515,92 @@ enum ChatEngine {
         return data
     }
 
+    // MARK: 渠道 URL 归一化
+
+    /// Anthropic 原生协议根地址：兼容用户填写 https://api.anthropic.com、.../v1 或完整 .../v1/messages。
+    static func anthropicBaseV1(_ rawBase: String) throws -> String {
+        var base = rawBase.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        guard !base.isEmpty else { throw ChatEngineError.missingBaseURL }
+        for suffix in ["/messages", "/models"] where base.lowercased().hasSuffix(suffix) {
+            base = String(base.dropLast(suffix.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            break
+        }
+        if base.lowercased().hasSuffix("/v1") { return base }
+        if let comps = URLComponents(string: base), let host = comps.host?.lowercased(), host == "api.anthropic.com" {
+            return base + "/v1"
+        }
+        // 自定义 Anthropic 兼容代理：未带 /v1 时默认补上
+        if let comps = URLComponents(string: base), comps.path.isEmpty || comps.path == "/" { return base + "/v1" }
+        return base
+    }
+
+    static func anthropicMessagesURL(base rawBase: String) throws -> URL {
+        let base = try anthropicBaseV1(rawBase)
+        guard let url = URL(string: base + "/messages") else { throw ChatEngineError.invalidURL(rawBase) }
+        return url
+    }
+
+    static func anthropicModelsURL(base rawBase: String) throws -> URL {
+        let base = try anthropicBaseV1(rawBase)
+        guard let url = URL(string: base + "/models") else { throw ChatEngineError.invalidURL(rawBase) }
+        return url
+    }
+
+    /// 剥离 OpenAI 兼容 Base URL 末尾误填的 /chat/completions、/completions 或 /models。
+    static func normalizedOpenAIBaseForModels(_ rawBase: String) -> String {
+        var base = rawBase.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        let lower = base.lowercased()
+        for suffix in ["/chat/completions", "/completions", "/models"] where lower.hasSuffix(suffix) {
+            base = String(base.dropLast(suffix.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            break
+        }
+        return base
+    }
+
+    /// 计算“拉取模型列表”的目标 URL（纯函数，便于自检）。
+    static func modelsListURL(provider: ProviderConfig) throws -> URL {
+        let raw = provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { throw ChatEngineError.missingBaseURL }
+        let proto = provider.protocolName.lowercased()
+        let base = try normalizedBase(raw)
+        switch proto {
+        case "azure":
+            if let u = ProviderAdapters.azureModelsURL(base: base) { return u }
+            guard let u = URL(string: normalizedOpenAIBaseForModels(base) + "/models") else { throw ChatEngineError.invalidURL(base) }
+            return u
+        case "anthropic":
+            return try anthropicModelsURL(base: base)
+        case "ollama":
+            var b = base
+            if b.lowercased().hasSuffix("/v1") { b = String(b.dropLast(3)) }
+            if b.lowercased().hasSuffix("/api") { b = String(b.dropLast(4)) }
+            guard let u = URL(string: b + "/api/tags") else { throw ChatEngineError.invalidURL(b) }
+            return u
+        case "openai", "", "deepseek", "openrouter":
+            let b = normalizedOpenAIBaseForModels(base)
+            guard let u = URL(string: b + "/models") else { throw ChatEngineError.invalidURL(b) }
+            return u
+        case "gemini", "vertex":
+            throw ChatEngineError.unsupportedProtocol("gemini/vertex 使用独立模型列表接口")
+        default:
+            // 其他 OpenAI 兼容自定义协议也按 /models 处理
+            let b = normalizedOpenAIBaseForModels(base)
+            guard let u = URL(string: b + "/models") else { throw ChatEngineError.invalidURL(b) }
+            return u
+        }
+    }
+
     /// 测试通道连通性并拉取模型列表（OpenAI 兼容 / Anthropic / Ollama）。
     static func fetchModels(provider: ProviderConfig, apiKey: String) async throws -> [String] {
         let base = try normalizedBase(provider.baseURL)
         let proto = provider.protocolName.lowercased()
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        var urlString = base + "/models"
-        switch proto {
-        case "openai", "", "deepseek", "openrouter":
-            break
-        case "azure":
-            if let u = ProviderAdapters.azureModelsURL(base: base) { urlString = u.absoluteString } else { urlString = base + "/models" }
-        case "gemini", "vertex":
+        if proto == "gemini" || proto == "vertex" {
             return try await ProviderAdapters.fetchGeminiModels(base: base, apiKey: key)
-        case "ollama":
-            urlString = base + "/api/tags"
-        case "anthropic":
-            break
-        default:
-            throw ChatEngineError.unsupportedProtocol(provider.protocolName)
         }
-        guard let url = URL(string: urlString) else { throw ChatEngineError.invalidURL(urlString) }
+        let url = try modelsListURL(provider: provider)
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 20
@@ -605,9 +669,8 @@ enum ChatEngine {
     }
 
     private static func completeAnthropic(config: ChatStreamConfig, messages: [ChatTurnMessage]) async throws -> String {
-        let base = try normalizedBase(config.provider.baseURL)
         guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
-        guard let url = URL(string: base + "/messages") else { throw ChatEngineError.invalidURL(base) }
+        let url = try anthropicMessagesURL(base: config.provider.baseURL)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")

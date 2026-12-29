@@ -78,7 +78,7 @@ enum TTSEngineError: LocalizedError {
         switch self {
         case .invalidURL(let raw): return "本地推理地址无效：\(raw)"
         case .invalidInput(let m): return m
-        case .http(let status, let body): return "本地 TTS 返回 HTTP \(status)\(body.isEmpty ? "" : "：\(String(body.prefix(220)))")"
+        case .http(let status, let body): return "TTS 返回 HTTP \(status)\(body.isEmpty ? "" : "：\(String(body.prefix(220)))")"
         case .server(let m): return m
         case .modelUnavailable(let m): return m
         }
@@ -379,6 +379,93 @@ enum TTSEngine {
         return try await performLocalTTS(req: req)
     }
 
+    // MARK: - P2 云端 TTS 预设
+
+    /// 构造云端 TTS 请求（纯函数便于自检）：OpenAI 兼容 / ElevenLabs / Azure OpenAI。
+    static func buildCloudTTSRequest(model: CloudTTSModel, apiKey: String, speed: Double, text: String) throws -> URLRequest {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { throw TTSEngineError.invalidInput("朗读文本为空。") }
+        guard t.count <= 4096 else { throw TTSEngineError.invalidInput("单段朗读文本超过 4096 字上限。") }
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawBase = trimmedBase(model.baseURL)
+        guard !rawBase.isEmpty else { throw TTSEngineError.invalidURL(model.baseURL) }
+        let kind = model.kind.lowercased()
+        let voice = model.voice.trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelName = model.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        var req: URLRequest
+        switch kind {
+        case "elevenlabs":
+            let base = rawBase.lowercased().hasSuffix("/v1") ? rawBase : rawBase + "/v1"
+            let voiceId = voice.isEmpty ? "21m00Tcm4TlvDq8ikWAM" : voice
+            let encoded = voiceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? voiceId
+            guard let url = URL(string: "\(base)/text-to-speech/\(encoded)?output_format=mp3_44100_128") else {
+                throw TTSEngineError.invalidURL(model.baseURL)
+            }
+            req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 180
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if !key.isEmpty { req.setValue(key, forHTTPHeaderField: "xi-api-key") }
+            let body: [String: Any] = [
+                "text": t,
+                "model_id": modelName.isEmpty ? "eleven_multilingual_v2" : modelName,
+                "voice_settings": ["stability": 0.5, "similarity_boost": 0.75]
+            ]
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        case "azure":
+            let deployment = modelName.isEmpty ? "tts" : modelName
+            let encoded = deployment.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? deployment
+            guard let url = URL(string: "\(rawBase)/openai/deployments/\(encoded)/audio/speech?api-version=2024-10-21") else {
+                throw TTSEngineError.invalidURL(model.baseURL)
+            }
+            req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 180
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if !key.isEmpty { req.setValue(key, forHTTPHeaderField: "api-key") }
+            let body: [String: Any] = [
+                "model": deployment,
+                "input": t,
+                "voice": voice.isEmpty ? "alloy" : voice,
+                "speed": max(0.25, min(4.0, speed)),
+                "response_format": "mp3"
+            ]
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        default:
+            var base = rawBase
+            let lower = base.lowercased()
+            if lower.hasSuffix("/audio/speech") {
+                // 已是完整端点
+            } else if lower.hasSuffix("/v1") {
+                base += "/audio/speech"
+            } else if let host = URL(string: base)?.host?.lowercased(), host == "api.openai.com" {
+                base += "/v1/audio/speech"
+            } else {
+                base += "/audio/speech"
+            }
+            guard let url = URL(string: base) else { throw TTSEngineError.invalidURL(model.baseURL) }
+            req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 180
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+            let body: [String: Any] = [
+                "model": modelName.isEmpty ? "tts-1" : modelName,
+                "input": t,
+                "voice": voice.isEmpty ? "alloy" : voice,
+                "speed": max(0.25, min(4.0, speed)),
+                "response_format": "mp3"
+            ]
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        return req
+    }
+
+    static func synthesizeCloud(model: CloudTTSModel, apiKey: String, speed: Double, text: String) async throws -> Data {
+        let req = try buildCloudTTSRequest(model: model, apiKey: apiKey, speed: speed, text: text)
+        return try await performLocalTTS(req: req)
+    }
+
     private static func performLocalTTS(req: URLRequest) async throws -> Data {
         let data: Data
         let response: URLResponse
@@ -386,13 +473,13 @@ enum TTSEngine {
             (data, response) = try await URLSession.shared.data(for: req)
         } catch {
             if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }
-            throw TTSEngineError.server("本地 TTS 推理连接失败：\(error.localizedDescription)")
+            throw TTSEngineError.server("TTS 推理连接失败：\(error.localizedDescription)")
         }
-        guard let http = response as? HTTPURLResponse else { throw TTSEngineError.server("本地 TTS 没有返回 HTTP 响应") }
+        guard let http = response as? HTTPURLResponse else { throw TTSEngineError.server("TTS 没有返回 HTTP 响应") }
         guard (200..<300).contains(http.statusCode) else {
             throw TTSEngineError.http(status: http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
         }
-        guard !data.isEmpty else { throw TTSEngineError.server("本地 TTS 返回空音频") }
+        guard !data.isEmpty else { throw TTSEngineError.server("TTS 返回空音频") }
         return data
     }
 }
@@ -461,9 +548,85 @@ extension Store {
             }
             ttsEngineKind = "localModel"
             ttsNotice = "已切换到本地 TTS 模型：\(selectedLocalTTSModel?.name ?? "未命名模型")。"
+        } else if kind == "cloudTTS" {
+            guard !ttsCloudModels.isEmpty else {
+                ttsNotice = "还没有云端 TTS 预设，请先在下方「云端 TTS 预设」添加。"
+                return
+            }
+            if ttsCloudSelectedModelId.isEmpty || !ttsCloudModels.contains(where: { $0.id == ttsCloudSelectedModelId }) {
+                ttsCloudSelectedModelId = ttsCloudModels.first?.id ?? ""
+            }
+            ttsEngineKind = "cloudTTS"
+            ttsNotice = "已切换到云端 TTS 预设：\(selectedCloudTTSModel?.name ?? "未命名预设")。"
         } else {
             ttsEngineKind = "system"
             ttsNotice = nil
+        }
+        _ = persistMetaSettings()
+    }
+
+    // MARK: 云端 TTS 预设管理（API Key 存 NativeSecretStore，不进 meta.json）
+
+    func ttsCloudSecretAccount(_ id: String) -> String { "tts-cloud-\(id)" }
+
+    func ttsCloudAPIKey(for id: String) -> String {
+        NativeSecretStore.read(dataDirectory: dataDirectory, account: ttsCloudSecretAccount(id)) ?? ""
+    }
+
+    @discardableResult
+    func saveTTSCloudAPIKey(_ key: String, for id: String) -> Bool {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return NativeSecretStore.delete(dataDirectory: dataDirectory, account: ttsCloudSecretAccount(id))
+        }
+        return NativeSecretStore.save(dataDirectory: dataDirectory, account: ttsCloudSecretAccount(id), secret: trimmed)
+    }
+
+    var selectedCloudTTSModel: CloudTTSModel? {
+        ttsCloudModels.first(where: { $0.id == ttsCloudSelectedModelId }) ?? ttsCloudModels.first
+    }
+
+    func selectCloudTTSModel(_ id: String) {
+        guard let model = ttsCloudModels.first(where: { $0.id == id }) else { return }
+        ttsCloudSelectedModelId = id
+        ttsEngineKind = "cloudTTS"
+        ttsNotice = "已选择云端 TTS 预设「\(model.name)」。"
+        _ = persistMetaSettings()
+    }
+
+    @discardableResult
+    func addCloudTTSModel(_ model: CloudTTSModel, apiKey: String) -> CloudTTSModel {
+        var m = model
+        if m.name.trimmingCharacters(in: .whitespaces).isEmpty { m.name = "云端 TTS 预设" }
+        ttsCloudModels.append(m)
+        ttsCloudSelectedModelId = m.id
+        ttsEngineKind = "cloudTTS"
+        _ = saveTTSCloudAPIKey(apiKey, for: m.id)
+        ttsNotice = "已添加云端 TTS 预设「\(m.name)」。"
+        _ = persistMetaSettings()
+        return m
+    }
+
+    func updateCloudTTSModel(_ model: CloudTTSModel, apiKey: String?) {
+        guard let idx = ttsCloudModels.firstIndex(where: { $0.id == model.id }) else { return }
+        ttsCloudModels[idx] = model
+        if let apiKey { _ = saveTTSCloudAPIKey(apiKey, for: model.id) }
+        ttsNotice = "已保存云端 TTS 预设「\(model.name)」。"
+        _ = persistMetaSettings()
+    }
+
+    func removeCloudTTSModel(_ id: String) {
+        let removed = ttsCloudModels.first(where: { $0.id == id })
+        ttsCloudModels.removeAll { $0.id == id }
+        _ = NativeSecretStore.delete(dataDirectory: dataDirectory, account: ttsCloudSecretAccount(id))
+        if ttsCloudSelectedModelId == id { ttsCloudSelectedModelId = ttsCloudModels.first?.id ?? "" }
+        if ttsCloudModels.isEmpty {
+            if ttsEngineKind == "cloudTTS" { ttsEngineKind = "system" }
+            ttsNotice = "已删除云端预设\(removed.map { "「\($0.name)」" } ?? "")。"
+        } else if ttsEngineKind == "cloudTTS" {
+            ttsNotice = "已删除云端预设\(removed.map { "「\($0.name)」" } ?? "")，当前预设切换为「\(selectedCloudTTSModel?.name ?? "")」。"
+        } else {
+            ttsNotice = "已删除云端预设\(removed.map { "「\($0.name)」" } ?? "")。"
         }
         _ = persistMetaSettings()
     }
@@ -545,6 +708,45 @@ extension Store {
         let segments = TTSEngine.splitSegments(rawText)
         guard !segments.isEmpty else { ttsNotice = "没有可朗读的文本。"; return }
 
+        if ttsEngineKind == "cloudTTS", let cloud = selectedCloudTTSModel {
+            let key = ttsCloudAPIKey(for: cloud.id)
+            if key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isLocalBaseURL(cloud.baseURL) {
+                ttsNotice = "云端 TTS 预设「\(cloud.name)」缺少 API Key，请在设置 → 语音朗读 → 云端 TTS 预设中填写。"
+                isSpeaking = false
+                return
+            }
+            let speed = ttsSpeed
+            let dirs = ttsDirectories()
+            isSpeaking = true
+            ttsNotice = "正在使用云端 TTS「\(cloud.name)」合成语音（\(segments.count) 段）…"
+            TTSPlayerBox.shared.task = Task { [weak self] in
+                do {
+                    var urls: [URL] = []
+                    try FileManager.default.createDirectory(at: dirs.speech, withIntermediateDirectories: true)
+                    for (idx, seg) in segments.enumerated() {
+                        try Task.checkCancellation()
+                        let data = try await TTSEngine.synthesizeCloud(model: cloud, apiKey: key, speed: speed, text: seg)
+                        let url = dirs.speech.appendingPathComponent("speech-\(UUID().uuidString.lowercased())-\(idx).mp3")
+                        try data.write(to: url, options: .atomic)
+                        urls.append(url)
+                    }
+                    await MainActor.run {
+                        guard let self else { return }
+                        guard self.isSpeaking else {
+                            for url in urls { try? FileManager.default.removeItem(at: url) }
+                            return
+                        }
+                        self.ttsNotice = "正在播放（\(urls.count) 段）…"
+                        self.playTTSQueue(urls)
+                    }
+                } catch is CancellationError {
+                    await MainActor.run { self?.isSpeaking = false; self?.isAudiobookPlaying = false }
+                } catch {
+                    await MainActor.run { self?.isSpeaking = false; self?.isAudiobookPlaying = false; self?.ttsNotice = "云端 TTS 朗读失败：\(error.localizedDescription)" }
+                }
+            }
+            return
+        }
         let selectedModel = selectedLocalTTSModel
         let usesLocalModel = ttsEngineKind == "localModel"
         if usesLocalModel, let model = selectedModel {
