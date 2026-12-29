@@ -155,7 +155,7 @@ struct SidebarView: View {
         List(selection: $store.sidebarSelection) {
             if !groupCards.isEmpty {
                 ForEach(groupCards) { group in
-                    let gSessions = store.sessions.filter { $0.characterId == "group:\(group.id)" }.sorted { $0.updatedAt > $1.updatedAt }
+                    let gSessions = store.sessions.filter { $0.characterId == "group:\(group.id)" && !$0.isTemporary }.sorted { $0.updatedAt > $1.updatedAt }
                     HStack(spacing: 9) {
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
                             .fill(Color.accentColor.opacity(0.18))
@@ -197,7 +197,7 @@ struct SidebarView: View {
             }
             ForEach(visibleCards) { card in
                 let allItems = filteredSessions(for: card)
-                let activeItems = allItems.filter { !$0.isArchived }
+                let activeItems = allItems.filter { !$0.isArchived && !$0.isTemporary }
                 let archivedItems = allItems.filter { $0.isArchived }
                 let isCollapsed = collapsedCards.contains(card.id)
                 let total = (store.sessionsByCharacter[card.id] ?? []).count

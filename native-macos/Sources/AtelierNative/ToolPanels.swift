@@ -37,7 +37,12 @@ struct ToolPanelHomeView: View {
             ToolPanelCardItem(id: "skill", title: "Skill 库", icon: "books.vertical.fill", detail: "内置写作指南与自定义 Skill"),
             ToolPanelCardItem(id: "script", title: "剧本模式", icon: "book.closed", detail: "小说按章/按量切片、逐拍推进与偏离度报告"),
             ToolPanelCardItem(id: "compass", title: "剧情罗盘", icon: "safari", detail: "明线暗线、盲盒暗线不泄底、候选角标与分叉试玩"),
-            ToolPanelCardItem(id: "cardFoundry", title: "造卡与 MVU", icon: "person.text.rectangle", detail: "小说/想法自动拆卡、卡转 MVU 变量与状态栏")
+            ToolPanelCardItem(id: "cardFoundry", title: "造卡与 MVU", icon: "person.text.rectangle", detail: "小说/想法自动拆卡、卡转 MVU 变量与状态栏"),
+            ToolPanelCardItem(id: "audiobook", title: "有声书", icon: "headphones", detail: "分页连续朗读、自动翻页与角色音色"),
+            ToolPanelCardItem(id: "npcProfiles", title: "人物档案", icon: "person.crop.rectangle.stack.fill", detail: "新登场人物自动建档与去重注入"),
+            ToolPanelCardItem(id: "translateCaption", title: "翻译与配图描述", icon: "character.bubble", detail: "消息翻译与配图 Caption"),
+            ToolPanelCardItem(id: "bookmarks", title: "书签与临时会话", icon: "bookmark.fill", detail: "书签、临时聊天、ST 会话导入导出与资源库"),
+            ToolPanelCardItem(id: "performance", title: "性能观测", icon: "speedometer", detail: "首 Token 延迟、耗时、缓存命中与内存")
         ]
     }
 
@@ -200,6 +205,11 @@ struct ToolPanelDetailView: View {
             case "script": ScriptModePanel()
             case "compass": StoryCompassPanel()
             case "cardFoundry": CardFoundryPanel()
+                case "audiobook": AudiobookPanel()
+                case "npcProfiles": NPCProfilePanel()
+                case "translateCaption": TranslateCaptionPanel()
+                case "bookmarks": BookmarksPanel()
+                case "performance": PerformancePanel()
                 case "director": SideDirectorPanel()
                 default:
                     if let id = store.activeToolPanel, id.hasPrefix("plugin:") {

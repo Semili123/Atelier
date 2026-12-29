@@ -69,10 +69,19 @@ extension Store {
         if group.speakingMode == "manual" {
             return members.first(where: { $0.id == group.currentSpeakerId }) ?? members[0]
         }
-        if group.speakingMode == "roundRobin" {
-            if let cur = members.firstIndex(where: { $0.id == group.currentSpeakerId }) {
-                return members[(cur + 1) % members.count]
+        if group.speakingMode == "roundRobin" || group.speakingMode == "auto" {
+            let orderedIds = GroupChatEngine.orderedMembers(group, memberIds: members.map { $0.id })
+            let ordered = orderedIds.compactMap { id in members.first(where: { $0.id == id }) }
+            guard !ordered.isEmpty else { return members.first }
+            if let cur = ordered.firstIndex(where: { $0.id == group.currentSpeakerId || $0.id == group.currentSpeakerId }) {
+                let weights = Dictionary(uniqueKeysWithValues: ordered.enumerated().map { ($0.offset, group.memberWeights[$0.element.id] ?? 100) })
+                if weights.values.contains(where: { $0 != 100 }) {
+                    let idx = GroupChatEngine.nextSpeakerIndex(current: cur, order: Array(ordered.indices), weights: weights, seed: text.count * 31 + ordered.count)
+                    return ordered[idx]
+                }
+                return ordered[(cur + 1) % ordered.count]
             }
+            return ordered[0]
         }
         return members.first
     }
@@ -106,7 +115,7 @@ extension Store {
         beginGeneration(sessionKey: session.key, target: .regenerate(messageIndex: assistantIndex), prompt: built, provider: provider, model: model, apiKey: key)
     }
 
-    private func buildGroupPrompt(group: GroupInfo, session: SessionItem, speaker: CharacterCard, history: [ChatMessage]) -> PromptBuilder.Result {
+    func buildGroupPrompt(group: GroupInfo, session: SessionItem, speaker: CharacterCard, history: [ChatMessage]) -> PromptBuilder.Result {
         let members = groupMembers(group)
         var lines: [String] = []
         for m in members {
@@ -114,6 +123,9 @@ extension Store {
             if !m.description.isEmpty { block += "\n" + m.description }
             if !m.personality.isEmpty { block += "\n性格：" + m.personality }
             if !m.scenario.isEmpty { block += "\n背景：" + m.scenario }
+            if let extra = group.memberPersonas[m.id], !extra.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                block += "\n群聊人设补充：" + extra
+            }
             lines.append(block)
         }
         let mergedLore = group.combinedWorldBook ? members.flatMap { $0.loreEntries } : (group.enableAllMembers ? [] : [])
@@ -165,9 +177,15 @@ extension Store {
         }
         // 推进轮询指针
         let members = groupMembers(group)
-        if let idx = members.firstIndex(where: { $0.id == speaker.id }), group.speakingMode == "roundRobin" {
+        if let idx = members.firstIndex(where: { $0.id == speaker.id }), group.speakingMode == "roundRobin" || group.speakingMode == "auto" {
             var g = group
-            g.currentSpeakerId = members[(idx + 1) % members.count].id
+            let orderedIds = GroupChatEngine.orderedMembers(group, memberIds: members.map { $0.id })
+            let ordered = orderedIds.compactMap { id in members.first(where: { $0.id == id }) }
+            if let oi = ordered.firstIndex(where: { $0.id == speaker.id }) {
+                g.currentSpeakerId = ordered[(oi + 1) % ordered.count].id
+            } else {
+                g.currentSpeakerId = members[(idx + 1) % members.count].id
+            }
             updateGroup(g)
         } else if group.currentSpeakerId != speaker.id {
             var g = group; g.currentSpeakerId = speaker.id; updateGroup(g)

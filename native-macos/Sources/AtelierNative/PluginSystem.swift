@@ -647,6 +647,26 @@ final class PluginManager {
                 try? data.write(to: url, options: .atomic)
             }
             return reply(["ok": true])
+        case "memory.list":
+            guard manifest.permissions.readLibrary else {
+                recordAudit(pluginId: pluginId, op: "memory.list", allowed: false, detail: "清单未声明 readLibrary 权限")
+                return reply(["error": "权限不足：未声明 readLibrary 权限"])
+            }
+            let session = store.currentSession
+            let facts = (session?.memoryBook ?? []).map { ["id": $0.id, "content": $0.content, "sourceMessageId": $0.sourceMessageId] as [String: Any] }
+            let summary = session?.memorySummary ?? ""
+            recordAudit(pluginId: pluginId, op: "memory.list", allowed: true, detail: "读取 \(facts.count) 条记忆")
+            return reply(["ok": true, "items": facts, "summary": summary])
+        case "memory.add":
+            guard manifest.permissions.writeData else {
+                recordAudit(pluginId: pluginId, op: "memory.add", allowed: false, detail: "清单未声明 writeData 权限")
+                return reply(["error": "权限不足：未声明 writeData 权限"])
+            }
+            let text = JSONField.string(args["text"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, text.count <= 500 else { return reply(["error": "记忆内容为空或超过 500 字"]) }
+            let ok = store.addMemoryFactFromPlugin(text)
+            recordAudit(pluginId: pluginId, op: "memory.add", allowed: ok, detail: "写入记忆：\(text.prefix(40))")
+            return reply(ok ? ["ok": true] : ["error": "当前没有进行中的会话或写入失败"])
         case "guide.add":
             guard manifest.permissions.writeData && manifest.permissions.promptInject else {
                 recordAudit(pluginId: pluginId, op: "guide.add", allowed: false, detail: "清单未声明 writeData + promptInject 权限")

@@ -664,6 +664,10 @@ struct LoreEntryEditorSheet: View {
     @State private var restrictTriggers: Bool = false
     @State private var selectedTriggers: Set<Int> = []
     @State private var vectorized: Bool = false
+    @State private var automationId: String = ""
+    @State private var groupOverride: Bool = false
+    @State private var useGroupScoring: Bool = false
+    @State private var delayUntilRecursion: Int = 0
     @State private var didLoad = false
 
     var body: some View {
@@ -820,7 +824,24 @@ struct LoreEntryEditorSheet: View {
                                     }
                                 }
                             }
-                            Text("说明：Sticky / Cooldown 字段已完整保存并随世界书导入导出；当前提示词引擎使用 Delay 判断、触发类型过滤与分组最高权重确定性选取。")
+                            HStack(spacing: 12) {
+                                labeledField("自动化标签 automationId") {
+                                    TextField("", text: $automationId, prompt: Text("留空=始终可触发"))
+                                        .textFieldStyle(.plain).settingsFieldBackground()
+                                        .frame(width: 150)
+                                }
+                                labeledField("递归延迟层 delayUntilRecursion") {
+                                    Stepper(value: $delayUntilRecursion, in: 0...3) {
+                                        Text(delayUntilRecursion == 0 ? "关闭" : "第 \(delayUntilRecursion) 层起").font(.callout)
+                                    }
+                                }
+                            }
+                            HStack(spacing: 16) {
+                                Toggle("分组强制胜出（groupOverride）", isOn: $groupOverride)
+                                Toggle("分组按权重评分抽取（useGroupScoring）", isOn: $useGroupScoring)
+                            }
+                            .font(.callout)
+                            Text("说明：支持 ST 长尾字段——automationId 过滤、groupOverride 强制胜出、useGroupScoring 加权评分、delayUntilRecursion 递归层延迟、触发类型过滤与预设块「禁止覆盖」。")
                                 .font(.caption2).foregroundStyle(.tertiary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -866,6 +887,10 @@ struct LoreEntryEditorSheet: View {
             restrictTriggers = !parsed.isEmpty
             selectedTriggers = Set(parsed)
             vectorized = original.vectorized
+            automationId = original.automationId
+            groupOverride = original.groupOverride
+            useGroupScoring = original.useGroupScoring
+            delayUntilRecursion = max(0, original.delayUntilRecursion)
         }
     }
 
@@ -914,7 +939,12 @@ struct LoreEntryEditorSheet: View {
             excludeRecursion: excludeRecursion,
             preventRecursion: preventRecursion,
             triggers: restrictTriggers ? selectedTriggers.sorted().map(String.init) : [],
-            vectorized: vectorized
+            vectorized: vectorized,
+            automationId: automationId.trimmingCharacters(in: .whitespacesAndNewlines),
+            groupOverride: groupOverride,
+            useGroupScoring: useGroupScoring,
+            groupScoring: useGroupScoring ? "weighted" : "",
+            delayUntilRecursion: max(0, delayUntilRecursion)
         )
         onSave(entry)
         dismiss()

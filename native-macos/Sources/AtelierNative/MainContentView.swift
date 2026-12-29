@@ -35,6 +35,13 @@ struct RootSplitView: View {
                         .disabled(store.mainTab != .chat)
 
                         Button {
+                            store.showGlobalSearch = true
+                        } label: {
+                            Image(systemName: "magnifyingglass.circle")
+                        }
+                        .help("全局消息搜索（跨会话）")
+
+                        Button {
                             store.showCommandPalette = true
                         } label: {
                             Image(systemName: "command")
@@ -54,6 +61,14 @@ struct RootSplitView: View {
                             Divider()
                             Button("会话管理 / 时间线检查点…") { store.showSessionManager = true }
                             Button("导入人物卡（PNG / JSON）…") { importCardFromPanel() }
+                            Divider()
+                            Button("全局消息搜索…") { store.showGlobalSearch = true }
+                            Button(store.currentSession?.isTemporary == true ? "退出临时聊天" : "开启临时聊天") {
+                                if store.currentSession?.isTemporary == true { store.exitTemporaryChat() } else { store.startTemporaryChat() }
+                            }
+                            Button("导出当前会话为 SillyTavern JSON…") { store.exportCurrentSessionAsST(jsonl: false) }
+                            Button("导出当前会话为 SillyTavern JSONL…") { store.exportCurrentSessionAsST(jsonl: true) }
+                            Button("导入 SillyTavern 会话（.json / .jsonl）…") { importSTChatFromPanel() }
                             if let card = store.currentCharacter {
                                 Button("打开「\(card.name)」卡片详情") { store.openCardDetail(card) }
                                 Button("编辑「\(card.name)」人物卡…") { store.cardEditorId = card.id; store.showCardEditor = true }
@@ -109,6 +124,10 @@ struct RootSplitView: View {
         }
         .sheet(isPresented: $store.showSessionManager) {
             SessionManagerSheet()
+                .environmentObject(store)
+        }
+        .sheet(isPresented: $store.showGlobalSearch) {
+            GlobalSearchSheet()
                 .environmentObject(store)
         }
         .sheet(isPresented: $store.showCardEditor) {
@@ -169,6 +188,14 @@ struct RootSplitView: View {
             .padding(16)
             .frame(minWidth: 600)
         }
+    }
+
+    private func importSTChatFromPanel() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json, UTType(filenameExtension: "jsonl") ?? .plainText]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        store.importSillyTavernChat(from: url)
     }
 
     private func importCardFromPanel() {
@@ -647,6 +674,50 @@ private struct GalleryStyleSection: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
+            HStack(spacing: 10) {
+                Text("生图渠道").font(.caption).foregroundStyle(.secondary)
+                Picker("生图渠道", selection: Binding(
+                    get: { store.galleryProviderKind },
+                    set: { store.galleryProviderKind = $0; _ = store.persistMetaSettings() }
+                )) {
+                    ForEach(ImageProviderKind.allCases) { k in Text(k.label).tag(k.rawValue) }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 170)
+                if store.galleryProviderKind != ImageProviderKind.openai.rawValue {
+                    Text(store.galleryProviderKind == ImageProviderKind.comfyui.rawValue ? "ComfyUI 地址与工作流 JSON 可在下方填写" : "接口地址 / API Key（当前模型与 API 通道）")
+                        .font(.caption2).foregroundStyle(.tertiary)
+                }
+            }
+            if store.galleryProviderKind == ImageProviderKind.comfyui.rawValue {
+                HStack(spacing: 8) {
+                    TextField("", text: $store.galleryComfyEndpoint, prompt: Text("ComfyUI 地址，如 http://127.0.0.1:8188/prompt"))
+                        .textFieldStyle(.roundedBorder).font(.caption)
+                    TextField("", text: $store.galleryComfyModel, prompt: Text("ckpt_name"))
+                        .textFieldStyle(.roundedBorder).font(.caption).frame(width: 130)
+                }
+                TextField("", text: $store.galleryComfyWorkflow, prompt: Text("工作流 JSON（可含 {{prompt}} {{negative}} {{width}} {{height}} 占位；留空用默认 txt2img）"), axis: .vertical)
+                    .textFieldStyle(.roundedBorder).font(.caption).lineLimit(1...3)
+            } else if store.galleryProviderKind == ImageProviderKind.novelai.rawValue || store.galleryProviderKind == ImageProviderKind.gemini.rawValue || store.galleryProviderKind == ImageProviderKind.customHTTP.rawValue {
+                TextField("", text: Binding(
+                    get: {
+                        if store.galleryProviderKind == ImageProviderKind.novelai.rawValue { return store.galleryNovelAIEndpoint }
+                        if store.galleryProviderKind == ImageProviderKind.gemini.rawValue { return store.galleryGeminiEndpoint }
+                        return store.galleryImageCustomEndpoint
+                    },
+                    set: { v in
+                        if store.galleryProviderKind == ImageProviderKind.novelai.rawValue { store.galleryNovelAIEndpoint = v }
+                        else if store.galleryProviderKind == ImageProviderKind.gemini.rawValue { store.galleryGeminiEndpoint = v }
+                        else { store.galleryImageCustomEndpoint = v }
+                    }
+                ), prompt: Text("接口地址 URL"))
+                .textFieldStyle(.roundedBorder).font(.caption)
+                if store.galleryProviderKind == ImageProviderKind.customHTTP.rawValue {
+                    TextField("", text: $store.galleryImageCustomBody, prompt: Text("自定义 JSON 请求体模板（支持 {{prompt}} {{negative}} {{size}} {{model}}），留空用默认"), axis: .vertical)
+                        .textFieldStyle(.roundedBorder).font(.caption).lineLimit(1...2)
+                }
+            }
             HStack(alignment: .top, spacing: 10) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("画风提示词")

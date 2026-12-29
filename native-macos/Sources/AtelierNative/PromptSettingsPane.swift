@@ -294,6 +294,29 @@ struct PromptSettingsPane: View {
 
     // MARK: 右侧预设编辑
 
+    private var mediumPromptExtrasCard: some View {
+        SettingsCard("提示词增强（中等项）", subtitle: "完整可见历史不做 Token 裁剪；也可按 ST 世界书 automationId 过滤词条。", icon: "slider.horizontal.3") {
+            VStack(alignment: .leading, spacing: 9) {
+                Toggle("完整可见历史（生成/重生成都不裁剪历史轮次）", isOn: Binding(
+                    get: { store.fullVisibleHistory },
+                    set: { store.fullVisibleHistory = $0; _ = store.persistMetaSettings() }
+                ))
+                .font(.callout)
+                HStack(spacing: 8) {
+                    Text("生效的自动标签").font(.caption).foregroundStyle(.secondary)
+                    TextField("多个用逗号分隔，如 act1, v2", text: Binding(
+                        get: { store.activeAutomationIdsText },
+                        set: { store.activeAutomationIdsText = $0 }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                }
+                Text("预设内正则脚本已自动并入提示词渲染；提示词块编辑器可开启「禁止覆盖」防止角色卡 system_prompt 覆盖主提示。")
+                    .font(.caption2).foregroundStyle(.tertiary)
+            }
+        }
+    }
+
     private func detailPane(_ preset: PresetInfo) -> some View {
         VStack(spacing: 0) {
             header(preset)
@@ -307,6 +330,7 @@ struct PromptSettingsPane: View {
                         styleCard
                     }
                     samplingCard(preset)
+                    mediumPromptExtrasCard
                     promptBlocksCard(preset)
                     footnoteCard
                 }
@@ -707,7 +731,7 @@ struct PromptSettingsPane: View {
                 .frame(width: 18, alignment: .trailing)
                 .padding(.top, 3)
             Button {
-                _ = store.updatePresetPrompt(presetId: presetId, itemId: item.id) { $0 = PresetPromptItem(id: item.id, identifier: item.identifier, name: item.name, role: item.role, content: item.content, enabled: !item.enabled, injectionPosition: item.injectionPosition, injectionDepth: item.injectionDepth, marker: item.isMarker) }
+                _ = store.updatePresetPrompt(presetId: presetId, itemId: item.id) { $0 = PresetPromptItem(id: item.id, identifier: item.identifier, name: item.name, role: item.role, content: item.content, enabled: !item.enabled, injectionPosition: item.injectionPosition, injectionDepth: item.injectionDepth, marker: item.isMarker, forbidOverwrite: item.forbidOverwrite) }
             } label: {
                 Image(systemName: item.enabled ? "checkmark.square.fill" : "square")
                     .font(.system(size: 13))
@@ -1002,6 +1026,7 @@ struct PromptBlockEditorSheet: View {
     @State private var isMarker: Bool = false
     @State private var injectionPosition: Int = 0
     @State private var injectionDepth: Int = 4
+    @State private var forbidOverwrite: Bool = false
     @State private var didLoad = false
 
     var body: some View {
@@ -1062,6 +1087,9 @@ struct PromptBlockEditorSheet: View {
                         .disabled(!isNew && original.isMarker) // 已有标准标记不降级成普通文本
                     Toggle("启用该提示词块", isOn: $enabled)
                         .font(.callout)
+                    Toggle("禁止覆盖（此块为 main 时不接受角色卡 system_prompt 覆盖）", isOn: $forbidOverwrite)
+                        .font(.callout)
+                        .disabled(isMarker)
                     if !isMarker && injectionPosition == 1 {
                         HStack(spacing: 10) {
                             Text("注入深度")
@@ -1127,6 +1155,7 @@ struct PromptBlockEditorSheet: View {
             isMarker = original.isMarker
             injectionPosition = original.injectionPosition
             injectionDepth = max(0, original.injectionDepth)
+            forbidOverwrite = original.forbidOverwrite
         }
     }
 
@@ -1160,7 +1189,8 @@ struct PromptBlockEditorSheet: View {
             enabled: enabled,
             injectionPosition: isMarker ? 0 : injectionPosition,
             injectionDepth: isMarker ? 0 : max(0, injectionDepth),
-            marker: isMarker
+            marker: isMarker,
+            forbidOverwrite: !isMarker && forbidOverwrite
         )
         if isNew {
             _ = store.addPresetPrompt(presetId: presetId, item: updated)

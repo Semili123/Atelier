@@ -27,6 +27,12 @@ struct LoreEntry: Identifiable, Hashable {
     let preventRecursion: Bool
     let triggers: [String]
     let vectorized: Bool
+    // 中等项 B2：SillyTavern 世界书长尾字段
+    let automationId: String
+    let groupOverride: Bool
+    let useGroupScoring: Bool
+    let groupScoring: String
+    let delayUntilRecursion: Int
 
     init(
         id: String,
@@ -52,7 +58,12 @@ struct LoreEntry: Identifiable, Hashable {
         excludeRecursion: Bool = false,
         preventRecursion: Bool = false,
         triggers: [String] = [],
-        vectorized: Bool = false
+        vectorized: Bool = false,
+        automationId: String = "",
+        groupOverride: Bool = false,
+        useGroupScoring: Bool = false,
+        groupScoring: String = "",
+        delayUntilRecursion: Int = 0
     ) {
         self.id = id
         self.title = title
@@ -78,6 +89,11 @@ struct LoreEntry: Identifiable, Hashable {
         self.preventRecursion = preventRecursion
         self.triggers = triggers
         self.vectorized = vectorized
+        self.automationId = automationId
+        self.groupOverride = groupOverride
+        self.useGroupScoring = useGroupScoring
+        self.groupScoring = groupScoring
+        self.delayUntilRecursion = delayUntilRecursion
     }
 }
 
@@ -189,6 +205,8 @@ struct ChatMessage: Identifiable, Hashable {
     var alternativeIndex: Int
     /// 群聊发言者（单聊为空）
     var speakerName: String
+    /// B7：AI 翻译（按消息 id 持久化到分片）
+    var translation: String = ""
 
     init(
         id: String,
@@ -201,7 +219,8 @@ struct ChatMessage: Identifiable, Hashable {
         excludeFromContext: Bool = false,
         alternatives: [String] = [],
         alternativeIndex: Int = 0,
-        speakerName: String = ""
+        speakerName: String = "",
+        translation: String = ""
     ) {
         self.id = id
         self.role = role
@@ -214,6 +233,7 @@ struct ChatMessage: Identifiable, Hashable {
         self.alternatives = alternatives
         self.alternativeIndex = alternativeIndex
         self.speakerName = speakerName
+        self.translation = translation
     }
 
     var versionCount: Int { max(alternatives.count, 1) }
@@ -294,6 +314,14 @@ struct SessionItem: Identifiable, Hashable {
     var memorySnapshots: [MemoryRoundSnapshot] = []
     /// A6 最近一次上下文压缩质量指标 JSON
     var compactionMetricsJSON: String = ""
+    /// B8 人物档案（自动/手动提取，去重注入）
+    var npcProfiles: [NPCProfile] = []
+    /// B11 会话书签
+    var bookmarks: [SessionBookmark] = []
+    /// B11 临时聊天（退出时删除）
+    var isTemporary: Bool = false
+    /// B7 图片描述扩展
+    var autoCaptionImages: Bool = false
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
@@ -343,6 +371,8 @@ struct PresetPromptItem: Identifiable, Hashable {
     let injectionPosition: Int
     let injectionDepth: Int
     let marker: Bool
+    /// SillyTavern 预设块「禁止覆盖」：为 true 时该块不会被角色卡 system_prompt 覆盖（B2）
+    let forbidOverwrite: Bool
 
     init(
         id: String = UUID().uuidString,
@@ -353,7 +383,8 @@ struct PresetPromptItem: Identifiable, Hashable {
         enabled: Bool = true,
         injectionPosition: Int = 0,
         injectionDepth: Int = 0,
-        marker: Bool = false
+        marker: Bool = false,
+        forbidOverwrite: Bool = false
     ) {
         self.id = id
         self.identifier = identifier
@@ -364,6 +395,7 @@ struct PresetPromptItem: Identifiable, Hashable {
         self.injectionPosition = injectionPosition
         self.injectionDepth = injectionDepth
         self.marker = marker
+        self.forbidOverwrite = forbidOverwrite
     }
 
     var isMarker: Bool { marker || role.lowercased() == "marker" }
@@ -868,10 +900,19 @@ struct GroupInfo: Identifiable, Hashable {
     let id: String
     var name: String
     var memberIds: [String]
-    var speakingMode: String // roundRobin / manual / mention
+    var speakingMode: String // roundRobin / manual / mention / auto
     var currentSpeakerId: String
     var combinedWorldBook: Bool
     var enableAllMembers: Bool
+    /// B9：自动模式——一轮玩家发言后依次自动续写 N 位成员回复
+    var autoChain: Bool = false
+    var autoChainReplies: Int = 2
+    /// 自定义回复顺序（为空则按 memberIds）
+    var replyOrder: [String] = []
+    /// 各成员发言权重（0 表示不参与随机，缺省 100）
+    var memberWeights: [String: Int] = [:]
+    /// 多角色设定：按成员 id 覆盖额外人设说明
+    var memberPersonas: [String: String] = [:]
 }
 
 // 从 JSON 字典安全提取字段的工具，兼容不同来源的角色卡字段形态

@@ -17,6 +17,11 @@ extension Store {
         ]
         if !e.secondaryKeys.isEmpty { d["secondaryKeys"] = e.secondaryKeys; d["selectiveLogic"] = e.selectiveLogic }
         if !e.triggers.isEmpty { d["triggers"] = e.triggers }
+        if !e.automationId.isEmpty { d["automationId"] = e.automationId }
+        if e.groupOverride { d["groupOverride"] = true }
+        if e.useGroupScoring { d["useGroupScoring"] = true }
+        if !e.groupScoring.isEmpty { d["groupScoring"] = e.groupScoring }
+        if e.delayUntilRecursion > 0 { d["delayUntilRecursion"] = e.delayUntilRecursion }
         return d
     }
 
@@ -48,6 +53,7 @@ extension Store {
                     "injection_depth": item.injectionDepth
                 ]
                 if item.marker { pd["marker"] = true }
+                if item.forbidOverwrite { pd["forbid_overwrite"] = true }
                 return pd
             }
             return d
@@ -121,6 +127,20 @@ extension Store {
         settings["ttsSystemVoice"] = ttsSystemVoice
         settings["ttsSelectedModelId"] = ttsSelectedModelId
         settings["ttsLocalModels"] = ttsLocalModels.map { ShardParsing.ttsModelDict($0) }
+        settings["ttsCharacterVoices"] = ttsCharacterVoices
+        settings["fullVisibleHistory"] = fullVisibleHistory
+        settings["galleryProviderKind"] = galleryProviderKind
+        settings["galleryComfyEndpoint"] = galleryComfyEndpoint
+        settings["galleryComfyWorkflow"] = galleryComfyWorkflow
+        settings["galleryComfyModel"] = galleryComfyModel
+        settings["galleryImageCustomEndpoint"] = galleryImageCustomEndpoint
+        settings["galleryImageCustomBody"] = galleryImageCustomBody
+        settings["galleryGeminiEndpoint"] = galleryGeminiEndpoint
+        settings["galleryNovelAIEndpoint"] = galleryNovelAIEndpoint
+        settings["autoNPCProfiles"] = autoNPCProfiles
+        settings["npcProfileInjection"] = npcProfileInjection
+        settings["audiobookAutoNext"] = audiobookAutoNext
+        settings["autoCaptionImages"] = autoCaptionImages
         settings["dialogueHighlight"] = dialogueHighlight
         settings["dialogueHighlightStyle"] = dialogueHighlightStyle
         settings["backgroundEngine"] = backgroundPreferences.toDict()
@@ -134,7 +154,12 @@ extension Store {
         meta["activePresetId"] = activePresetId
         meta["globalMacroVariables"] = globalMacroVariables
         meta["groups"] = groups.map { g -> [String: Any] in
-            ["id": g.id, "name": g.name, "memberIds": g.memberIds, "speakingMode": g.speakingMode, "currentSpeakerId": g.currentSpeakerId, "combinedWorldBook": g.combinedWorldBook, "enableAllMembers": g.enableAllMembers]
+            var d: [String: Any] = ["id": g.id, "name": g.name, "memberIds": g.memberIds, "speakingMode": g.speakingMode, "currentSpeakerId": g.currentSpeakerId, "combinedWorldBook": g.combinedWorldBook, "enableAllMembers": g.enableAllMembers]
+            if g.autoChain { d["autoChain"] = true; d["autoChainReplies"] = g.autoChainReplies }
+            if !g.replyOrder.isEmpty { d["replyOrder"] = g.replyOrder }
+            if !g.memberWeights.isEmpty { d["memberWeights"] = g.memberWeights }
+            if !g.memberPersonas.isEmpty { d["memberPersonas"] = g.memberPersonas }
+            return d
         }
         do {
             try FileManager.default.createDirectory(at: shardsDirectory, withIntermediateDirectories: true)

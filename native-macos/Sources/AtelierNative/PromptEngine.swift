@@ -1,24 +1,117 @@
 import Foundation
 
+/// 近似 BPE Token 计数（纯 Swift、零依赖）：
+/// - CJK / 假名 / 韩文按 1 字 ≈ 1 token；
+/// - ASCII 按词/子词块估算（常见词 1 token、长词按 6 字符切分、连续空白合并、标点与数字单独计费），贴近 cl100k/o200k 等 BPE 词表分布；
+/// - 支持按模型族做校准系数（OpenAI / DeepSeek / Gemini ≈1.0，Claude ≈1.08，Llama/Qwen 本地 ≈1.12）。
+/// 对短文本保持与旧版一致的输出（"你好世界"=4，"hello world"=3），保证预算与既有自检兼容。
 enum TokenEstimator {
-    /// 近似 Token 估算：CJK 按 1 字≈1 token，ASCII 按 4 字符≈1 token，并统计换行/标点开销。
-    static func estimate(_ text: String) -> Int {
+    struct Profile: Equatable {
+        let family: String
+        let factor: Double
+        let cjkFactor: Double
+    }
+
+    static func profile(for model: String?) -> Profile {
+        let m = (model ?? "").lowercased()
+        if m.contains("claude") || m.contains("anthropic") { return Profile(family: "claude", factor: 1.08, cjkFactor: 1.05) }
+        if m.contains("llama") || m.contains("qwen") || m.contains("mistral") || m.contains("local") { return Profile(family: "local", factor: 1.12, cjkFactor: 1.12) }
+        if m.contains("gemini") || m.contains("google") { return Profile(family: "gemini", factor: 0.98, cjkFactor: 0.95) }
+        if m.contains("deepseek") { return Profile(family: "deepseek", factor: 1.0, cjkFactor: 1.0) }
+        if m.contains("gpt") || m.contains("o1") || m.contains("o3") || m.contains("o4") || m.contains("openai") { return Profile(family: "openai", factor: 1.0, cjkFactor: 1.0) }
+        return Profile(family: "generic", factor: 1.0, cjkFactor: 1.0)
+    }
+
+    /// 文本基础 token 数（不套模型系数）。
+    static func baseCount(_ text: String) -> Int {
         guard !text.isEmpty else { return 0 }
-        var cjk = 0, ascii = 0, other = 0
-        for scalar in text.unicodeScalars {
-            if scalar.value >= 0x4E00 && scalar.value <= 0x9FFF || scalar.value >= 0x3040 && scalar.value <= 0x30FF || scalar.value >= 0xAC00 && scalar.value <= 0xD7AF {
-                cjk += 1
-            } else if scalar.isASCII {
-                ascii += 1
-            } else {
-                other += 1
+        var cjk = 0
+        var other = 0
+        var words: [String] = []
+        var punct = 0
+        var digits = 0
+        var whitespaceRuns = 0
+        var currentWord = ""
+        var inWhitespace = false
+        func flushWord() {
+            if !currentWord.isEmpty {
+                let len = currentWord.count
+                words.append(currentWord)
+                _ = len
+                currentWord = ""
             }
         }
-        return max(1, cjk + (ascii + 3) / 4 + other / 2)
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            let isCJK = (v >= 0x4E00 && v <= 0x9FFF) || (v >= 0x3040 && v <= 0x30FF) || (v >= 0xAC00 && v <= 0xD7AF) || (v >= 0x3400 && v <= 0x4DBF)
+            if isCJK {
+                flushWord(); inWhitespace = false; cjk += 1
+            } else if scalar.isASCII {
+                let ch = Character(scalar)
+                if ch.isLetter {
+                    inWhitespace = false
+                    currentWord.append(ch)
+                } else if ch.isNumber {
+                    flushWord(); inWhitespace = false; digits += 1
+                } else if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" {
+                    flushWord()
+                    if !inWhitespace { whitespaceRuns += 1; inWhitespace = true }
+                } else {
+                    flushWord(); inWhitespace = false; punct += 1
+                }
+            } else {
+                flushWord(); inWhitespace = false; other += 1
+            }
+        }
+        flushWord()
+        var count = cjk + other / 2
+        for w in words {
+            // 常见短词 1 token；较长词按 6 字符一个子词切分（模拟 BPE 词根/子词合并）
+            count += max(1, (w.count + 5) / 6)
+        }
+        count += (digits + 1) / 2
+        count += punct
+        count += max(0, (whitespaceRuns + 1) / 2)
+        return max(1, count)
+    }
+
+    /// 近似 Token 估算（兼容旧签名）。
+    static func estimate(_ text: String) -> Int {
+        baseCount(text)
+    }
+
+    /// 带模型校准的精确估算（B1）：返回面向具体模型族的 token 预算值。
+    static func estimate(_ text: String, model: String?) -> Int {
+        guard !text.isEmpty else { return 0 }
+        guard let model, !model.isEmpty else { return baseCount(text) }
+        let p = profile(for: model)
+        if p.factor == 1.0 && p.cjkFactor == 1.0 { return baseCount(text) }
+        // 仅对 CJK 部分用 cjkFactor，其余用 factor，四舍五入至少 1
+        var cjk = 0
+        var rest = 0
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (v >= 0x4E00 && v <= 0x9FFF) || (v >= 0x3040 && v <= 0x30FF) || (v >= 0xAC00 && v <= 0xD7AF) || (v >= 0x3400 && v <= 0x4DBF) { cjk += 1 } else { rest += 1 }
+        }
+        let base = Double(baseCount(text))
+        if base <= 0 { return 1 }
+        let cjkShare = min(1.0, Double(cjk) / max(1.0, Double(cjk + rest)))
+        let adjusted = base * ((1.0 - cjkShare) * p.factor + cjkShare * p.cjkFactor * p.factor)
+        return max(1, Int(adjusted.rounded()))
     }
 
     static func estimate(_ messages: [ChatTurnMessage]) -> Int {
         messages.reduce(0) { $0 + 4 + estimate($1.content) }
+    }
+
+    static func estimate(_ messages: [ChatTurnMessage], model: String?) -> Int {
+        messages.reduce(0) { $0 + 4 + estimate($1.content, model: model) }
+    }
+
+    /// 预算诊断：同时给基础值、模型校准值与模型族，便于在提示词诊断中展示。
+    static func breakdown(_ text: String, model: String?) -> (base: Int, calibrated: Int, family: String) {
+        let p = profile(for: model)
+        return (baseCount(text), estimate(text, model: model), p.family)
     }
 }
 
@@ -40,6 +133,12 @@ struct MacroContext {
     var variables: [String: String] = [:]
     var now: Date = Date()
     var randomProvider: ([String]) -> String = { options in options.randomElement() ?? "" }
+    var firstMessage: String = ""
+    var lastMessageId: Int = 0
+    var messageCount: Int = 0
+    var userPersona: String = ""
+    var idleDurationSeconds: Int = 0
+    var isGroup: Bool = false
 }
 
 enum MacroEngine {
@@ -155,10 +254,61 @@ enum MacroEngine {
         out = replaceRegex(out, pattern: #"\{\{getvar::([^}]+)\}\}"#, with: "", handler: { body, context in context.variables[body.trimmingCharacters(in: .whitespaces)] ?? "" })
         out = replaceRegex(out, pattern: #"\{\{var:([^}]+)\}\}"#, with: "", handler: { body, context in context.variables[body.trimmingCharacters(in: .whitespaces)] ?? "" })
 
+        // 扩展宏（B2）：无参 random / pick、newline::、reverse:、weekday、isotime、idle_duration、time_UTC±n、userPersona、firstMessage、lastMessageId
+        if let re = try? NSRegularExpression(pattern: #"\{\{random\}\}"#, options: [.caseInsensitive]) {
+            let ns = out as NSString
+            for m in re.matches(in: out, range: NSRange(location: 0, length: ns.length)).reversed() {
+                let v = Int.random(in: 0...99)
+                out = (out as NSString).replacingCharacters(in: m.range(at: 0), with: String(v))
+            }
+        }
+        if let re = try? NSRegularExpression(pattern: #"\{\{pick\}\}"#, options: [.caseInsensitive]) {
+            let ns = out as NSString
+            for m in re.matches(in: out, range: NSRange(location: 0, length: ns.length)).reversed() {
+                let pick = context.randomProvider(["0", "1"])
+                out = (out as NSString).replacingCharacters(in: m.range(at: 0), with: pick)
+            }
+        }
+        if let re = try? NSRegularExpression(pattern: #"\{\{newline::([^}]*)\}\}"#, options: [.caseInsensitive]) {
+            let ns = out as NSString
+            for m in re.matches(in: out, range: NSRange(location: 0, length: ns.length)).reversed() {
+                let n = max(1, min(10, Int(ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)) ?? 1))
+                out = (out as NSString).replacingCharacters(in: m.range(at: 0), with: String(repeating: "\n", count: n))
+            }
+        }
+        if let re = try? NSRegularExpression(pattern: #"\{\{reverse:([^}]*)\}\}"#, options: [.caseInsensitive]) {
+            let ns = out as NSString
+            for m in re.matches(in: out, range: NSRange(location: 0, length: ns.length)).reversed() {
+                let body = ns.substring(with: m.range(at: 1))
+                out = (out as NSString).replacingCharacters(in: m.range(at: 0), with: String(body.reversed()))
+            }
+        }
+        if let re = try? NSRegularExpression(pattern: #"\{\{time_UTC([+-]\d{1,2})\}\}"#, options: [.caseInsensitive]) {
+            let ns = out as NSString
+            for m in re.matches(in: out, range: NSRange(location: 0, length: ns.length)).reversed() {
+                let offStr = ns.substring(with: m.range(at: 1))
+                let offset = Int(offStr) ?? 0
+                let f = DateFormatter(); f.locale = Locale(identifier: "zh_CN"); f.dateFormat = "HH:mm"
+                f.timeZone = TimeZone(secondsFromGMT: offset * 3600)
+                out = (out as NSString).replacingCharacters(in: m.range(at: 0), with: f.string(from: context.now))
+            }
+        }
         // 时间日期
         let dfDate = DateFormatter(); dfDate.locale = Locale(identifier: "zh_CN"); dfDate.dateFormat = "yyyy-MM-dd"
         let dfTime = DateFormatter(); dfTime.locale = Locale(identifier: "zh_CN"); dfTime.dateFormat = "HH:mm"
+        let dfWeekday = DateFormatter(); dfWeekday.locale = Locale(identifier: "zh_CN"); dfWeekday.dateFormat = "EEEE"
+        let dfISO = ISO8601DateFormatter(); dfISO.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var idleH = 0, idleM = 0, idleS = 0
+        if context.idleDurationSeconds > 0 { idleH = context.idleDurationSeconds / 3600; idleM = (context.idleDurationSeconds % 3600) / 60; idleS = context.idleDurationSeconds % 60 }
         let simple: [(String, String)] = [
+            ("{{weekday}}", dfWeekday.string(from: context.now)),
+            ("{{isotime}}", dfISO.string(from: context.now)),
+            ("{{idle_duration}}", String(format: "%02d:%02d:%02d", idleH, idleM, idleS)),
+            ("{{firstMessage}}", context.firstMessage),
+            ("{{lastMessageId}}", String(context.lastMessageId)),
+            ("{{messageCount}}", String(context.messageCount)),
+            ("{{lastMessageCount}}", String(context.messageCount)),
+            ("{{userPersona}}", context.userPersona),
             ("{{char}}", context.charName), ("{{user}}", context.userName),
             ("<BOT>", context.charName), ("<USER>", context.userName), ("<CHAR>", context.charName),
             ("{{description}}", context.description), ("{{personality}}", context.personality),
@@ -350,7 +500,11 @@ private struct WorldEngine {
         protocolFormatIDs: Set<String> = [],
         protocolRuleIDs: Set<String> = [],
         /// 依赖当前状态变量渲染的 EJS 条目，优先于普通风味常驻。
-        dynamicIDs: Set<String> = []
+        dynamicIDs: Set<String> = [],
+        /// B2：ST automationId 过滤（非空时仅当集合包含才激活）
+        automationIds: Set<String> = [],
+        /// B2：同组加权评分的确定性种子（通常为扫描文本）
+        groupScoringSeed: String = ""
     ) -> ResolvedWorld {
         var result = ResolvedWorld()
         var pool: [LoreEntry] = []
@@ -373,6 +527,14 @@ private struct WorldEngine {
                 if pass > 0 && e.preventRecursion && matching.contains(where: { $0.0.id == e.id }) { continue }
                 let content = e.content.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !content.isEmpty else { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "内容为空")); checked.insert(e.id); continue }
+                if !e.automationId.isEmpty && !automationIds.contains(e.automationId) {
+                    if pass == 0 { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "自动化标签未激活（\(e.automationId)）")) }
+                    checked.insert(e.id); continue
+                }
+                if e.delayUntilRecursion > 0 && pass < e.delayUntilRecursion {
+                    if pass == 0 { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "等待递归第 \(e.delayUntilRecursion) 层")) }
+                    continue
+                }
                 if !matchesGeneration(e, generationType: generationType) {
                     if pass == 0 { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "触发类型不匹配（\(generationType)）")) }
                     checked.insert(e.id); continue
@@ -429,14 +591,39 @@ private struct WorldEngine {
             let newly = newMatches.map { "【\($0.0.title)】\($0.0.content)" }.joined(separator: "\n")
             currentScan += "\n" + newly
         }
-        // 同组只保留权重最高（平局取靠前）
-        var groupBest: [String: (LoreEntry, Int)] = [:]
+        // 同组选择（B2）：groupOverride 强制胜出 > 评分/加权随机 > 权重最高（平局取靠前）
+        var grouped: [String: [(LoreEntry, Int)]] = [:]
         var ungrouped: [(LoreEntry, Int)] = []
         for item in matching {
             if item.0.group.isEmpty { ungrouped.append(item); continue }
-            if let old = groupBest[item.0.group] {
-                if item.0.groupWeight > old.0.groupWeight { groupBest[item.0.group] = item }
-            } else { groupBest[item.0.group] = item }
+            grouped[item.0.group, default: []].append(item)
+        }
+        var groupBest: [String: (LoreEntry, Int)] = [:]
+        let seedBase = abs((groupScoringSeed.isEmpty ? scanText : groupScoringSeed).prefix(128).hashValue)
+        for (grp, items) in grouped {
+            if let forced = items.first(where: { $0.0.groupOverride }) {
+                groupBest[grp] = forced
+                continue
+            }
+            let useScoring = items.contains(where: { $0.0.useGroupScoring || !$0.0.groupScoring.isEmpty })
+            if useScoring {
+                // 确定性加权抽取（模拟 ST 的概率型分组评分），权重为 groupWeight
+                let sortedItems = items.sorted { $0.1 < $1.1 }
+                let weights = sortedItems.map { max(1, $0.0.groupWeight) }
+                let total = weights.reduce(0, +)
+                let draw = abs(seedBase &+ grp.hashValue) % max(1, total)
+                var acc = 0
+                var picked = sortedItems[0]
+                for (i, it) in sortedItems.enumerated() {
+                    acc += weights[i]
+                    if draw < acc { picked = it; break }
+                }
+                groupBest[grp] = picked
+            } else {
+                var best = items[0]
+                for it in items.dropFirst() where it.0.groupWeight > best.0.groupWeight { best = it }
+                groupBest[grp] = best
+            }
         }
         for (grp, best) in groupBest {
             for item in matching where item.0.group == grp && item.0.id != best.0.id {
@@ -576,6 +763,10 @@ enum PromptEngine {
         var writingSkillBlock: String = ""
         /// `<available_skills>` 前台 Skill 目录（只列名称/简介/参考文件，不含正文）
         var writingSkillCatalog: String = ""
+        /// B3：完整可见历史（不做 Token 预算裁剪，STcontext「完整可见历史」等价开关）
+        var fullVisibleHistory: Bool = false
+        /// B2：生效中的 ST automationId 集合
+        var activeAutomationIds: Set<String> = []
     }
 
     static func assemble(_ input: Input) -> PromptBuilder.Result {
@@ -588,6 +779,11 @@ enum PromptEngine {
         let loreBudget = max(200, min(6000, Int(Double(totalBudget) * min(0.6, max(0.05, input.loreBudgetRatio)))))
 
         let cleanHistory = input.history.filter { !$0.excludeFromContext && ($0.role == "user" || $0.role == "assistant") }
+        // B3：ST 预设内嵌正则脚本（runOnPrompt）与全局规则合并，按 id 去重后完整参与提示词渲染
+        var effectiveRules = input.textRules
+        for r in (preset?.regexScripts ?? []) where r.enabled {
+            if !effectiveRules.contains(where: { $0.id == r.id }) { effectiveRules.append(r) }
+        }
         let latest = cleanHistory.last
         let lastUser = cleanHistory.last(where: { $0.role == "user" })?.content ?? ""
         let lastChar = cleanHistory.last(where: { $0.role == "assistant" })?.content ?? ""
@@ -608,7 +804,13 @@ enum PromptEngine {
             lastCharMessage: lastChar,
             variables: input.globalMacroVariables
                 .merging(input.sessionMacroVariables) { _, new in new }
-                .merging(MvuEngine.flattenStatVariables(input.mvuStatData)) { _, new in new }
+                .merging(MvuEngine.flattenStatVariables(input.mvuStatData)) { _, new in new },
+            firstMessage: card?.firstMessage ?? "",
+            lastMessageId: max(0, input.history.count - 1),
+            messageCount: input.history.filter { !$0.excludeFromContext }.count,
+            userPersona: input.userDescription,
+            idleDurationSeconds: 0,
+            isGroup: false
         )
         func expand(_ text: String) -> String {
             guard !text.isEmpty else { return text }
@@ -627,12 +829,14 @@ enum PromptEngine {
         // 1) 基础系统提示词：角色卡 system_prompt 覆盖；其次酒馆式 main 提示词块；再次预设系统提示词；最后内置默认。
         let enabledPrompts = (preset?.prompts ?? []).filter { $0.enabled }
         let hasCustomPromptFlow = !enabledPrompts.isEmpty
-        let mainPromptRaw = enabledPrompts.first(where: { !$0.isMarker && ["main", "systemprompt"].contains($0.identifier.lowercased()) })?.content.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let mainPromptItem = enabledPrompts.first(where: { !$0.isMarker && ["main", "systemprompt"].contains($0.identifier.lowercased()) })
+        let mainPromptRaw = mainPromptItem?.content.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let presetBase = (preset?.systemPrompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let cardBase = (card?.systemPrompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseRaw = !cardBase.isEmpty ? cardBase : (!mainPromptRaw.isEmpty ? mainPromptRaw : (!presetBase.isEmpty ? presetBase : PromptBuilder.defaultSystemPrompt))
+        let forbidCardOverride = mainPromptItem?.forbidOverwrite == true
+        let baseRaw = (!forbidCardOverride && !cardBase.isEmpty) ? cardBase : (!mainPromptRaw.isEmpty ? mainPromptRaw : (!presetBase.isEmpty ? presetBase : PromptBuilder.defaultSystemPrompt))
         let basePrompt = expand(baseRaw)
-        addSection("base", cardBase.isEmpty ? "系统提示词（预设/默认）" : "系统提示词（角色卡覆盖）", basePrompt)
+        addSection("base", (forbidCardOverride || cardBase.isEmpty) ? "系统提示词（预设/默认）" : "系统提示词（角色卡覆盖）", basePrompt, detail: forbidCardOverride ? "预设块禁止覆盖" : "")
 
         // 2) 预设提示词块（旧式无 prompt 顺序的预设沿用原逻辑：全部非 marker 条目顺序加入系统提示词）
         var legacyPresetParts: [(name: String, text: String)] = []
@@ -679,21 +883,22 @@ enum PromptEngine {
         let regexIdentity = RegexIdentity(charName: cardName, userName: input.userName)
         let scanText = scanMessages.map { msg -> String in
             let base = MessageTextSanitizer.displayText(msg.content)
-            return applyPromptRules(base, rules: input.textRules, role: msg.role, depth: 0, identity: regexIdentity)
+            return applyPromptRules(base, rules: effectiveRules, role: msg.role, depth: 0, identity: regexIdentity)
         }.joined(separator: "\n")
         let world = WorldEngine.resolve(
             entries: pool, scanText: scanText, vectorQuery: scanText, vectorEnabled: input.vectorEnabled,
             tokenBudget: effectiveLoreBudget, maxEntries: max(1, input.loreMaxEntries),
             messageCount: cleanHistory.count, generationType: input.generationType,
             queryEmbedding: input.queryEmbedding, entryEmbeddings: input.worldEmbeddings,
-            protocolFormatIDs: protocolFormatIDs, protocolRuleIDs: protocolRuleIDs, dynamicIDs: dynamicLoreIDs
-        )
+            protocolFormatIDs: protocolFormatIDs, protocolRuleIDs: protocolRuleIDs, dynamicIDs: dynamicLoreIDs,
+            automationIds: input.activeAutomationIds,
+            groupScoringSeed: scanText)
         let matchedTitles = world.selected.map { $0.title }
 
         func loreText(_ entries: [LoreEntry]) -> String {
             entries.map { e -> String in
                 let expanded = expand(e.content)
-                let ruled = RegexTextEngine.applyWorldbook(expanded, rules: input.textRules, depth: 0, charName: cardName, userName: input.userName)
+                let ruled = RegexTextEngine.applyWorldbook(expanded, rules: effectiveRules, depth: 0, charName: cardName, userName: input.userName)
                 return "【\(e.title)】\(ruled)"
             }.joined(separator: "\n")
         }
@@ -831,11 +1036,11 @@ enum PromptEngine {
         let identityUser = input.userName
         for (offset, msg) in cleanHistory.reversed().enumerated() {
             let base = MacroEngine.resolveIdentity(MessageTextSanitizer.displayText(msg.content), charName: identityChar, userName: identityUser)
-            let content = applyPromptRules(base, rules: input.textRules, role: msg.role, depth: offset, identity: regexIdentity)
+            let content = applyPromptRules(base, rules: effectiveRules, role: msg.role, depth: offset, identity: regexIdentity)
             guard !content.isEmpty else { continue }
             let display = msg.speakerName.isEmpty ? content : "【\(msg.speakerName)】\(content)"
             let cost = TokenEstimator.estimate(display) + 4
-            if !keptReversed.isEmpty && used + cost > availableHistoryTokens {
+            if !input.fullVisibleHistory && !keptReversed.isEmpty && used + cost > availableHistoryTokens {
                 droppedMessages.append(msg)
                 continue
             }
@@ -985,7 +1190,7 @@ enum PromptEngine {
         chatTurns.append(contentsOf: preHistoryTurns)
         for (idx, msg) in keptMessages.enumerated() {
             let base = MacroEngine.resolveIdentity(MessageTextSanitizer.displayText(msg.content), charName: identityChar, userName: identityUser)
-            let content = applyPromptRules(base, rules: input.textRules, role: msg.role, depth: keptMessages.count - 1 - idx, identity: regexIdentity)
+            let content = applyPromptRules(base, rules: effectiveRules, role: msg.role, depth: keptMessages.count - 1 - idx, identity: regexIdentity)
             guard !content.isEmpty else { continue }
             let display = msg.speakerName.isEmpty ? content : "【\(msg.speakerName)】\(content)"
             chatTurns.append(ChatTurnMessage(role: msg.role.lowercased(), content: display))
@@ -1003,7 +1208,7 @@ enum PromptEngine {
             injections.append(InjectionBlock(content: expand(postHistory), depth: 0, role: "system", name: "角色卡后置指令"))
         }
         for block in injections {
-            let text = applyPromptRules(expand(block.content), rules: input.textRules, role: block.role == "user" ? "user" : "assistant", depth: block.depth, identity: regexIdentity)
+            let text = applyPromptRules(expand(block.content), rules: effectiveRules, role: block.role == "user" ? "user" : "assistant", depth: block.depth, identity: regexIdentity)
             guard !text.isEmpty else { continue }
             let pos = max(0, min(chatTurns.count, chatTurns.count - max(0, block.depth)))
             chatTurns.insert(ChatTurnMessage(role: block.role, content: text), at: pos)

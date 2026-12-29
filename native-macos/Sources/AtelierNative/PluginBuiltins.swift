@@ -33,10 +33,28 @@ enum PluginBuiltins {
         compass.detail = "多路线剧情罗盘：明线直接注入、暗线以盲盒形式隐藏并在揭晓前只给伏笔提示；支持盲盒随机揭晓、完成与清理。"
         compass.permissions = PluginPermissions(network: [], storage: true, readLibrary: true, writeData: false, promptInject: true, modelCall: false)
 
+        var memory = PluginManifest(id: "dsh-memorybook", name: "记忆簿", version: "1.0.0")
+        memory.builtin = true
+        memory.author = "Atelier"
+        memory.icon = "book.closed.fill"
+        memory.group = "插件"
+        memory.detail = "查看本会话的剧情摘要与长期事实记忆，可手动记下一条新事实（直接写入当前会话记忆簿）。"
+        memory.permissions = PluginPermissions(network: [], storage: true, readLibrary: true, writeData: true, promptInject: false, modelCall: false)
+
+        var achievements = PluginManifest(id: "atelier-achievements", name: "成就", version: "1.0.0")
+        achievements.builtin = true
+        achievements.author = "Atelier"
+        achievements.icon = "trophy.fill"
+        achievements.group = "插件"
+        achievements.detail = "在回复完成后统计回复轮数、累计字数与对白数，解锁 5 项本地成就；数据只保存在插件自己的 storage.json。"
+        achievements.permissions = PluginPermissions(network: [], storage: true, readLibrary: false, writeData: false, promptInject: true, modelCall: false)
+
         return [
             Builtin(manifest: dice, js: diceJS),
             Builtin(manifest: damper, js: damperJS),
-            Builtin(manifest: compass, js: compassJS)
+            Builtin(manifest: compass, js: compassJS),
+            Builtin(manifest: memory, js: memoryBookJS),
+            Builtin(manifest: achievements, js: achievementsJS)
         ]
     }
 
@@ -352,6 +370,122 @@ enum PluginBuiltins {
           var list = readRoutes(); var kept = list.filter(function(r){ return !r.done; });
           saveRoutes(kept);
           return { state: state, fields: { routes: render(kept) }, toast: '已清除 ' + (list.length - kept.length) + ' 条已完成路线' };
+        }
+      };
+    })();
+    """#
+
+    private static let memoryBookJS = #"""
+    (function(){
+      exports.panel = {
+        title: '记忆簿',
+        icon: 'book.closed.fill',
+        description: '查看当前会话的剧情摘要与长期事实记忆，也可手动补充一条事实；需要 readLibrary + writeData 权限。',
+        controls: [
+          { type: 'text', id: 'fact', label: '新增事实（如：配角林墨是左撇子）', default: '' }
+        ],
+        actions: [
+          { id: 'refresh', label: '刷新记忆簿', primary: true },
+          { id: 'add', label: '记下这条事实' }
+        ],
+        fields: [
+          { id: 'summary', label: '剧情摘要', multiline: true },
+          { id: 'facts', label: '长期事实', multiline: true }
+        ]
+      };
+      function load(cb) {
+        var r = Atelier.host('memory.list', {});
+        if (!r || r.error || r.ok === false) {
+          return { summary: '读取失败：' + ((r && r.error) || '宿主未返回结果'), facts: '—' };
+        }
+        var summary = String(r.summary || '').trim();
+        var items = r.items || [];
+        var lines = [];
+        for (var i = 0; i < items.length; i++) {
+          lines.push((i + 1) + '. ' + String(items[i].content || ''));
+        }
+        return { summary: summary || '（还没有剧情摘要，可在侧栏「记忆」中总结）', facts: lines.length ? lines.join('\n') : '（还没有长期事实）' };
+      }
+      exports.actions = {
+        refresh: function(state) {
+          var d = load();
+          return { state: state, fields: { summary: d.summary, facts: d.facts }, toast: '记忆簿已刷新' };
+        },
+        add: function(state) {
+          var text = String(state.fact || '').trim();
+          if (!text) return { state: state, fields: {}, toast: '请先填写要记下的事实' };
+          var r = Atelier.host('memory.add', { text: text });
+          if (!r || r.error || r.ok === false) {
+            return { state: state, fields: {}, toast: '写入失败：' + ((r && r.error) || '未知错误') };
+          }
+          state.fact = '';
+          var d = load();
+          return { state: state, fields: { summary: d.summary, facts: d.facts }, toast: '已写入记忆簿' };
+        }
+      };
+    })();
+    """#
+
+    private static let achievementsJS = #"""
+    (function(){
+      exports.panel = {
+        title: '成就',
+        icon: 'trophy.fill',
+        description: '每次回复完成后自动统计轮数与字数，解锁本地成就；不联网、不改正文。',
+        controls: [],
+        actions: [
+          { id: 'refresh', label: '刷新成就', primary: true },
+          { id: 'reset', label: '重置统计' }
+        ],
+        fields: [
+          { id: 'stats', label: '当前统计' },
+          { id: 'badges', label: '已解锁成就', multiline: true }
+        ]
+      };
+      function stats() {
+        var s = Atelier.storage.get('stats', null);
+        if (!s || typeof s !== 'object') s = { replies: 0, chars: 0, dialogues: 0 };
+        s.replies = Number(s.replies) || 0;
+        s.chars = Number(s.chars) || 0;
+        s.dialogues = Number(s.dialogues) || 0;
+        return s;
+      }
+      function save(s) { Atelier.storage.set('stats', s); }
+      var DEFS = [
+        { id: 'first', name: '初试锋芒', need: 1, get: function(s){ return s.replies; }, unit: '轮回复' },
+        { id: 'ten', name: '十轮回响', need: 10, get: function(s){ return s.replies; }, unit: '轮回复' },
+        { id: 'fifty', name: '半百篇章', need: 50, get: function(s){ return s.replies; }, unit: '轮回复' },
+        { id: 'tenk', name: '万字长卷', need: 10000, get: function(s){ return s.chars; }, unit: '字' },
+        { id: 'voice', name: '对白百句', need: 100, get: function(s){ return s.dialogues; }, unit: '句对白' }
+      ];
+      function render(s) {
+        var lines = [];
+        for (var i = 0; i < DEFS.length; i++) {
+          var d = DEFS[i]; var cur = Math.min(d.need, d.get(s));
+          var ok = d.get(s) >= d.need;
+          lines.push((ok ? '🏆 ' : '○ ') + d.name + '（' + cur + '/' + d.need + ' ' + d.unit + '）');
+        }
+        return lines.join('\n');
+      }
+      exports.afterReply = function(payload) {
+        var text = String((payload && payload.text) || '');
+        var s = stats();
+        s.replies += 1;
+        s.chars += text.length;
+        var m = text.match(/[“”「」『』"]/g);
+        s.dialogues += m ? Math.floor(m.length / 2) : 0;
+        save(s);
+        return { text: text };
+      };
+      exports.actions = {
+        refresh: function(state) {
+          var s = stats();
+          return { state: state, fields: { stats: '回复 ' + s.replies + ' 轮 · 累计 ' + s.chars + ' 字 · 对白约 ' + s.dialogues + ' 句', badges: render(s) }, toast: '成就已刷新' };
+        },
+        reset: function(state) {
+          var s = { replies: 0, chars: 0, dialogues: 0 };
+          save(s);
+          return { state: state, fields: { stats: '回复 0 轮 · 累计 0 字 · 对白约 0 句', badges: render(s) }, toast: '统计已重置' };
         }
       };
     })();

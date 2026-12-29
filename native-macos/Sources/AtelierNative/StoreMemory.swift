@@ -53,7 +53,9 @@ extension Store {
             ragEmbeddings: embCtx.rag,
             injections: activePromptInjections(for: session) + pluginManager.beforePromptInjections(),
             writingSkillBlock: fgSkillBlocks.block,
-            writingSkillCatalog: fgSkillBlocks.catalog
+            writingSkillCatalog: fgSkillBlocks.catalog,
+            fullVisibleHistory: fullVisibleHistory,
+            activeAutomationIds: Set(activeAutomationIdsText.split(whereSeparator: { ",， ".contains($0) }).map { String($0) })
         ))
         let hooked = applyExtensionBeforePrompt(result, characterName: character.name, userName: persona?.name ?? personaName)
         promptDiagnostics = hooked.diagnostics

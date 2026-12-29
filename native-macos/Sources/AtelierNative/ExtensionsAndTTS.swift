@@ -585,7 +585,9 @@ extension Store {
         // 若数据异常处于 localModel 但找不到模型，则温和回退到系统语音而不是卡在错误提示。
         let fallbackNote = (usesLocalModel && selectedModel == nil) ? "未找到可用的本地模型，已改用本机系统语音。" : nil
         let voices = TTSEngine.systemVoices()
-        let chosen = voices.first(where: { $0.identifier == ttsSystemVoice })
+        let mappedVoice = overrideVoice ?? ttsCharacterVoices[characterName]
+        let chosen = voices.first(where: { $0.identifier == (mappedVoice ?? ttsSystemVoice) })
+            ?? voices.first(where: { $0.identifier == ttsSystemVoice })
             ?? voices.first(where: { $0.language.lowercased().hasPrefix("zh") })
             ?? voices.first
         let synth = AVSpeechSynthesizer()
@@ -597,6 +599,7 @@ extension Store {
         TTSPlayerBox.shared.onFinish = { [weak self] in
             self?.isSpeaking = false
             self?.ttsNotice = "朗读完成。"
+            self?.handleTTSPlaybackFinished()
         }
         isSpeaking = true
         ttsNotice = fallbackNote ?? "正在使用本机系统语音朗读（\(segments.count) 段）…"
@@ -629,6 +632,7 @@ extension Store {
                             TTSPlayerBox.shared.queueURLs = []
                             self.isSpeaking = false
                             self.ttsNotice = "朗读完成。"
+                            self.handleTTSPlaybackFinished()
                         } else {
                             self.playTTSQueue(rest)
                         }

@@ -57,7 +57,12 @@ enum ShardParsing {
                 excludeRecursion: JSONField.bool(e["excludeRecursion"], default: false),
                 preventRecursion: JSONField.bool(e["preventRecursion"], default: false),
                 triggers: triggers,
-                vectorized: JSONField.bool(e["vectorized"], default: false)
+                vectorized: JSONField.bool(e["vectorized"], default: false),
+                automationId: JSONField.string(e["automationId"]),
+                groupOverride: JSONField.bool(e["groupOverride"], default: false),
+                useGroupScoring: JSONField.bool(e["useGroupScoring"], default: false),
+                groupScoring: JSONField.string(e["groupScoring"]),
+                delayUntilRecursion: max(0, JSONField.int(e["delayUntilRecursion"], default: 0))
             )
         }
     }
@@ -77,7 +82,8 @@ enum ShardParsing {
                 enabled: JSONField.bool(p["enabled"], default: true),
                 injectionPosition: JSONField.int(p["injection_position"], default: 0),
                 injectionDepth: JSONField.int(p["injection_depth"], default: 0),
-                marker: marker
+                marker: marker,
+                forbidOverwrite: JSONField.bool(p["forbid_overwrite"], default: JSONField.bool(p["forbidOverwrite"], default: false))
             )
         }
     }
@@ -115,7 +121,8 @@ enum ShardParsing {
                 excludeFromContext: JSONField.bool(md["excludeFromContext"]),
                 alternatives: JSONField.list(md["alternatives"]).map { JSONField.string($0) },
                 alternativeIndex: JSONField.int(md["alternativeIndex"], default: 0),
-                speakerName: JSONField.string(md["speakerName"])
+                speakerName: JSONField.string(md["speakerName"]),
+                translation: JSONField.string(md["translation"])
             ))
         }
         return out
@@ -142,6 +149,7 @@ enum ShardParsing {
             }
         }
         if !msg.speakerName.isEmpty { d["speakerName"] = msg.speakerName } else { d.removeValue(forKey: "speakerName") }
+        if !msg.translation.isEmpty { d["translation"] = msg.translation } else { d.removeValue(forKey: "translation") }
         return d
     }
 

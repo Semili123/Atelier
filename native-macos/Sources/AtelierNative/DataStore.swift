@@ -177,6 +177,44 @@ final class Store: ObservableObject {
     private static let galleryNegativeDefaultsKey = "atelier.native.galleryNegativePrompt"
     private static let galleryAutoDefaultsKey = "atelier.native.galleryAutoIllustrate"
 
+    // 中等项 B1–B12 状态
+    @Published var fullVisibleHistory: Bool = false
+    @Published var activeAutomationIdsText: String = ""
+    @Published var galleryProviderKind: String = "openai"
+    @Published var galleryComfyEndpoint: String = ""
+    @Published var galleryComfyWorkflow: String = ""
+    @Published var galleryComfyModel: String = ""
+    @Published var galleryImageCustomEndpoint: String = ""
+    @Published var galleryImageCustomBody: String = ""
+    @Published var galleryGeminiEndpoint: String = ""
+    @Published var galleryNovelAIEndpoint: String = ""
+    @Published var autoNPCProfiles: Bool = false
+    @Published var npcProfileInjection: Bool = true
+    @Published var npcProfileNotice: String? = nil
+    @Published var isExtractingNPCProfiles: Bool = false
+    @Published var ttsCharacterVoices: [String: String] = [:]
+    @Published var audiobookAutoNext: Bool = false
+    @Published var audiobookPageIndex: Int = 0
+    @Published var isAudiobookPlaying: Bool = false
+    @Published var audiobookNotice: String? = nil
+    @Published var autoCaptionImages: Bool = false
+    @Published var isCaptioningImage: Bool = false
+    @Published var captionNotice: String? = nil
+    @Published var isTranslatingMessage: Bool = false
+    @Published var translationNotice: String? = nil
+    @Published var translationTargetLanguage: String = "简体中文"
+    @Published var translationStyle: String = "忠实"
+    @Published var showGlobalSearch: Bool = false
+    @Published var perfRecords: [PerfRecord] = []
+    @Published var tempChatBackupSessionKey: String? = nil
+    @Published var groupAutoChainRemaining: Int = 0
+    var generationStartTime: Date? = nil
+    var generationFirstTokenTime: Date? = nil
+    var currentGenerationModel: String = ""
+    var currentGenerationIsStream: Bool = true
+    var currentGenerationPromptTurns: [ChatTurnMessage] = []
+    var lastPromptTurnsForPerf: [ChatTurnMessage] = []
+
     // 外观（仅内存）
     @Published var appearanceChoice: String = "跟随系统"
     @Published var fontSize: Double = 15
@@ -362,7 +400,12 @@ final class Store: ObservableObject {
                     speakingMode: JSONField.string(g["speakingMode"], default: "roundRobin"),
                     currentSpeakerId: JSONField.string(g["currentSpeakerId"], default: members.first ?? ""),
                     combinedWorldBook: JSONField.bool(g["combinedWorldBook"], default: true),
-                    enableAllMembers: JSONField.bool(g["enableAllMembers"], default: true)
+                    enableAllMembers: JSONField.bool(g["enableAllMembers"], default: true),
+                    autoChain: JSONField.bool(g["autoChain"]),
+                    autoChainReplies: max(1, min(8, JSONField.int(g["autoChainReplies"], default: 2))),
+                    replyOrder: JSONField.list(g["replyOrder"]).map { JSONField.string($0) }.filter { !$0.isEmpty },
+                    memberWeights: (g["memberWeights"] as? [String: Any])?.reduce(into: [String: Int]()) { out, pair in out[pair.key] = JSONField.int(pair.value, default: 100) } ?? [:],
+                    memberPersonas: (g["memberPersonas"] as? [String: Any])?.reduce(into: [String: String]()) { out, pair in out[pair.key] = JSONField.string(pair.value) } ?? [:]
                 )
             }
             contextBudgetRatio = JSONField.double(settings["contextBudgetRatio"], default: 0.35)
@@ -384,6 +427,24 @@ final class Store: ObservableObject {
         loadScriptLibrary()
             ttsAutoRead = JSONField.bool(settings["ttsAutoRead"])
             ttsSpeed = max(0.5, min(2.0, JSONField.double(settings["ttsSpeed"], default: 1.0)))
+            fullVisibleHistory = JSONField.bool(settings["fullVisibleHistory"])
+            galleryProviderKind = JSONField.string(settings["galleryProviderKind"], default: "openai")
+            galleryComfyEndpoint = JSONField.string(settings["galleryComfyEndpoint"])
+            galleryComfyWorkflow = JSONField.string(settings["galleryComfyWorkflow"])
+            galleryComfyModel = JSONField.string(settings["galleryComfyModel"])
+            galleryImageCustomEndpoint = JSONField.string(settings["galleryImageCustomEndpoint"])
+            galleryImageCustomBody = JSONField.string(settings["galleryImageCustomBody"])
+            galleryGeminiEndpoint = JSONField.string(settings["galleryGeminiEndpoint"])
+            galleryNovelAIEndpoint = JSONField.string(settings["galleryNovelAIEndpoint"])
+            autoNPCProfiles = JSONField.bool(settings["autoNPCProfiles"])
+            npcProfileInjection = JSONField.bool(settings["npcProfileInjection"], default: true)
+            autoCaptionImages = JSONField.bool(settings["autoCaptionImages"])
+            audiobookAutoNext = JSONField.bool(settings["audiobookAutoNext"])
+            if let map = settings["ttsCharacterVoices"] as? [String: Any] {
+                ttsCharacterVoices = map.reduce(into: [String: String]()) { out, pair in
+                    let v = JSONField.string(pair.value); if !v.isEmpty { out[pair.key] = v }
+                }
+            }
             ttsSystemVoice = JSONField.string(settings["ttsSystemVoice"])
             ttsSelectedModelId = JSONField.string(settings["ttsSelectedModelId"])
             let loadedTTSModels = ShardParsing.parseTTSModels(settings["ttsLocalModels"])
@@ -755,7 +816,11 @@ final class Store: ObservableObject {
             compassState: CompassState.parse(s["compassState"]),
             fatePoints: max(0, min(9, JSONField.int(s["fatePoints"], default: 3))),
             memorySnapshots: MemoryRoundSnapshot.parseList(s["memorySnapshots"]),
-            compactionMetricsJSON: JSONField.string(s["compactionMetricsJSON"])
+            compactionMetricsJSON: JSONField.string(s["compactionMetricsJSON"]),
+            npcProfiles: NPCProfile.parseList(s["npcProfiles"]),
+            bookmarks: SessionBookmark.parseList(s["bookmarks"]),
+            isTemporary: JSONField.bool(s["isTemporary"]),
+            autoCaptionImages: JSONField.bool(s["autoCaptionImages"])
         )
     }
 
@@ -1573,6 +1638,11 @@ final class Store: ObservableObject {
             stopSequences: usePresetSampling ? (preset?.effectiveStopSequences ?? []) : []
         )
         isGenerating = true
+        generationStartTime = Date()
+        generationFirstTokenTime = nil
+        currentGenerationModel = model
+        currentGenerationIsStream = streaming
+        currentGenerationPromptTurns = prompt.messages
         streamingText = ""
         streamBuffer = ""
         lastStreamPublish = .distantPast
@@ -1645,6 +1715,7 @@ final class Store: ObservableObject {
     }
 
     private func absorbStreamDelta(_ delta: String) {
+        if generationFirstTokenTime == nil { generationFirstTokenTime = Date() }
         streamBuffer += delta
         let now = Date()
         // 约 60fps 刷新正文，避免高频 token 更新导致卡顿，也不再以 20fps 阶梯式追赶。
@@ -1670,6 +1741,7 @@ final class Store: ObservableObject {
     }
 
     private func finishGeneration(sessionKey: String, target: GenerationTarget, text: String, stopped: Bool) {
+        recordGenerationPerf(text: text)
         let speaker = pendingSpeakerName ?? ""
         defer {
             pendingSpeakerName = nil
@@ -1783,6 +1855,12 @@ final class Store: ObservableObject {
                 Task { [weak self] in
                     await self?.generateGalleryImage(auto: true, anchorMessageId: anchorId)
                 }
+            }
+            if autoNPCProfiles, let mid = generatedMessageId, let live = self.sessions.first(where: { $0.key == sessionKey }), !live.characterId.hasPrefix("group:") {
+                generateNPCProfiles(for: live, messageId: mid, manual: false)
+            }
+            if let liveGroup = self.sessions.first(where: { $0.key == sessionKey }), liveGroup.characterId.hasPrefix("group:") {
+                scheduleGroupAutoChainIfNeeded(sessionKey: sessionKey)
             }
             autoSpeakLastAssistantIfNeeded()
             flashCompletion("回复完成")
@@ -1960,6 +2038,10 @@ final class Store: ObservableObject {
         current["fatePoints"] = session.fatePoints
         if !session.memorySnapshots.isEmpty { current["memorySnapshots"] = session.memorySnapshots.map { $0.toDict() } } else { current.removeValue(forKey: "memorySnapshots") }
         if !session.compactionMetricsJSON.isEmpty { current["compactionMetricsJSON"] = session.compactionMetricsJSON } else { current.removeValue(forKey: "compactionMetricsJSON") }
+        if !session.npcProfiles.isEmpty { current["npcProfiles"] = session.npcProfiles.map { $0.toDict() } } else { current.removeValue(forKey: "npcProfiles") }
+        if !session.bookmarks.isEmpty { current["bookmarks"] = session.bookmarks.map { $0.toDict() } } else { current.removeValue(forKey: "bookmarks") }
+        if session.isTemporary { current["isTemporary"] = true } else { current.removeValue(forKey: "isTemporary") }
+        if session.autoCaptionImages { current["autoCaptionImages"] = true } else { current.removeValue(forKey: "autoCaptionImages") }
         if !session.backgroundTasks.isEmpty { current["backgroundTasks"] = session.backgroundTasks.map { $0.toDict() } } else { current.removeValue(forKey: "backgroundTasks") }
         if !session.autoCheckResults.isEmpty { current["autoCheckResults"] = session.autoCheckResults.map { $0.toDict() } } else { current.removeValue(forKey: "autoCheckResults") }
         if !session.compactedThroughMessageId.isEmpty { current["compactedThroughMessageId"] = session.compactedThroughMessageId } else { current.removeValue(forKey: "compactedThroughMessageId") }
@@ -2065,14 +2147,25 @@ final class Store: ObservableObject {
         }
         ensureGalleryModelSelection()
         let modelName = galleryModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !modelName.isEmpty, let provider = providers.first(where: { $0.models.contains(modelName) }) ?? providerForModel(modelName) else {
-            if !auto { galleryError = "请先在设置 → 模型与 API 添加可用的生图模型。" }
-            return
-        }
-        let key = resolveAPIKey(for: provider)
-        if provider.protocolName.lowercased() != "ollama" && key.trimmingCharacters(in: .whitespaces).isEmpty && !isLocalBaseURL(provider.baseURL) {
-            if !auto { galleryError = "未找到 API 密钥。请在设置 → 模型与 API 填入该通道的 API Key。" }
-            return
+        let providerKind = ImageProviderKind(rawValue: galleryProviderKind) ?? .openai
+        let provider: ProviderConfig?
+        let key: String
+        if providerKind == .openai {
+            guard !modelName.isEmpty, let p = providers.first(where: { $0.models.contains(modelName) }) ?? providerForModel(modelName) else {
+                if !auto { galleryError = "请先在设置 → 模型与 API 添加可用的生图模型。" }
+                return
+            }
+            provider = p
+            let k = resolveAPIKey(for: p)
+            if p.protocolName.lowercased() != "ollama" && k.trimmingCharacters(in: .whitespaces).isEmpty && !isLocalBaseURL(p.baseURL) {
+                if !auto { galleryError = "未找到 API 密钥。请在设置 → 模型与 API 填入该通道的 API Key。" }
+                return
+            }
+            key = k
+        } else {
+            let firstProvider = providers.first
+            provider = firstProvider
+            key = firstProvider.map { resolveAPIKey(for: $0) } ?? ""
         }
 
         let replaceMsg = replaceMessageId.flatMap { id in session.messages.first(where: { $0.id == id && !$0.imageURLs.isEmpty }) }
@@ -2122,14 +2215,38 @@ final class Store: ObservableObject {
         let finalQuality = galleryQuality == "默认" ? "" : galleryQuality
 
         do {
-            let generated = try await GalleryEngine.generate(
-                provider: provider,
-                model: modelName,
-                apiKey: key,
-                prompt: merged.prompt,
-                size: finalSize,
-                quality: finalQuality
-            )
+            let generated: GalleryGeneratedImage
+            if providerKind == .openai, let provider {
+                generated = try await GalleryEngine.generate(
+                    provider: provider,
+                    model: modelName,
+                    apiKey: key,
+                    prompt: merged.prompt,
+                    size: finalSize,
+                    quality: finalQuality
+                )
+            } else {
+                let endpoint: String
+                switch providerKind {
+                case .comfyui: endpoint = galleryComfyEndpoint
+                case .novelai: endpoint = galleryNovelAIEndpoint.isEmpty ? galleryImageCustomEndpoint : galleryNovelAIEndpoint
+                case .gemini: endpoint = galleryGeminiEndpoint.isEmpty ? galleryImageCustomEndpoint : galleryGeminiEndpoint
+                case .customHTTP: endpoint = galleryImageCustomEndpoint
+                case .openai: endpoint = provider?.baseURL ?? ""
+                }
+                let cfg = ImageProviderConfig(
+                    kind: providerKind,
+                    endpoint: endpoint,
+                    apiKey: key,
+                    model: providerKind == .comfyui ? (galleryComfyModel.isEmpty ? modelName : galleryComfyModel) : (modelName.isEmpty ? "image" : modelName),
+                    workflowJSON: galleryComfyWorkflow,
+                    customBodyTemplate: galleryImageCustomBody,
+                    negativePrompt: galleryNegativePrompt,
+                    size: finalSize,
+                    quality: finalQuality
+                )
+                generated = try await ImageProviderEngine.generate(cfg, prompt: merged.prompt, negative: galleryNegativePrompt)
+            }
             guard let live = sessions.first(where: { $0.key == session.key }), !live.isArchived else { return }
             if let anchorId = anchorMsg?.id, anchorId != (replaceMessageId ?? ""),
                let liveAnchor = live.messages.first(where: { $0.id == anchorId }),
@@ -2168,6 +2285,12 @@ final class Store: ObservableObject {
                 }
             }
             _ = persistSession(key: session.key)
+            if autoCaptionImages {
+                let targetId = replaceMessageId ?? live.messages.last(where: { !$0.imageURLs.isEmpty })?.id ?? ""
+                if !targetId.isEmpty {
+                    Task { [weak self] in await self?.captionImage(messageId: targetId) }
+                }
+            }
             if replaceMessageId == nil { galleryPrompt = "" }
             galleryError = nil
             if !auto { galleryNotice = "已生成配图「\(caption)」并保存到本地 media。" }
@@ -3759,8 +3882,8 @@ enum SelfTest {
             // 0.8.24 插件分类：内置插件独立于酒馆插件列表
             let builtinPlugins = pStore.plugins.filter { $0.builtin }
             let thirdPartyPlugins = pStore.plugins.filter { !$0.builtin }
-            check(builtinPlugins.count == 3 && thirdPartyPlugins.isEmpty && builtinPlugins.allSatisfy({ $0.manifest.group == "插件" }),
-                  "0.8.24 插件分类：内置插件（命运之骰 / 叙事阻尼器 / 剧情罗盘 + 原生侧边导演）不混入酒馆插件列表")
+            check(builtinPlugins.count == 5 && thirdPartyPlugins.isEmpty && builtinPlugins.allSatisfy({ $0.manifest.group == "插件" }),
+                  "0.8.24 插件分类：内置插件（命运之骰 / 叙事阻尼器 / 剧情罗盘 / 记忆簿 / 成就 + 原生侧边导演）不混入酒馆插件列表")
 
             // 0.8.27 扩展与插件分离：跨格式拦截、死权限标签清理、重扫不清空内存状态
             let stWrongDir = plugDir.appendingPathComponent("st-format-in-zip")
@@ -3789,8 +3912,8 @@ enum SelfTest {
             let pluginPageSectionsOK = sectionTitles == ["灯下插件", "快捷回复 / STScript"]
                 && !sectionTitles.contains(where: { $0.contains("SillyTavern") })
             let builtinCatalogTitles = BuiltinToolsCatalog.allBuiltin(plugins: pStore.plugins).map(\.title)
-            let builtinInPluginPageOK = builtinCatalogTitles.count == 4
-                && ["侧边导演", "命运之骰", "叙事阻尼器", "剧情罗盘"].allSatisfy { builtinCatalogTitles.contains($0) }
+            let builtinInPluginPageOK = builtinCatalogTitles.count == 6
+                && ["侧边导演", "命运之骰", "叙事阻尼器", "剧情罗盘", "记忆簿", "成就"].allSatisfy { builtinCatalogTitles.contains($0) }
             let pluginPageTitleRenamedOK = ExtensionSettingsPane.Section.plugins.rawValue == "灯下插件"
                 && !builtinCatalogTitles.contains(where: { $0.contains("原生插件") })
             check(pluginPageSectionsOK && builtinInPluginPageOK && pluginPageTitleRenamedOK,
@@ -4605,6 +4728,7 @@ enum SelfTest {
         }
 
         FeatureSelfTests.run(check: check)
+        MediumSelfTests.run(check: check)
 
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1

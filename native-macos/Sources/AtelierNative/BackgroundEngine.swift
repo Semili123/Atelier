@@ -1055,6 +1055,13 @@ extension Store {
         }
         out.append(contentsOf: scriptPromptInjections(for: session))
         out.append(contentsOf: compassPromptInjections(for: session))
+        if npcProfileInjection, !session.npcProfiles.isEmpty {
+            let recent = session.messages.suffix(4).map { MessageTextSanitizer.displayText($0.content) }.joined(separator: "\n")
+            let block = NPCProfileEngine.injectionBlock(profiles: session.npcProfiles, recentText: recent)
+            if !block.isEmpty {
+                out.append(PromptInjection(id: "npc-profiles", title: "人物档案", content: block, priority: 70, position: "system", depth: 0, role: "system", maxTokens: 400))
+            }
+        }
         return out
     }
 
