@@ -97,16 +97,26 @@ struct SidebarView: View {
 
                 Spacer()
 
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(Color.secondary.opacity(0.2))
-                        .frame(width: 22, height: 22)
-                        .overlay(Text(String(store.personaName.prefix(1))).font(.caption2))
-                    Text(store.personaName)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                Button {
+                    store.settingsTab = "persona"
+                    openNativeSettingsWindow()
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(Brand.accent.opacity(0.16))
+                            .frame(width: 22, height: 22)
+                            .overlay(
+                                Text(String(store.resolvedPersonaName(for: store.currentSession).prefix(1)))
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Brand.accent)
+                            )
+                        Text(store.resolvedPersonaName(for: store.currentSession))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                .help("当前用户人格")
+                .buttonStyle(.plain)
+                .help("设置玩家名字与身份")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)

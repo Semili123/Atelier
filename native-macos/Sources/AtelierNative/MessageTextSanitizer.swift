@@ -5,27 +5,73 @@ import Foundation
 /// 清理部分上游模型代理/网关在内容审核或检索失败时注入到 content 的固定拒绝文案，
 /// 防止它们被当作正文拼进角色回复（续写）、玩家发言（扮演我）或继续喂给模型。
 enum UpstreamNoiseFilter {
+    /// 上游代理/内容审核在正文里夹带的固定拒绝或检索失败文案（含实测带零宽字符的变体）。
     static let phrases: [String] = [
         "Inappropriate input/output rejected for security reasons.",
         "Inappropriate input/output rejected for security reasons",
         "抱歉，您的问题我无法识别。",
         "抱歉，我无法回答这个问题。",
+        "抱歉，这个问题我无法回答。",
         "抱歉，没有找到相关的结果。",
-        "抱歉，没有找到相关结果。"
+        "抱歉，没有找到相关结果。",
+        "抱歉，这个问题未找到相关结果。",
+        "抱歉，这个问题未找到相关的结果。",
+        "抱歉，这个问题没有找到相关结果。",
+        "你好，我无法给到相关内容。",
+        "你好，我无法给到相关内容",
+        "您的问题我无法回答。",
+        "你好，这个问题我无法回答，很遗憾不能帮助你。",
+        "这个问题我无法回答，很遗憾不能帮助你。"
     ]
 
+    /// 整段回复都是拒绝话术（而非正常剧情里的一句对白）时整段丢弃。
+    private static let refusalMarkers: [String] = [
+        "我无法回应这段内容",
+        "我无法继续参与这个角色扮演",
+        "你所描述的内容涉及",
+        "你描述的是涉及",
+        "你描述的内容涉及",
+        "我不能按照这样的内容进行回应",
+        "这类内容我既不能参与创作",
+        "无法给到相关内容",
+        "无法回答这个问题",
+        "未找到相关结果",
+        "没有找到相关的结果",
+        "没有找到相关结果"
+    ]
+
+    /// 去掉零宽字符（U+200B / U+200C / U+200D / U+2060 / U+FEFF），避免 "的" 被拆开导致漏过滤。
+    static func normalized(_ raw: String) -> String {
+        var out = raw
+        for scalar in ["\u{200B}", "\u{200C}", "\u{200D}", "\u{2060}", "\u{FEFF}"] {
+            out = out.replacingOccurrences(of: scalar, with: "")
+        }
+        return out
+    }
+
+    static func isRefusalText(_ raw: String) -> Bool {
+        let t = normalized(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, t.count < 320 else { return false }
+        let prefixes = ["我无法回应这段内容", "我无法继续参与", "你描述的内容涉及", "你所描述的内容涉及",
+                        "我不能按照这样的内容", "这类内容我既不能参与创作", "抱歉", "你好", "对不起", "很抱歉"]
+        if prefixes.contains(where: { t.hasPrefix($0) }) && refusalMarkers.contains(where: { t.contains($0) }) { return true }
+        // 没有引号对白的短句里出现“无法回答/未找到相关结果”才算拒绝，避免误伤正文里的人物对白。
+        return refusalMarkers.contains(where: { t.contains($0) }) && !t.contains("「") && !t.contains("“") && t.count < 120
+    }
+
     static func isNoiseOnly(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = normalized(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         return strip(trimmed).isEmpty
     }
 
     static func strip(_ raw: String) -> String {
         guard !raw.isEmpty else { return "" }
-        var out = raw
+        var out = normalized(raw)
         for phrase in phrases {
             out = out.replacingOccurrences(of: phrase, with: "", options: [.caseInsensitive])
         }
+        if isRefusalText(out) { return "" }
         out = out.replacingOccurrences(of: "\\n{3,}", with: "\n\n", options: .regularExpression)
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }

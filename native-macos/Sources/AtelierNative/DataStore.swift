@@ -89,6 +89,10 @@ final class Store: ObservableObject {
 
     // 对话状态
     @Published var draftText: String = ""
+    /// 「生成候选项」：可点击填入输入框的候选玩家发言
+    @Published var candidateReplies: [String] = []
+    @Published var isGeneratingCandidates: Bool = false
+    private var candidateTask: Task<Void, Never>?
     @Published var isGenerating: Bool = false
     @Published var streamingText: String = ""
     @Published var promptSummary: PromptSummary? = nil
@@ -748,6 +752,7 @@ final class Store: ObservableObject {
 
     func selectSession(_ item: SessionItem) {
         if isGenerating { stopGenerating() }
+        clearCandidateReplies()
         selectedCharacterId = item.characterId
         selectedSessionKey = item.key
         hydrateMvuIfNeeded(for: item.key, persist: false)
@@ -1014,6 +1019,12 @@ final class Store: ObservableObject {
             statusBanner = "归档会话只读，请选择进行中的会话再继续对话。"
             return
         }
+        if isGeneratingCandidates {
+            candidateTask?.cancel()
+            candidateTask = nil
+            isGeneratingCandidates = false
+            candidateReplies = []
+        }
         let mergedExtra = consumePendingSystemInstruction(extraInstruction)
         if session.characterId.hasPrefix("group:") {
             sendGroupMessage(rawText, extraInstruction: mergedExtra)
@@ -1038,6 +1049,7 @@ final class Store: ObservableObject {
         guard let updated = sessions.first(where: { $0.key == session.key }) else { return }
         _ = persistSession(key: session.key)
         draftText = ""
+        clearCandidateReplies()
         let built = buildPromptForCurrent(character: character, session: updated, history: updated.messages, extraInstruction: mergedExtra)
         beginGeneration(
             sessionKey: session.key,
@@ -1081,6 +1093,11 @@ final class Store: ObservableObject {
     }
 
     /// 紧接最后一条角色回复继续续写（SillyTavern Continue）。
+    ///
+    /// 实测部分上游（DeepSeek-Flash-1214 代理）对“完整上下文 + 末尾续写指令”会返回
+    /// content_filter；而直接把对话截到该条 assistant 消息、末尾不再追加任何 user/system
+    /// 指令时，模型会自然接着写下去。因此默认续写不再发送额外指令；只有调用方显式提供
+    /// 附加指令时才走原路径。
     func continueLastMessage(extraInstruction: String = "") {
         guard !isGenerating else { return }
         guard let session = currentSession, !session.isArchived else {
@@ -1098,18 +1115,17 @@ final class Store: ObservableObject {
         guard let character = currentCharacter else { return }
         guard let (provider, model, key) = validateProviderAndKey() else { return }
         captureAutoCheckpoint("续写前")
-        let baseInstruction = """
-        请紧接上一条角色回复的结尾自然续写，保持角色口吻、时态、文风与情境连贯；不要重复已经写过的内容，不要重新开场，也不要代替 {{user}} 发言或行动。只输出续写的正文，不要输出任何解释、思考过程或拒绝说明。
-        """
         let combinedExtra = consumePendingSystemInstruction(extraInstruction)
-        let instruction = combinedExtra.isEmpty ? baseInstruction : baseInstruction + "\n\n[附加指令]\n" + combinedExtra
+        // 仅保留到被续写的那条 assistant 消息，确保请求末尾是 assistant 且上下文连贯。
+        let history = Array(session.messages.prefix(through: idx))
         let built = buildPromptForCurrent(
             character: character,
             session: session,
-            history: session.messages,
-            extraInstruction: instruction,
+            history: history,
+            extraInstruction: combinedExtra,
             generationType: "continue"
         )
+        clearCandidateReplies()
         beginGeneration(
             sessionKey: session.key,
             target: .continueLast(messageIndex: idx),
@@ -1120,43 +1136,112 @@ final class Store: ObservableObject {
         )
     }
 
-    /// 让 AI 以玩家身份写出下一条发言（SillyTavern Impersonate）。
+    /// 兼容旧入口（快捷回复 / STScript 的 /impersonate）：统一走「生成候选项」。
     func impersonateNext(extraInstruction: String = "") {
-        guard !isGenerating else { return }
+        generateCandidateReplies(extraInstruction: extraInstruction)
+    }
+
+    /// 「生成候选项」：以玩家身份并行生成 2–3 条候选发言，点击候选项填入输入框。
+    func generateCandidateReplies(extraInstruction: String = "") {
+        guard !isGenerating, !isGeneratingCandidates else { return }
         guard let session = currentSession, !session.isArchived else {
-            statusBanner = "归档会话只读，无法扮演。"
+            statusBanner = "归档会话只读，无法生成候选发言。"
             return
         }
         if session.characterId.hasPrefix("group:") {
-            statusBanner = "群聊暂不支持代写玩家发言，请在单聊会话中使用。"
+            statusBanner = "群聊暂不支持生成候选发言，请在单聊会话中使用。"
             return
         }
-        guard let character = currentCharacter else { return }
+        guard let last = lastAssistantMessage else {
+            statusBanner = "还没有角色回复，无法生成候选发言。"
+            return
+        }
         guard let (provider, model, key) = validateProviderAndKey() else { return }
-        let persona = userPersonas.first(where: { $0.id == (session.contextBinding?.personaId ?? defaultPersonaId) }) ?? userPersonas.first
-        let speaker = (persona?.name ?? personaName).trimmingCharacters(in: .whitespacesAndNewlines)
-        let who = speaker.isEmpty ? "玩家" : speaker
-        let baseInstruction = """
-        现在请你完全代入玩家「\(who)」的身份，直接写出玩家接下来的一条发言或行动。
-        只输出该玩家消息的正文，不要代替角色回应、不要续写角色台词，不要添加「\(who)：」之类的前缀，也不要输出任何解释、思考过程或拒绝说明。
-        """
-        let combinedExtra = consumePendingSystemInstruction(extraInstruction)
-        let instruction = combinedExtra.isEmpty ? baseInstruction : baseInstruction + "\n\n[附加指令]\n" + combinedExtra
-        let built = buildPromptForCurrent(
-            character: character,
-            session: session,
-            history: session.messages,
-            extraInstruction: instruction,
-            generationType: "impersonate"
-        )
-        beginGeneration(
-            sessionKey: session.key,
-            target: .appendUser,
-            prompt: built,
-            provider: provider,
-            model: model,
-            apiKey: key
-        )
+        let sessionKey = session.key
+        let who = resolvedPersonaName(for: session)
+        let charName = resolvedCharacterName(for: session)
+        let baseText = resolveIdentityText(MessageTextSanitizer.displayText(last.content), sessionKey: sessionKey)
+        guard !baseText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            statusBanner = "最后一条角色回复没有可用正文，无法生成候选发言。"
+            return
+        }
+        let extra = consumePendingSystemInstruction(extraInstruction)
+        let preset = currentPreset
+        let baseTemp = max(0.3, min(1.2, preset?.temperature ?? 0.9))
+        let topP = preset?.topP ?? 0.95
+        let temps = [baseTemp, min(1.15, baseTemp + 0.12), max(0.4, baseTemp - 0.08)]
+        let tails = CandidateEngine.tailLengths
+        isGeneratingCandidates = true
+        candidateReplies = []
+        statusBanner = "正在生成候选发言…"
+        candidateTask?.cancel()
+        candidateTask = Task { [weak self] in
+            guard let self else { return }
+            var collected: [String] = []
+            await withTaskGroup(of: (Int, String?).self) { group in
+                for i in 0..<3 {
+                    let tail = tails[i]
+                    let temp = temps[i]
+                    group.addTask {
+                        let result = await CandidateEngine.generateOne(
+                            provider: provider, apiKey: key, model: model,
+                            userName: who, charName: charName, lastAssistantText: baseText,
+                            tailLength: tail, temperature: temp, topP: topP,
+                            maxTokens: 320, extraInstruction: extra
+                        )
+                        return (i, result)
+                    }
+                }
+                var buffer: [Int: String] = [:]
+                for await (i, r) in group { if let r { buffer[i] = r } }
+                for i in 0..<3 { if let r = buffer[i] { collected.append(r) } }
+            }
+            if collected.isEmpty, !Task.isCancelled {
+                // 兜底：更短上下文 + 两个温度再试一次，提高上游审核抖动时的成功率。
+                await withTaskGroup(of: String?.self) { group in
+                    for temp in [0.9, 1.0] {
+                        group.addTask {
+                            await CandidateEngine.generateOne(
+                                provider: provider, apiKey: key, model: model,
+                                userName: who, charName: charName, lastAssistantText: baseText,
+                                tailLength: 420, temperature: temp, topP: topP,
+                                maxTokens: 260, extraInstruction: ""
+                            )
+                        }
+                    }
+                    var buffer: [String] = []
+                    for await r in group { if let r { buffer.append(r) } }
+                    collected = buffer
+                }
+            }
+            self.isGeneratingCandidates = false
+            self.candidateTask = nil
+            guard !Task.isCancelled, self.currentSession?.key == sessionKey else { return }
+            var unique: [String] = []
+            for r in collected where !unique.contains(where: { CandidateEngine.isSimilar($0, r) }) {
+                unique.append(r)
+            }
+            if unique.isEmpty {
+                self.statusBanner = "候选发言未生成：上游内容审核拦截或模型没有返回可用正文，可重试或切换模型。"
+                return
+            }
+            self.candidateReplies = unique
+            if self.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.draftText = unique[0]
+            }
+            self.statusBanner = "已生成 \(unique.count) 条候选发言，点击候选项可填入输入框。"
+        }
+    }
+
+    /// 点击候选项：填入输入框，保留候选条以便切换。
+    func applyCandidate(_ index: Int) {
+        guard candidateReplies.indices.contains(index) else { return }
+        draftText = candidateReplies[index]
+        statusBanner = "已填入候选项，可修改后发送。"
+    }
+
+    func clearCandidateReplies() {
+        candidateReplies = []
     }
 
     func beginGeneration(
@@ -1261,9 +1346,10 @@ final class Store: ObservableObject {
                 self.flushStreamText()
                 self.finishGeneration(sessionKey: sessionKey, target: target, text: self.streamBuffer, stopped: true)
             } catch {
-                                self.flushStreamText()
+                self.flushStreamText()
                 let partial = self.streamBuffer
-                if partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let usable = UpstreamNoiseFilter.strip(partial)
+                if usable.isEmpty {
                     self.isGenerating = false
                     self.generationTask = nil
                     self.streamingText = ""
@@ -1271,7 +1357,9 @@ final class Store: ObservableObject {
                     self.statusBanner = "生成失败：\(error.localizedDescription)"
                 } else {
                     self.finishGeneration(sessionKey: sessionKey, target: target, text: partial, stopped: false)
-                    self.statusBanner = "生成中断，已保留已生成内容：\(error.localizedDescription)"
+                    if self.statusBanner == nil {
+                        self.statusBanner = "生成中断，已保留已生成内容：\(error.localizedDescription)"
+                    }
                 }
             }
         }
@@ -1293,6 +1381,12 @@ final class Store: ObservableObject {
 
     func stopGenerating() {
         generationTask?.cancel()
+        if isGeneratingCandidates {
+            candidateTask?.cancel()
+            candidateTask = nil
+            isGeneratingCandidates = false
+            statusBanner = "已停止生成候选项。"
+        }
     }
 
     private func finishGeneration(sessionKey: String, target: GenerationTarget, text: String, stopped: Bool) {
@@ -2686,6 +2780,32 @@ enum SelfTest {
         check(UpstreamNoiseFilter.strip(noisyContinuation) == "妈妈别过脸去。", "上游拒绝文案过滤：保留正常正文，移除中英文固定噪音")
         check(UpstreamNoiseFilter.isNoiseOnly("抱歉，没有找到相关的结果。") && !UpstreamNoiseFilter.isNoiseOnly("她笑了笑。"), "上游拒绝文案过滤：纯噪音可识别，正常正文不误伤")
         check(MessageTextSanitizer.displayText("她含了一会儿，察觉到Inappropriate input/output rejected for security reasons") == "她含了一会儿，察觉到", "displayText 清理既有历史消息中混入的上游拒绝文案")
+        let zwNoise = "抱歉，这个问题没有找到相关\u{200B}结果。你好，我无法给到相关内容。她低下头笑了。"
+        check(UpstreamNoiseFilter.strip(zwNoise) == "她低下头笑了。", "上游拒绝文案过滤：覆盖零宽字符变体与「无法给到相关内容」等新文案")
+        check(UpstreamNoiseFilter.isNoiseOnly("抱歉，这个问题未找到相关的结果。") && UpstreamNoiseFilter.strip("我无法继续参与这个角色扮演。你描述的内容涉及乱伦，我不能回应。") == "", "上游拒绝文案过滤：整段拒绝话术会被整体丢弃")
+
+        // 0.8.18：生成候选项（玩家视角短提示词 + 去噪/去前缀 + 近似去重）
+        let candMsgs = CandidateEngine.buildMessages(userName: "龙飞", lastAssistantText: "前文" + String(repeating: "甲", count: 1200), tailLength: 900)
+        let candSystem = candMsgs.first?.content ?? ""
+        let candUser = candMsgs.last?.content ?? ""
+        check(candMsgs.count == 2 && candSystem == "你叫龙飞。下面是对方刚才对你说的话，请以龙飞的身份自然回复对方。" && candUser.count == 900 && candUser.hasPrefix("甲"),
+              "生成候选项提示词：玩家视角短系统提示词 + 仅截取最近 900 字角色回复（不携带会触发审核的世界书与元指令）")
+        let candClean = CandidateEngine.sanitize("龙飞：{{user}}推开门。「<char>，我回来了。」", userName: "龙飞", charName: "阿雨")
+        check(candClean == "龙飞推开门。「阿雨，我回来了。」", "候选项清理：去掉「玩家名：」前缀并替换 {{user}}/<char> 身份宏")
+        let candNoisy = CandidateEngine.sanitize("抱歉，这个问题未找到相关\u{200B}结果。你好，我无法给到相关内容。", userName: "龙飞", charName: "阿雨")
+        check(candNoisy == "", "候选项清理：上游拒绝/检索失败噪音整条丢弃，不填入输入框")
+        check(CandidateEngine.isSimilar("妈，我回来了。", "妈 我回来了") && !CandidateEngine.isSimilar("妈，我回来了。", "我转身关上门。"), "候选项去重：近似重复合并、不同候选保留")
+        let candMsgsEmptyName = CandidateEngine.buildMessages(userName: "   ", lastAssistantText: "你好。")
+        check(candMsgsEmptyName.first?.content.hasPrefix("你叫玩家。") == true, "候选项提示词：玩家名为空时回退为「玩家」")
+
+        // content_filter 完成原因识别（非流式抛错、流式映射为错误，不再把拒绝文案当正文）
+        let filterData = "{\"choices\":[{\"finish_reason\":\"content_filter\",\"message\":{\"role\":\"assistant\",\"content\":\"你好，我无法给到相关内容。\"}}]}".data(using: .utf8)!
+        var filterThrew = false
+        if case .failure = Result(catching: { try ChatEngine.parseOpenAICompletion(filterData) }) { filterThrew = true }
+        let filterLine = ChatEngine.parseOpenAILine("data: {\"choices\":[{\"finish_reason\":\"content_filter\",\"delta\":{}}]}")
+        var filterLineError = false
+        if case .error = filterLine { filterLineError = true }
+        check(filterThrew && filterLineError, "content_filter 完成原因：非流式与流式均识别为上游审核错误")
 
         // 0.8.17：续写 / 扮演我的提示词以 user 指令轮结尾，历史中的 <user> 已替换
         let directiveHistory = [
@@ -2703,6 +2823,21 @@ enum SelfTest {
                 generationType: type
             )).messages
         }
+        // 续写默认不追加任何指令：请求末尾是 assistant 消息，避免触发上游 content_filter
+        let continueDefault = PromptEngine.assemble(PromptEngine.Input(
+            card: fixtureCard, preset: fixturePreset, userName: "龙飞", userDescription: "",
+            history: directiveHistory, contextLength: 4096, extraInstruction: "",
+            worldBooks: [], sessionWorldBookIds: [], memorySummary: "", memoryBook: [],
+            ragDocuments: [], sessionMacroVariables: [:], globalMacroVariables: [:],
+            extensions: [], textRules: [], model: "fixture-model", contextBudgetRatio: 0.5,
+            ragTopK: 4, vectorEnabled: false, sessionMessages: directiveHistory,
+            generationType: "continue"
+        )).messages
+        check(continueDefault.last?.role == "assistant" && continueDefault.last?.content.contains("龙飞，你回来了") == true
+              && !continueDefault.contains(where: { $0.role == "system" && $0.content.contains("[本轮指令]") })
+              && !continueDefault.contains(where: { $0.role == "user" && $0.content.contains("续写") }),
+              "默认续写：不再追加末尾 user/system 指令，请求以 assistant 结尾自然续写")
+
         let continueTurns = assembleDirective("continue", "请紧接上文续写，只输出正文。")
         let impersonateTurns = assembleDirective("impersonate", "请以玩家龙飞的身份写玩家下一条发言。")
         let historyNoTag = directiveHistory.allSatisfy { msg in
@@ -2789,6 +2924,41 @@ enum SelfTest {
                     check(deletedOK && gone && activeAfterDelete == 2 && isoStore.currentSession != nil, "删除进行中会话：仅删除目标会话，其他会话仍可用")
                 }
             }
+        }
+        // 0.8.18：玩家名字可任意设置、多身份、默认切换、本局绑定与持久化
+        let pid1 = isoStore.savePersona(id: nil, name: "  龙飞  ", description: "普通青年", makeDefault: true)
+        let personaSaved = pid1 != nil && isoStore.defaultPersonaId == pid1 && isoStore.personaName == "龙飞"
+            && isoStore.userPersonas.contains(where: { $0.id == pid1 && $0.name == "龙飞" && $0.description == "普通青年" })
+        check(personaSaved, "玩家身份：新建身份后名字生效为默认玩家名并进入 userPersonas")
+        isoStore.reloadFromDisk()
+        check(isoStore.personaName == "龙飞" && isoStore.userPersonas.contains(where: { $0.id == pid1 && $0.name == "龙飞" }),
+              "玩家身份：lib.directory 持久化后重载仍保留自定义名字「龙飞」")
+        if let pid1 {
+            let renamed = isoStore.savePersona(id: pid1, name: "  阿明  ", description: "改名后的玩家设定", makeDefault: false)
+            let pid2 = isoStore.savePersona(id: nil, name: "小李", description: "", makeDefault: false)
+            let renamedOK = renamed == pid1 && isoStore.personaName == "阿明" && isoStore.defaultPersonaId == pid1
+            let switched = pid2 != nil && isoStore.setDefaultPersona(pid2!) && isoStore.personaName == "小李" && isoStore.defaultPersonaId == pid2
+            check(renamedOK && switched, "玩家身份：可把名字改成任意文本，并可切换默认身份")
+            if let pid2, let sessionKey = isoStore.sessions.first(where: { $0.characterId == isoCard.id })?.key {
+                let bound = isoStore.setPersona(pid1, forSessionKey: sessionKey)
+                let boundSession = isoStore.sessions.first(where: { $0.key == sessionKey })
+                let resolved = isoStore.resolvedPersonaName(for: boundSession)
+                check(bound && resolved == "阿明" && boundSession?.contextBinding?.personaId == pid1,
+                      "玩家身份：本局可单独绑定身份，resolvedPersonaName 优先使用本局绑定（阿明）")
+                isoStore.reloadFromDisk()
+                let reloaded = isoStore.sessions.first(where: { $0.id == boundSession?.id })
+                check(reloaded?.contextBinding?.personaId == pid1 && isoStore.resolvedPersonaName(for: reloaded) == "阿明",
+                      "玩家身份：本局绑定写入会话分片并在重载后保留")
+            } else {
+                check(false, "玩家身份：本局可单独绑定身份")
+                check(false, "玩家身份：本局绑定写入会话分片并在重载后保留")
+            }
+            let deletedDefault = isoStore.deletePersona(pid2!)
+            check(deletedDefault && isoStore.defaultPersonaId == isoStore.userPersonas.first?.id && isoStore.personaName == "龙飞"
+                  && !isoStore.sessions.contains(where: { $0.contextBinding?.personaId == pid2 }),
+                  "玩家身份：删除默认身份后回退到剩余身份并清理绑定")
+        } else {
+            check(false, "玩家身份：可把名字改成任意文本，并可切换默认身份")
         }
         try? FileManager.default.removeItem(at: isoDir)
 

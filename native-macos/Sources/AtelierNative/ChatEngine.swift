@@ -141,6 +141,9 @@ enum ChatEngine {
         if let text = first["text"] as? String, !text.isEmpty {
             return .delta(text)
         }
+        if (first["finish_reason"] as? String) == "content_filter" || (first["finish_reason"] as? String) == "sensitive" {
+            return .error("上游内容审核拦截了这次请求，未返回可用正文。")
+        }
         return .ignore
     }
 
@@ -289,6 +292,10 @@ enum ChatEngine {
         guard let choices = obj["choices"] as? [[String: Any]], let first = choices.first,
               let message = first["message"] as? [String: Any] else {
             throw ChatEngineError.server("上游响应缺少 choices[0].message")
+        }
+        let finishReason = (first["finish_reason"] as? String)?.lowercased() ?? ""
+        if finishReason == "content_filter" || finishReason == "sensitive" {
+            throw ChatEngineError.server("上游内容审核拦截了这次请求，未返回可用正文。")
         }
         if let content = message["content"] as? String, !content.isEmpty { return content }
         if let reasoning = message["reasoning_content"] as? String, !reasoning.isEmpty {

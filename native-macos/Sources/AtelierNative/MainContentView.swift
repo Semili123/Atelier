@@ -895,6 +895,7 @@ struct ComposerFooter: View {
             CharacterOptionsBar()
             QuickReplyBarView()
             messageActionBar
+            candidateBar
 
             VStack(spacing: 0) {
                 ZStack(alignment: .topLeading) {
@@ -947,6 +948,64 @@ struct ComposerFooter: View {
                 y: editorFocused ? 6 : 4
             )
             .motion(Motion.hover, value: editorFocused)
+        }
+    }
+
+    @ViewBuilder
+    private var candidateBar: some View {
+        if !store.candidateReplies.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "wand.and.stars")
+                        .font(.caption)
+                        .foregroundStyle(Brand.accent)
+                    Text("候选发言")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text("点击任意一条填入输入框，可继续修改")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                    Spacer()
+                    Button("清空") { store.clearCandidateReplies() }
+                        .lmButton(.ghost, size: .mini)
+                }
+                ForEach(Array(store.candidateReplies.enumerated()), id: \.offset) { idx, text in
+                    Button {
+                        store.applyCandidate(idx)
+                        editorFocused = true
+                    } label: {
+                        HStack(alignment: .top, spacing: 8) {
+                            Text("\(idx + 1)")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Brand.accent)
+                                .frame(width: 18, height: 18)
+                                .background(Brand.accent.opacity(0.14), in: Circle())
+                            Text(text)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.primary)
+                                .lineLimit(3)
+                                .multilineTextAlignment(.leading)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.35), lineWidth: 0.75)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(10)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.75)
+            )
+            .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
     }
 
@@ -1207,13 +1266,21 @@ struct ComposerFooter: View {
                 .help("紧接最后一条角色回复继续写完（不重复已写内容）")
 
                 Button {
-                    store.impersonateNext()
+                    store.generateCandidateReplies()
                 } label: {
-                    Label("扮演我", systemImage: "person.wave.2")
+                    HStack(spacing: 5) {
+                        if store.isGeneratingCandidates {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Image(systemName: "wand.and.stars")
+                        }
+                        Text(store.isGeneratingCandidates ? "生成中…" : "生成候选项")
+                    }
                 }
                 .lmButton(.ghost, size: .mini)
-                .disabled(store.currentSession == nil || store.currentSession?.isArchived == true)
-                .help("让 AI 以你的身份写出下一条发言（Impersonate）")
+                .disabled(store.isGenerating || store.isGeneratingCandidates || store.currentSession == nil || store.currentSession?.isArchived == true || store.lastAssistantMessage == nil)
+                .help("以你的身份生成几条候选发言，点击候选项填入输入框")
 
                 if let last = store.lastAssistantMessage, last.versionCount > 1 {
                     HStack(spacing: 4) {

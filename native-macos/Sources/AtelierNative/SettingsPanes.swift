@@ -16,6 +16,7 @@ struct NativeSettingsRootView: View {
     private let groups: [(String, [SettingsNavItem])] = [
         ("AI 与叙事", [
             SettingsNavItem(id: "model", title: "模型与 API", icon: "cpu"),
+            SettingsNavItem(id: "persona", title: "玩家身份", icon: "person.crop.circle.fill"),
             SettingsNavItem(id: "prompts", title: "提示词预设", icon: "text.alignleft"),
             SettingsNavItem(id: "memory", title: "世界书与记忆", icon: "book.closed.fill"),
             SettingsNavItem(id: "groups", title: "群聊", icon: "person.3.fill")
@@ -37,6 +38,7 @@ struct NativeSettingsRootView: View {
             Divider()
             Group {
                 switch store.settingsTab {
+                case "persona": PersonaSettingsPane()
                 case "prompts": PromptSettingsPane()
                 case "memory": LoreSettingsPane()
                 case "appearance": AppearanceSettingsPane()
