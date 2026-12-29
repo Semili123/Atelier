@@ -315,7 +315,7 @@ def write_readme(path: Path, version: str, arch: str, source_commit: str, target
     if target == TARGET_NATIVE:
         path.write_text(f"""# 灯下 Fablewick {version} macOS {arch}
 
-灯下（Fablewick）的纯 AppKit / SwiftUI 原生版（无 WKWebView，不依赖 Tauri 网页壳）。应用与图标已完成品牌升级；为保持数据目录（`com.atelier.mac`）、API Key 与自动升级链路连续，技术包名仍沿用 `Atelier.app` 与 `Atelier-<版本>-macos-{arch}.zip`。本包由统一迭代发布脚本生成于 {stamp}，对应 Git 提交 `{source_commit}`。
+灯下（Fablewick）的纯 AppKit / SwiftUI 原生版（无 WKWebView，不依赖 Tauri 网页壳）。**本项目开源、仅面向 macOS（不跨平台）、永久免费**（许可证见仓库根目录 `LICENSE`，MIT）。应用与图标已完成品牌升级；为保持数据目录（`com.atelier.mac`）、API Key 与自动升级链路连续，技术包名仍沿用 `Atelier.app` 与 `Atelier-<版本>-macos-{arch}.zip`。本包由统一迭代发布脚本生成于 {stamp}，对应 Git 提交 `{source_commit}`。
 
 ## 当前能力
 - 三栏原生界面：左侧「人物卡 + 游玩会话」统一侧栏，中栏「对话 / 画廊」与输入区，右栏「酒馆状态 / 本局设置 / 提示词诊断 / 人物卡详情」；`⌘,` 设置窗口升级为左侧分组导航 + 卡片化排版（模型与 API、提示词预设、世界书与记忆、外观与阅读、扩展与语音、数据与备份）
@@ -332,8 +332,17 @@ def write_readme(path: Path, version: str, arch: str, source_commit: str, target
 ## 使用
 解压后将 `Atelier.app` 拖入“应用程序”（系统显示名称为「灯下」）。这是未公证的本地开发版（ad-hoc 签名，SHA-256 与 codesign 校验见 `SHA256SUMS`），首次打开请右键选择“打开”。首次使用请在「设置 → 模型与 API」中配置通道并填入 API Key。
 
-## 尚未移植
-MVU 后台结算、剧情罗盘/故事导演/AI 检定联动、叙事阻尼器与候选分支重写（第 4 批主线）；`.charx` 直接导入暂只提示不支持；旧 Tauri 的 state 备份格式需先在旧版导入后重新导出原生备份包。
+## 从源码构建（macOS 14+，Apple Silicon）
+```bash
+cd source/native-macos
+swift build -c release          # 或 ./scripts/build_app.sh 生成并签名 build/AtelierNative.app
+```
+本仓库无第三方 Swift 依赖，只用系统框架（AppKit / SwiftUI / JavaScriptCore 等）。
+
+## 已知限制与规划
+- 仅支持 macOS（Apple Silicon，arm64），不做跨平台；永久免费，无付费档。
+- 安装包为 ad-hoc 签名、未公证，首次打开需右键「打开」。
+- 尚未实现：语音输入（STT）、Live2D 虚拟形象（最低优先级）、插件 `modelCall` 宿主 op（可选）；旧 Tauri 的 state 备份格式需先在旧版导入后重新导出原生备份包。
 
 ## 版本与清理规则
 主文件夹只保留当前版本；旧压缩包自动归档到 `archive/` 并限制保留数量，旧中间发布目录与开发构建副本自动清理。数据目录（用户聊天与配置）不受清理影响。

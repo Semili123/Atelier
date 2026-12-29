@@ -1,5 +1,8 @@
 # Atelier Native（方案 B 原生 macOS 版）
 
+> **项目定位：开源（MIT，见仓库根 `LICENSE`）、仅支持 macOS（不跨平台）、永久免费（无付费档）。**
+> 从源码构建：`cd source/native-macos && swift build -c release`（macOS 14+，Apple Silicon，无第三方 Swift 依赖），或用 `./scripts/build_app.sh` 生成 `build/AtelierNative.app`。
+
 这是 Atelier 的**纯 AppKit / SwiftUI 原生主界面**，不含 WKWebView、不使用 Tauri 网页壳，当前已接管统一发布流程（默认发布目标 `native`）：使用本机配置的模型接口流式生成，并把消息原子写回当前会话分片。
 
 - 版本号唯一来源：`native-macos/VERSION`（`scripts/iterate_release.py` 自动升版并写入 Info.plist）。
