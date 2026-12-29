@@ -4183,6 +4183,14 @@ enum SelfTest {
         check(bgRuleText.contains("BG_UPDATE_RULE_MARKER") && !bgRuleText.contains("BG_CODE_RULE_MARKER") && !bgRuleText.contains("BG_INIT_MARKER"),
               "0.8.31 后台变量结算读取 [mvu_update] 规则，但不读取 [mvu_code] 与 [InitVar]")
 
+        // 0.8.32 内置指南与当前能力同步
+        let skillGuide = Store.builtinSkillGuides["skill-authoring"] ?? ""
+        let writingGuide = Store.builtinSkillGuides["writing-skill-authoring"] ?? ""
+        let mvuGuide = Store.builtinSkillGuides["mvu-authoring"] ?? ""
+        let regexGuide = Store.builtinSkillGuides["regex-authoring"] ?? ""
+        check(skillGuide.contains("references/*.md") && skillGuide.contains("[skill-ref:") && skillGuide.contains("按会话逐项关闭") && !skillGuide.contains("没有参考文件") && !skillGuide.contains("灯下不支持参考文件") && !skillGuide.contains("只有「名称 + 正文」") && writingGuide.contains("自动注入主对话") && writingGuide.contains("references/xxx.md") && !writingGuide.contains("不会在主对话生成时自动加载") && !writingGuide.contains("只需「名称 + 正文」") && mvuGuide.contains("[mvu_update]") && mvuGuide.contains("$meta.limits") && regexGuide.contains("三层规则") && regexGuide.contains("试跑预览"),
+              "0.8.32 内置指南文案与当前 Skill/MVU/正则能力一致（参考文件、写作 Skill 自动注入、[skill-ref]、$meta 规则、三层正则）")
+
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1
     }
