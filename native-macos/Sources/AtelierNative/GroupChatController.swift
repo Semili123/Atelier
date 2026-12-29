@@ -231,6 +231,8 @@ extension Store {
         }
         guard let updated = sessions.first(where: { $0.key == session.key }) else { return }
         _ = persistSession(key: session.key)
+        pluginManager.emit("message_sent", payload: ["text": text, "messageId": userMsg.id, "role": "user"])
+        emitSTEvent("message_sent", text: text, extra: ["messageId": userMsg.id])
         draftText = ""
         let built = buildGroupPrompt(group: group, session: updated, speaker: speaker, history: updated.messages)
         promptDiagnostics = built.diagnostics

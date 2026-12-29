@@ -235,7 +235,15 @@ extension Store {
         }
         src["extensions"] = ext
         d["sourceData"] = src
+        if let thData = card.externalTavernHelperJSON.data(using: .utf8), let thObj = try? JSONSerialization.jsonObject(with: thData) as? [String: Any], !thObj.isEmpty {
+            ext["tavern_helper"] = thObj
+        } else {
+            ext.removeValue(forKey: "tavern_helper")
+        }
+        src["extensions"] = ext
+        d["sourceData"] = src
         if !card.externalDshTavernJSON.isEmpty { d["externalDshTavernJSON"] = card.externalDshTavernJSON } else { d.removeValue(forKey: "externalDshTavernJSON") }
+        if !card.externalTavernHelperJSON.isEmpty { d["externalTavernHelperJSON"] = card.externalTavernHelperJSON } else { d.removeValue(forKey: "externalTavernHelperJSON") }
         if !card.regexScripts.isEmpty { d["regexScripts"] = RegexRuleCodec.storedArray(card.regexScripts) } else { d.removeValue(forKey: "regexScripts") }
         if let v = card.avatarURL?.absoluteString, !v.isEmpty { d["avatarUrl"] = v }
         if let v = card.portraitURL?.absoluteString, !v.isEmpty { d["portraitUrl"] = v }

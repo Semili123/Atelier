@@ -1081,15 +1081,19 @@ extension Store {
             let info = try STExtensionInstaller.install(from: url, dataDirectory: dataDirectory)
             let err = withSTHost { STExtensionRuntime.shared.reload(ext: info, dataDirectory: dataDirectory) }
             if let idx = extensions.firstIndex(where: { $0.id == info.id }) { extensions[idx] = info } else { extensions.append(info) }
+            let missingDeps = Store.missingSTDependencies(for: info, installed: extensions)
             if let err {
                 extensionErrors[info.id] = err
                 extensionRuntimeNotice = "已导入扩展「\(info.name)」，但脚本加载失败：\(err)"
+                    + (missingDeps.isEmpty ? "" : "；另外缺少依赖扩展：\(missingDeps.joined(separator: "、"))")
             } else {
                 extensionErrors.removeValue(forKey: info.id)
                 let stats = STExtensionRuntime.shared.currentListenerStats(info.id)
                 let hooksInfo = info.manifestHooks.isEmpty ? "" : "，声明 \(info.manifestHooks.count) 个钩子"
                 let listenerInfo = stats.map { "，注册 \($0.total) 个事件监听" } ?? ""
-                if let stats, stats.total == 0, info.manifestHooks.isEmpty {
+                if !missingDeps.isEmpty {
+                    extensionRuntimeNotice = "已导入酒馆扩展「\(info.name)」\(hooksInfo)\(listenerInfo)，但缺少依赖扩展：\(missingDeps.joined(separator: "、"))——请先导入并启用这些扩展，否则部分功能不会生效。"
+                } else if let stats, stats.total == 0, info.manifestHooks.isEmpty {
                     extensionRuntimeNotice = "已导入「\(info.name)」：脚本语法通过，但未检测到事件监听或钩子（可能依赖网页界面/未兼容 API），在兼容沙盒内很可能不会生效。"
                 } else {
                     extensionRuntimeNotice = "已导入酒馆扩展「\(info.name)」\(hooksInfo)\(listenerInfo)。仅提示词注入与回复文本改写会生效，界面/CSS 不会显示。"
@@ -1112,7 +1116,9 @@ extension Store {
             } else {
                 extensionErrors.removeValue(forKey: id)
                 let total = STExtensionRuntime.shared.currentListenerStats(ext.id)?.total ?? 0
+                let missingDeps = Store.missingSTDependencies(for: ext, installed: extensions)
                 extensionRuntimeNotice = "已重载扩展「\(ext.name)」（\(total) 个事件监听）。仅提示词注入与文本改写生效。"
+                    + (missingDeps.isEmpty ? "" : "缺少依赖扩展：\(missingDeps.joined(separator: "、"))。")
             }
         } else {
             extensionRuntimeNotice = "已重新载入旧版 JSON 扩展「\(ext.name)」。"

@@ -203,7 +203,10 @@ extension Store {
             lastUserMessage: MessageTextSanitizer.displayText(lastUser?.content ?? ""),
             lastCharMessage: MessageTextSanitizer.displayText(lastChar?.content ?? ""),
             chatVariables: session?.macroVariables ?? [:],
-            globalVariables: globalMacroVariables
+            globalVariables: globalMacroVariables,
+            pluginCommandHandler: { [weak self] name, raw in
+                self?.pluginManager.runPluginCommand(name, rawArgs: raw)
+            }
         )
     }
 
@@ -217,7 +220,7 @@ extension Store {
         }
         let expanded = StScriptEngine.expandMacros(source, context: makeStScriptContext()).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !expanded.isEmpty else { return }
-        if StScriptEngine.isStScriptInput(expanded) {
+        if StScriptEngine.isStScriptInput(expanded, extraCommands: pluginManager.registeredSlashCommands()) {
             executeStScript(expanded)
         } else {
             sendMessage(expanded)

@@ -26,6 +26,8 @@ struct StScriptContext {
     var chatVariables: [String: String] = [:]
     var globalVariables: [String: String] = [:]
     var now: Date = Date()
+    /// 插件注册的斜杠命令回调：参数（命令名，不含 /；原始参数）→ 输出文本（nil 表示未处理）
+    var pluginCommandHandler: ((String, String) -> String?)? = nil
 }
 
 struct StScriptResult {
@@ -51,11 +53,11 @@ enum StScriptEngine {
     ]
 
     /// 判断输入框文本是否属于可本地执行的 STScript 命令（避免把普通 /笑 等聊天文本误吞）。
-    static func isStScriptInput(_ text: String) -> Bool {
+    static func isStScriptInput(_ text: String, extraCommands: Set<String> = []) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("/") else { return false }
         let first = trimmed.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" || $0 == "|" }).first.map(String.init)?.lowercased() ?? ""
-        return knownCommands.contains(first)
+        return knownCommands.contains(first) || extraCommands.contains(first) || knownCommands.contains("/" + first)
     }
 
     // MARK: - Tokenizer
@@ -440,7 +442,13 @@ enum StScriptEngine {
                         default: actions.append(.abort)
                         }
                     default:
-                        throw ParseFailure(message: "暂不支持该 STScript 命令：\(cmd)（支持变量、加减、/if 条件块、/send、/sys、/continue、/impersonate、/regenerate、/abort、/echo、/return 与管道）")
+                        if let handler = context.pluginCommandHandler,
+                           let pluginOut = handler(cmd, raw) {
+                            pipe = pluginOut
+                            if !pluginOut.isEmpty { outputs.append(pluginOut) }
+                            break
+                        }
+                        throw ParseFailure(message: "暂不支持该 STScript 命令：\(cmd)（支持变量、加减、/if 条件块、/send、/sys、/continue、/impersonate、/regenerate、/abort、/echo、/return 与管道；灯下插件可通过 Atelier.command() 注册命令）")
                     }
                 }
             }

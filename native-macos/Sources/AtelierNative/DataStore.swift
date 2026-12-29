@@ -742,6 +742,11 @@ final class Store: ObservableObject {
                         let stored = JSONField.string(dict["externalDshTavernJSON"])
                         if !stored.isEmpty { return stored }
                         return CardTools.dshTavernJSONString(JSONField.dict(JSONField.dict(dict["sourceData"])["extensions"])["dsh_tavern"])
+                    }(),
+                    externalTavernHelperJSON: {
+                        let stored = JSONField.string(dict["externalTavernHelperJSON"])
+                        if !stored.isEmpty { return stored }
+                        return CardTools.dshTavernJSONString(JSONField.dict(JSONField.dict(dict["sourceData"])["extensions"])["tavern_helper"])
                     }()
                 ))
             }
@@ -1026,6 +1031,9 @@ final class Store: ObservableObject {
         sidebarSelection = "sess:\(item.key)"
         cardDetailId = nil
         mainTab = .chat
+        pluginManager.emit("chat_changed", payload: ["chatId": item.key, "characterName": currentCharacter?.name ?? ""])
+        emitSTEvent("chat_id_changed", extra: ["chatId": item.key])
+        STScriptAutoRunner.shared.run(event: "chat_changed", store: self)
     }
 
     func openCardDetail(_ card: CharacterCard) {
@@ -1267,7 +1275,7 @@ final class Store: ObservableObject {
     func sendCurrentDraft() {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        if StScriptEngine.isStScriptInput(text) {
+        if StScriptEngine.isStScriptInput(text, extraCommands: pluginManager.registeredSlashCommands()) {
             draftText = ""
             executeStScript(text)
             return
@@ -1338,6 +1346,8 @@ final class Store: ObservableObject {
         }
         guard let updated = sessions.first(where: { $0.key == session.key }) else { return }
         _ = persistSession(key: session.key)
+        pluginManager.emit("message_sent", payload: ["text": text, "messageId": userMsg.id, "role": "user"])
+        emitSTEvent("message_sent", text: text, extra: ["messageId": userMsg.id])
         draftText = ""
         clearCandidateReplies()
         let built = buildPromptForCurrent(character: character, session: updated, history: updated.messages, extraInstruction: mergedExtra)
@@ -1699,6 +1709,7 @@ final class Store: ObservableObject {
         lastStreamPublish = .distantPast
         clearCompletionPulse()
         statusBanner = nil
+        pluginManager.emit("generation_started", payload: ["model": model, "chatId": sessionKey])
         var activePrompt = prompt
         promptSummary = makePromptSummary(prompt: activePrompt, model: model, level: level, reasoningMode: reasoningMode, streaming: streaming)
 
@@ -1800,6 +1811,7 @@ final class Store: ObservableObject {
             generationTask = nil
             streamingText = ""
             streamBuffer = ""
+            pluginManager.emit("generation_stopped", payload: ["chatId": sessionKey, "stopped": stopped])
         }
         let rawTrimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let withoutNoise = UpstreamNoiseFilter.strip(rawTrimmed)
@@ -1884,6 +1896,8 @@ final class Store: ObservableObject {
             let replyText = targetText ?? updated.messages.last(where: { $0.role == "assistant" && !$0.excludeFromContext })?.content ?? ""
             let playerText = updated.messages.last(where: { $0.role == "user" && !$0.excludeFromContext })?.content ?? ""
             handleScriptAfterReply(sessionKey: sessionKey, replyText: replyText)
+            pluginManager.emit("message_received", payload: ["text": replyText, "messageId": generatedMessageId ?? "", "role": "assistant"])
+            STScriptAutoRunner.shared.run(event: "message_received", store: self)
             runLocalCompassBeatAudit(sessionKey: sessionKey, replyText: replyText, playerText: playerText)
             if updated.compassState.autoAudit, currentSession?.key == sessionKey {
                 enqueueCompassModelAudit(manual: false)
@@ -1953,6 +1967,8 @@ final class Store: ObservableObject {
             session.updatedAt = now
         }
         _ = persistSession(key: s.key)
+        pluginManager.emit("message_swiped", payload: ["messageId": msg.id, "content": msg.content])
+        emitSTEvent("message_swiped", text: msg.content, extra: ["messageId": msg.id])
         statusBanner = "已切换到版本 \(next + 1)/\(msg.alternatives.count)"
     }
 
@@ -4811,6 +4827,7 @@ enum SelfTest {
         STContextWorkbenchSelfTests.run(check: check)
         MediumSelfTests.run(check: check)
         STCompatSelfTests.run(check: check)
+        PluginCompatSelfTests.run(check: check)
 
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1

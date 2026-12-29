@@ -329,4 +329,48 @@ extension Store {
         let stCount = extensions.filter { $0.isSillyTavern }.count
         extensionRuntimeNotice = "已重新扫描扩展目录：\(stCount) 个 SillyTavern 扩展（新发现 \(scanned) 个）\(errors > 0 ? "，\(errors) 个脚本加载失败" : "")。"
     }
+
+    // MARK: - 酒馆扩展事件派发（补全 SillyTavern 事件）
+
+    /// 向所有已启用酒馆扩展派发一个 SillyTavern 事件（不覆盖 applyExtensionBeforePrompt / applyExtensionAfterResponse
+    /// 已负责的提示词与回复改写类事件）。每个扩展的返回值这里只用于发现脚本错误，不写回文本。
+    func emitSTEvent(_ event: String, text: String? = nil, speakerName: String? = nil, extra: [String: Any] = [:]) {
+        let stExts = extensions.filter { $0.enabled && $0.isSillyTavern && !$0.entryJS.isEmpty }
+        guard !stExts.isEmpty else { return }
+        let charName = speakerName ?? currentCharacter?.name ?? currentGroup?.name ?? "角色"
+        let textValue = text ?? (currentSession?.messages.last(where: { !$0.excludeFromContext })?.content ?? "")
+        let stChat = stChatEntries(appendAssistantText: text, speakerName: charName, userName: personaName)
+        let stChars = stCharactersPayload(characterName: charName, userName: personaName)
+        var payload: [String: Any] = [
+            "text": textValue,
+            "chat": stChat,
+            "characters": stChars,
+            "characterName": charName,
+            "userName": personaName,
+            "characterId": 0,
+            "chatId": currentSession?.id ?? "atelier",
+            "maxContext": contextLength
+        ]
+        for (k, v) in extra { payload[k] = v }
+        guard JSONSerialization.isValidJSONObject(payload) else { return }
+        withSTHost {
+            for ext in stExts {
+                let r = STExtensionRuntime.shared.dispatch(ext, dataDirectory: dataDirectory, event: event, payload: payload)
+                if let err = r.error { extensionErrors[ext.id] = err }
+            }
+        }
+    }
+
+    /// 检查扩展声明的 requires / dependencies 是否已安装并启用，返回缺失项名称。
+    static func missingSTDependencies(for ext: ExtensionInfo, installed: [ExtensionInfo]) -> [String] {
+        let need = (ext.stRequires + ext.stDependencies).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !need.isEmpty else { return [] }
+        var have = Set<String>()
+        for e in installed where e.enabled && e.id != ext.id {
+            have.insert(e.id.lowercased())
+            have.insert(e.installFolder.lowercased())
+            have.insert(e.name.lowercased())
+        }
+        return need.filter { !have.contains($0.lowercased()) }
+    }
 }

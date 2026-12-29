@@ -387,6 +387,8 @@ extension Store {
         emitTimelineEvent(.edit, sessionKey: session.key)
         guard persistSession(key: session.key) else { return false }
         if session.messages[idx].role == "assistant" { settleMvu(sessionKey: session.key, messageId: messageId, persist: true) }
+        pluginManager.emit("message_edited", payload: ["messageId": messageId, "content": newContent])
+        emitSTEvent("message_edited", text: newContent, extra: ["messageId": messageId])
         statusBanner = "已保存消息编辑并创建回滚检查点。"
         return true
     }
@@ -404,6 +406,8 @@ extension Store {
         }
         emitTimelineEvent(.delete, sessionKey: session.key)
         rebuildMvuState(sessionKey: session.key, excludingMessageId: nil)
+        pluginManager.emit("message_deleted", payload: ["messageId": messageId])
+        emitSTEvent("message_deleted", extra: ["messageId": messageId])
         statusBanner = "已删除消息，可从时间线检查点回滚。"
         return true
     }

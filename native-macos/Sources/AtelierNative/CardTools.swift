@@ -63,6 +63,7 @@ enum CardTools {
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let ext = JSONField.dict(inner["extensions"])
         let dshTavernJSON = CardTools.dshTavernJSONString(ext["dsh_tavern"])
+        let tavernHelperJSON = CardTools.dshTavernJSONString(ext["tavern_helper"])
         let depth = JSONField.dict(ext["depth_prompt"])
         let book = JSONField.dict(inner["character_book"])
         let entriesRaw = book["entries"]
@@ -93,7 +94,8 @@ enum CardTools {
             characterVersion: pick(["character_version", "characterVersion"]),
             sourceCharacterBookName: JSONField.string(book["name"]),
             regexScripts: RegexRuleCodec.parseRules(ext["regex_scripts"], idPrefix: "card-\(id)-regex"),
-            externalDshTavernJSON: dshTavernJSON
+            externalDshTavernJSON: dshTavernJSON,
+            externalTavernHelperJSON: tavernHelperJSON
         )
     }
 
@@ -207,6 +209,9 @@ enum CardTools {
                 if !card.regexScripts.isEmpty { ext["regex_scripts"] = RegexRuleCodec.exportSTArray(card.regexScripts) }
                 if let d = card.externalDshTavernJSON.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any], !obj.isEmpty {
                     ext["dsh_tavern"] = obj
+                }
+                if let d = card.externalTavernHelperJSON.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any], !obj.isEmpty {
+                    ext["tavern_helper"] = obj
                 }
                 return ext
             }()
@@ -394,7 +399,7 @@ enum CardTools {
             default: break
             }
         }
-        return CharacterCard(id: original.id, name: name, description: desc, personality: pers, scenario: scen, firstMessage: first, alternateGreetings: alt, tags: tags, avatarURL: original.avatarURL, portraitURL: original.portraitURL, loreEntries: original.loreEntries, creatorNotes: original.creatorNotes, systemPrompt: sys, postHistoryInstructions: phi, exampleDialogues: ex, depthPrompt: depth, depthPromptDepth: original.depthPromptDepth, depthPromptRole: original.depthPromptRole, characterVersion: original.characterVersion, sourceCharacterBookName: original.sourceCharacterBookName, regexScripts: original.regexScripts)
+        return CharacterCard(id: original.id, name: name, description: desc, personality: pers, scenario: scen, firstMessage: first, alternateGreetings: alt, tags: tags, avatarURL: original.avatarURL, portraitURL: original.portraitURL, loreEntries: original.loreEntries, creatorNotes: original.creatorNotes, systemPrompt: sys, postHistoryInstructions: phi, exampleDialogues: ex, depthPrompt: depth, depthPromptDepth: original.depthPromptDepth, depthPromptRole: original.depthPromptRole, characterVersion: original.characterVersion, sourceCharacterBookName: original.sourceCharacterBookName, regexScripts: original.regexScripts, externalDshTavernJSON: original.externalDshTavernJSON, externalTavernHelperJSON: original.externalTavernHelperJSON)
     }
 }
 
@@ -474,12 +479,16 @@ extension Store {
                 }
             }
             if finalId != card.id || avatarURL != card.avatarURL || portraitURL != card.portraitURL {
-                card = CharacterCard(id: finalId, name: card.name, description: card.description, personality: card.personality, scenario: card.scenario, firstMessage: card.firstMessage, alternateGreetings: card.alternateGreetings, tags: card.tags, avatarURL: avatarURL, portraitURL: portraitURL, loreEntries: card.loreEntries, creatorNotes: card.creatorNotes, systemPrompt: card.systemPrompt, postHistoryInstructions: card.postHistoryInstructions, exampleDialogues: card.exampleDialogues, depthPrompt: card.depthPrompt, depthPromptDepth: card.depthPromptDepth, depthPromptRole: card.depthPromptRole, characterVersion: card.characterVersion, sourceCharacterBookName: card.sourceCharacterBookName, regexScripts: card.regexScripts)
+                card = CharacterCard(id: finalId, name: card.name, description: card.description, personality: card.personality, scenario: card.scenario, firstMessage: card.firstMessage, alternateGreetings: card.alternateGreetings, tags: card.tags, avatarURL: avatarURL, portraitURL: portraitURL, loreEntries: card.loreEntries, creatorNotes: card.creatorNotes, systemPrompt: card.systemPrompt, postHistoryInstructions: card.postHistoryInstructions, exampleDialogues: card.exampleDialogues, depthPrompt: card.depthPrompt, depthPromptDepth: card.depthPromptDepth, depthPromptRole: card.depthPromptRole, characterVersion: card.characterVersion, sourceCharacterBookName: card.sourceCharacterBookName, regexScripts: card.regexScripts, externalDshTavernJSON: card.externalDshTavernJSON, externalTavernHelperJSON: card.externalTavernHelperJSON)
             }
             guard saveCharacterCard(card) else { return nil }
             reloadKeepingSelection(nil)
+            let importedScripts = importTavernHelperScriptsFromCard(card)
             if let saved = characters.first(where: { $0.id == finalId }) {
                 openCardDetail(saved)
+                if importedScripts > 0 {
+                    statusBanner = "已导入人物卡「\(saved.name)」：\(saved.allGreetings.count) 条开场白、\(saved.loreEntries.count) 条世界书，以及 \(importedScripts) 个酒馆助手脚本（设置 → 扩展 → 酒馆扩展）。"
+                }
                 statusBanner = "已导入人物卡「\(saved.name)」：\(saved.allGreetings.count) 条开场白、\(saved.loreEntries.count) 条世界书。"
                 return saved
             }

@@ -123,6 +123,8 @@ struct CharacterCard: Identifiable, Hashable {
     var regexScripts: [TextRule] = []
     /// 外部扩展 extensions.dsh_tavern 的原始 JSON（mvuClassification / mvuVisibility 等），保留以便导入导出往返。
     var externalDshTavernJSON: String = ""
+    /// 外部扩展 extensions.tavern_helper 的原始 JSON（酒馆助手脚本库：scripts 等），保留以便导入导出往返与脚本导入。
+    var externalTavernHelperJSON: String = ""
 
     init(
         id: String,
@@ -146,7 +148,8 @@ struct CharacterCard: Identifiable, Hashable {
         characterVersion: String = "",
         sourceCharacterBookName: String = "",
         regexScripts: [TextRule] = [],
-        externalDshTavernJSON: String = ""
+        externalDshTavernJSON: String = "",
+        externalTavernHelperJSON: String = ""
     ) {
         self.id = id
         self.name = name
@@ -170,6 +173,7 @@ struct CharacterCard: Identifiable, Hashable {
         self.sourceCharacterBookName = sourceCharacterBookName
         self.regexScripts = regexScripts
         self.externalDshTavernJSON = externalDshTavernJSON
+        self.externalTavernHelperJSON = externalTavernHelperJSON
     }
 
     var allGreetings: [String] {

@@ -9,6 +9,8 @@ struct STHelperScript: Identifiable, Codable, Equatable {
     var name: String
     var content: String
     var enabled: Bool = true
+    /// 若该脚本来自角色卡内嵌的酒馆助手脚本库（extensions.tavern_helper），记录来源角色卡 id。
+    var sourceCardId: String? = nil
 }
 
 enum STHelperScriptCodec {
@@ -25,7 +27,11 @@ enum STHelperScriptCodec {
     }
 
     static func save(_ scripts: [STHelperScript], to dataDirectory: URL) {
-        let dicts: [[String: Any]] = scripts.map { ["id": $0.id, "name": $0.name, "content": $0.content, "enabled": $0.enabled] }
+        let dicts: [[String: Any]] = scripts.map { item -> [String: Any] in
+            var d: [String: Any] = ["id": item.id, "name": item.name, "content": item.content, "enabled": item.enabled]
+            if let cid = item.sourceCardId, !cid.isEmpty { d["sourceCardId"] = cid }
+            return d
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: dicts, options: [.prettyPrinted, .sortedKeys]) else { return }
         try? data.write(to: fileURL(in: dataDirectory), options: .atomic)
     }
@@ -40,7 +46,8 @@ enum STHelperScriptCodec {
             let name = (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "未命名脚本"
             let id = (item["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "sths-\(abs((name + content).hashValue))"
             let enabled = (item["enabled"] as? Bool) ?? true
-            return STHelperScript(id: id, name: name, content: content, enabled: enabled)
+            let source = (item["sourceCardId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            return STHelperScript(id: id, name: name, content: content, enabled: enabled, sourceCardId: source)
         }
     }
 
@@ -65,6 +72,69 @@ enum STHelperScriptCodec {
             out.append(STHelperScript(id: id, name: name, content: content, enabled: enabled))
         }
         return out.isEmpty ? nil : out
+    }
+
+    /// 解析角色卡 extensions.tavern_helper（酒馆助手 / JS-Slash-Runner 随卡脚本库）里的脚本。
+    /// 兼容 `{ scripts: [...] }`、`{ scripts: { id: {...} } }` 与顶层数组；返回已去空的脚本列表（不含稳定 id，由调用方生成）。
+    static func scripts(fromCardJSON json: String, cardId: String) -> [STHelperScript] {
+        guard let data = json.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) else { return [] }
+        var items: [[String: Any]] = []
+        if let arr = obj as? [[String: Any]] { items = arr }
+        else if let dict = obj as? [String: Any] {
+            if let arr = dict["scripts"] as? [[String: Any]] { items = arr }
+            else if let map = dict["scripts"] as? [String: [String: Any]] {
+                for key in map.keys.sorted() { items.append(map[key] ?? [:]) }
+            } else if dict["content"] != nil { items = [dict] }
+        }
+        var out: [STHelperScript] = []
+        for (idx, item) in items.enumerated() {
+            if let type = item["type"] as? String, type != "script" { continue }
+            guard let content = item["content"] as? String, !content.isEmpty else { continue }
+            let name = (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "角色卡脚本 \(idx + 1)"
+            let enabled = (item["enabled"] as? Bool) ?? true
+            out.append(STHelperScript(id: "sths-\(cardId)-\(idx)", name: name, content: content, enabled: enabled, sourceCardId: cardId))
+        }
+        return out
+    }
+}
+
+extension Store {
+    /// 把某张角色卡内嵌的酒馆助手脚本合并进本地脚本库（按稳定 id 去重，已存在则跳过）。返回新增数量。
+    @discardableResult
+    func importTavernHelperScriptsFromCard(_ card: CharacterCard, notice: Bool = true) -> Int {
+        guard !card.externalTavernHelperJSON.isEmpty else { return 0 }
+        let incoming = STHelperScriptCodec.scripts(fromCardJSON: card.externalTavernHelperJSON, cardId: card.id)
+        guard !incoming.isEmpty else { return 0 }
+        var existing = STHelperScriptCodec.load(from: dataDirectory)
+        let haveIds = Set(existing.map(\.id))
+        var added = 0
+        for item in incoming where !haveIds.contains(item.id) {
+            existing.append(item)
+            added += 1
+        }
+        if added > 0 {
+            STHelperScriptCodec.save(existing, to: dataDirectory)
+            if notice {
+                extensionRuntimeNotice = "已从角色卡「\(card.name)」导入 \(added) 个酒馆助手脚本（设置 → 扩展 → 酒馆扩展 里查看和运行）。"
+            }
+        }
+        return added
+    }
+
+    /// 扫描本地全部角色卡，导入其中内嵌的酒馆助手脚本。返回新增数量。
+    @discardableResult
+    func importTavernHelperScriptsFromAllCards() -> Int {
+        var total = 0
+        for card in characters where !card.externalTavernHelperJSON.isEmpty {
+            total += importTavernHelperScriptsFromCard(card, notice: false)
+        }
+        if total > 0 {
+            extensionRuntimeNotice = "已从角色卡导入 \(total) 个酒馆助手脚本（设置 → 扩展 → 酒馆扩展 里查看和运行）。"
+        } else {
+            extensionRuntimeNotice = "没有发现新的酒馆助手脚本（已导入过的会跳过）。"
+        }
+        return total
     }
 }
 
@@ -389,12 +459,97 @@ enum STScriptSandboxHarness {
 """#
 }
 
+// MARK: - 酒馆助手脚本无界面运行器（JavaScriptCore，事件自动运行，不创建 WebView）
+
+/// 在 JavaScriptCore 里一次性执行一条酒馆助手脚本：复用酒馆扩展的兼容层 bootstrap（TavernHelper / document shim / eventSource），
+/// 宿主桥直接接到 Store。适合「会话切换 / 回复完成时运行已启用脚本」这类不依赖真实 DOM 的自动化。
+@MainActor
+enum STHelperScriptJSRunner {
+    static func run(_ script: STHelperScript, store: Store) -> (ok: Bool, logs: [String], error: String) {
+        guard let ctx = JSContext() else { return (false, [], "无法创建 JavaScript 运行环境") }
+        var exceptionText: String?
+        ctx.exceptionHandler = { _, v in exceptionText = v?.toString() ?? "JavaScript 异常" }
+        let hostBlock: @convention(block) (String, String) -> String = { op, args in
+            MainActor.assumeIsolated { store.handleSTHostOp(op, argsJSON: args) }
+        }
+        ctx.setObject(unsafeBitCast(hostBlock, to: AnyObject.self), forKeyedSubscript: "__stNativeHost" as NSString)
+        _ = ctx.evaluateScript(STExtensionJSRuntime.bootstrap)
+        if let evData = try? JSONSerialization.data(withJSONObject: STExtensionJSRuntime.eventTypes),
+           let evJSON = String(data: evData, encoding: .utf8) {
+            let lit: String = {
+                if let d = try? JSONSerialization.data(withJSONObject: [evJSON]),
+                   let str = String(data: d, encoding: .utf8) { return String(str.dropFirst().dropLast()) }
+                return "\"{}\""
+            }()
+            _ = ctx.evaluateScript("__stSetEvents(\(lit));")
+        }
+        _ = ctx.evaluateScript("""
+        globalThis.__atelierHelperLogs = [];
+        globalThis.console = (function(){
+          function mk(level){ return function(){ try { globalThis.__atelierHelperLogs.push(level + ': ' + Array.prototype.slice.call(arguments).map(function(x){ return typeof x === 'string' ? x : (function(){ try { return JSON.stringify(x); } catch(e) { return String(x); } })(); }).join(' ')); } catch(e) {} }; }
+          return { log: mk('log'), info: mk('info'), warn: mk('warn'), error: mk('error'), debug: mk('debug') };
+        })();
+        """)
+        let transformed = STExtensionJSRuntime.preprocess(source: script.content)
+        let wrapped = "globalThis.__atelierScriptDone = false;\ntry {\n" + transformed + "\n;globalThis.__atelierScriptDone = true; } catch (__atelierScriptErr) { globalThis.__atelierScriptError = String(__atelierScriptErr && __atelierScriptErr.message ? (__atelierScriptErr.name ? __atelierScriptErr.name + ': ' : '') + __atelierScriptErr.message : __atelierScriptErr); globalThis.__atelierScriptDone = true; }"
+        _ = ctx.evaluateScript(wrapped)
+        let evalErr = (ctx.evaluateScript("globalThis.__atelierScriptError || ''")?.toString() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let done = ctx.evaluateScript("globalThis.__atelierScriptDone === true")?.toBool() ?? false
+        let err: String
+        if !evalErr.isEmpty {
+            err = evalErr
+        } else if done {
+            err = ""
+        } else {
+            err = exceptionText ?? "脚本未能执行"
+        }
+        let logsRaw = (ctx.evaluateScript("JSON.stringify(globalThis.__atelierHelperLogs || [])")?.toString() ?? "[]")
+        var logs: [String] = []
+        if let d = logsRaw.data(using: .utf8), let arr = try? JSONSerialization.jsonObject(with: d) as? [String] { logs = arr }
+        return (err.isEmpty, logs, err)
+    }
+}
+
+/// 会话切换 / 回复完成时的自动运行器（默认关闭，开关存 UserDefaults：atelier.stScriptAutoRun）。
+@MainActor
+final class STScriptAutoRunner: ObservableObject {
+    static let shared = STScriptAutoRunner()
+    static let enabledKey = "atelier.stScriptAutoRun"
+    @Published var logs: [String] = []
+
+    var isEnabled: Bool { UserDefaults.standard.bool(forKey: Self.enabledKey) }
+
+    func append(_ line: String) {
+        logs.append(line)
+        if logs.count > 80 { logs.removeFirst(logs.count - 80) }
+    }
+
+    /// 只运行「已启用」的脚本；逐个在独立 JavaScriptCore 上下文中执行，互不影响。
+    func run(event: String, store: Store) {
+        guard isEnabled else { return }
+        let scripts = STHelperScriptCodec.load(from: store.dataDirectory).filter { $0.enabled }
+        guard !scripts.isEmpty else { return }
+        let stamp: String = {
+            let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f.string(from: Date())
+        }()
+        for script in scripts {
+            let res = STHelperScriptJSRunner.run(script, store: store)
+            let head = "\(stamp) [\(event)] \(script.name)：\(res.ok ? "完成" : "出错")"
+            append(head)
+            for line in res.logs.prefix(4) { append("    " + line) }
+            if !res.ok, !res.error.isEmpty { append("    错误：" + String(res.error.prefix(300))) }
+        }
+    }
+}
+
 // MARK: - 设置页：酒馆扩展 + 酒馆助手脚本沙盒
 
 struct STCompatCards: View {
     @EnvironmentObject var store: Store
     @AppStorage("atelier.stScriptSandboxEnabled") private var sandboxEnabled = false
+    @AppStorage(STScriptAutoRunner.enabledKey) private var autoRunEnabled = false
     @StateObject private var sandbox = STScriptSandboxModel()
+    @ObservedObject private var autoRunner = STScriptAutoRunner.shared
     @State private var scripts: [STHelperScript] = []
     @State private var importNotice = ""
     @State private var selectedId: String = ""
@@ -477,6 +632,14 @@ struct STCompatCards: View {
                             Label("重载沙盒与数据快照", systemImage: "arrow.clockwise")
                         }
                         .lmButton(.secondary, size: .small)
+                        Button {
+                            _ = store.importTavernHelperScriptsFromAllCards()
+                            scripts = STHelperScriptCodec.load(from: store.dataDirectory)
+                        } label: {
+                            Label("从角色卡导入脚本", systemImage: "person.text.rectangle")
+                        }
+                        .lmButton(.secondary, size: .small)
+                            .help("扫描本地角色卡的 extensions.tavern_helper（酒馆助手脚本库），把内嵌脚本并入这里（导入角色卡时会自动执行一次）")
                         Spacer()
                         Text("\(scripts.count) 个脚本")
                             .font(.caption2).foregroundStyle(.secondary)
@@ -502,6 +665,11 @@ struct STCompatCards: View {
                                     ))
                                     .labelsHidden().toggleStyle(.switch).controlSize(.mini)
                                     Text(script.name).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                                    if script.sourceCardId != nil {
+                                        Text("角色卡").font(.system(size: 9.5)).foregroundStyle(.secondary)
+                                            .padding(.horizontal, 4).padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                                    }
                                     Spacer(minLength: 4)
                                     Button("运行") {
                                         selectedId = script.id
@@ -535,6 +703,17 @@ struct STCompatCards: View {
                     Text("说明：沙盒是可选增强，默认关闭时不会创建任何 WebView。界面脚本中直接操作 SillyTavern 原始 DOM（如 #chat、#send_but 等）的代码仍需适配；变量读写、消息读取、世界书读取、斜杠触发、正则格式化与宏替换可用。")
                         .font(.caption2).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    Divider()
+                    Toggle("事件自动运行：会话切换 / 回复完成时在 JavaScriptCore 中运行「已启用」脚本（不创建 WebView）", isOn: $autoRunEnabled)
+                        .font(.system(size: 12.5, weight: .medium))
+                    if autoRunEnabled && !autoRunner.logs.isEmpty {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("自动运行日志").font(.caption.bold())
+                            ForEach(Array(autoRunner.logs.suffix(6).enumerated()), id: \.offset) { _, line in
+                                Text(line).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        }
+                    }
                 }
             }
         }

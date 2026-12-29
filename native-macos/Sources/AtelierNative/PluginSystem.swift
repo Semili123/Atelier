@@ -338,6 +338,18 @@ final class PluginInstance {
         return dict
     }
 
+    func runCommand(_ name: String, args: String) -> [String: Any] {
+        let n = PluginManager.jsLiteral(name)
+        let a = PluginManager.jsLiteral(args)
+        guard let raw = js.evaluateScript("__atelierRunCommand(\(n), \(a));")?.toString(),
+              let data = raw.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ["ok": false, "error": "插件命令返回了无法解析的结果"]
+        }
+        if let err = js.exception { js.exception = nil; return ["ok": false, "error": err.toString() ?? "脚本异常"] }
+        return dict
+    }
+
     func panelSpec() -> PluginPanelSpec? {
         guard let raw = js.evaluateScript("JSON.stringify((globalThis.__atelierExports && globalThis.__atelierExports.panel) || null);")?.toString(),
               raw != "null", let data = raw.data(using: .utf8),
@@ -354,6 +366,7 @@ enum PluginJSRuntime {
       const logs = [];
       const handlers = {};
       const actions = {};
+      const commands = {};
       const store = {};
       const Atelier = {
         pluginId: '__PLUGIN_ID__',
@@ -386,7 +399,30 @@ enum PluginJSRuntime {
           return (r && typeof r.value === 'number') ? r.value : 1;
         },
         addGuide: function(text, turns) { return this.host('guide.add', { text: String(text || ''), turns: Number(turns) || 1 }); },
-        note: function(message) { return this.host('audit', { message: String(message || '') }); }
+        note: function(message) { return this.host('audit', { message: String(message || '') }); },
+        command: function(name, fn) {
+          const n = String(name || '').replace(/^\//, '').toLowerCase();
+          if (!n || !/^[a-z0-9_-]{1,32}$/.test(n) || typeof fn !== 'function') return false;
+          commands[n] = fn;
+          Atelier.host('command.register', { name: n });
+          return true;
+        },
+        commands: function() { return Object.keys(commands); },
+        chat: {
+          getMessages: function(limit) { return Atelier.host('chat.getMessages', { limit: Number(limit) || 0 }); },
+          appendMessage: function(role, content, speaker) { return Atelier.host('chat.appendMessage', { role: String(role || 'assistant'), content: String(content || ''), speaker: speaker == null ? '' : String(speaker) }); },
+          setContent: function(messageId, content) { return Atelier.host('chat.setMessages', { messages: [{ id: String(messageId || ''), content: String(content || '') }] }); }
+        },
+        vars: {
+          get: function() { return Atelier.host('vars.get', {}); },
+          set: function(variables) { return Atelier.host('vars.set', { variables: variables || {} }); }
+        },
+        worldbook: {
+          get: function() { return Atelier.host('worldbook.get', {}); }
+        },
+        character: {
+          get: function() { return Atelier.host('character.get', {}); }
+        }
       };
       global.Atelier = Atelier;
       global.exports = global.exports || {};
@@ -402,6 +438,18 @@ enum PluginJSRuntime {
           return JSON.stringify({ ok: true, result: ret === undefined ? null : ret, logs: logs.slice(-12) });
         } catch (e) {
           return JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e), logs: logs.slice(-12) });
+        }
+      };
+      global.__atelierRunCommand = function(name, argsJSON) {
+        let args = '';
+        try { args = JSON.parse(argsJSON || '""'); } catch (e) { args = String(argsJSON || ''); }
+        try {
+          let fn = (global.__atelierExports && global.__atelierExports.commands && typeof global.__atelierExports.commands[name] === 'function' ? global.__atelierExports.commands[name] : null) || commands[name];
+          if (typeof fn !== 'function') return JSON.stringify({ ok: false, error: '未知命令：' + name });
+          const ret = fn(args);
+          return JSON.stringify({ ok: true, output: ret === undefined || ret === null ? '' : String(ret) });
+        } catch (e) {
+          return JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) });
         }
       };
       global.__atelierRunAction = function(actionId, stateJSON) {
@@ -427,6 +475,8 @@ enum PluginJSRuntime {
 final class PluginManager {
     weak var store: Store?
     private var instances: [String: PluginInstance] = [:]
+    /// 已注册的插件斜杠命令：小写命令名（不含 /）→ 插件 id
+    private(set) var pluginCommands: [String: String] = [:]
     private let fm = FileManager.default
 
     nonisolated static func jsLiteral(_ s: String) -> String {
@@ -450,6 +500,7 @@ final class PluginManager {
 
     func reloadAll() {
         instances.removeAll()
+        pluginCommands.removeAll()
         guard let store else { return }
         materializeBuiltins()
         loadRegistryIntoStore()
@@ -570,6 +621,7 @@ final class PluginManager {
             else { store.pluginNotice = "已启用「\(store.plugins[i].manifest.name)」。" }
         } else {
             instances.removeValue(forKey: id)
+            pluginCommands = pluginCommands.filter { $0.value != id }
             store.plugins[i].loadError = nil
             store.plugins[i].panel = nil
             store.pluginNotice = "已停用「\(store.plugins[i].manifest.name)」。"
@@ -595,6 +647,7 @@ final class PluginManager {
             return
         }
         instances.removeValue(forKey: id)
+        pluginCommands = pluginCommands.filter { $0.value != id }
         if let folder = folder(for: id) {
             let root = pluginsRoot?.standardizedFileURL.path ?? ""
             if folder.standardizedFileURL.path.hasPrefix(root + "/") { try? fm.removeItem(at: folder) }
@@ -625,6 +678,122 @@ final class PluginManager {
             (try? JSONSerialization.data(withJSONObject: obj)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         }
         switch op {
+        case "command.register":
+            let rawName = JSONField.string(args["name"]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cleaned = rawName.hasPrefix("/") ? String(rawName.dropFirst()) : rawName
+            guard !cleaned.isEmpty, cleaned.count <= 32,
+                  cleaned.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_" }) else {
+                return reply(["error": "命令名只能包含字母数字与 - _"]) 
+            }
+            pluginCommands[cleaned] = pluginId
+            return reply(["ok": true, "name": cleaned])
+        case "character.get":
+            guard manifest.permissions.readLibrary else {
+                recordAudit(pluginId: pluginId, op: "character.get", allowed: false, detail: "清单未声明 readLibrary 权限")
+                return reply(["error": "权限不足：未声明 readLibrary 权限"])
+            }
+            var out: [String: Any] = ["ok": true, "chatId": store.currentSession?.id ?? "", "userName": store.personaName]
+            if let c = store.currentCharacter {
+                out["character"] = [
+                    "id": c.id, "name": c.name, "description": c.description, "personality": c.personality,
+                    "scenario": c.scenario, "firstMessage": c.firstMessage, "tags": c.tags,
+                    "creatorNotes": c.creatorNotes, "systemPrompt": c.systemPrompt,
+                    "loreCount": c.loreEntries.count
+                ]
+            } else if let g = store.currentGroup {
+                out["character"] = ["id": "group:\(g.id)", "name": g.name, "description": "", "tags": [] as [String]]
+            } else {
+                out["character"] = [String: Any]()
+            }
+            recordAudit(pluginId: pluginId, op: "character.get", allowed: true, detail: "读取当前角色信息")
+            return reply(out)
+        case "chat.getMessages":
+            guard manifest.permissions.readLibrary else {
+                recordAudit(pluginId: pluginId, op: "chat.getMessages", allowed: false, detail: "清单未声明 readLibrary 权限")
+                return reply(["error": "权限不足：未声明 readLibrary 权限"])
+            }
+            let all = store.currentSession?.messages ?? []
+            let limit = max(0, JSONField.int(args["limit"], default: 0))
+            let slice = limit > 0 ? Array(all.suffix(limit)) : all
+            let offset = all.count - slice.count
+            let items: [[String: Any]] = slice.enumerated().map { i, m in
+                ["index": offset + i, "id": m.id, "role": m.role, "speaker": m.speakerName, "content": m.content, "createdAt": m.createdAt]
+            }
+            recordAudit(pluginId: pluginId, op: "chat.getMessages", allowed: true, detail: "读取 \(items.count) 条消息")
+            return reply(["ok": true, "messages": items, "total": all.count])
+        case "chat.appendMessage":
+            guard manifest.permissions.writeData else {
+                recordAudit(pluginId: pluginId, op: "chat.appendMessage", allowed: false, detail: "清单未声明 writeData 权限")
+                return reply(["error": "权限不足：写入消息需要 writeData 权限"])
+            }
+            guard let session = store.currentSession, !session.isArchived else { return reply(["error": "当前没有可写入的会话或会话已归档"]) }
+            let content = JSONField.string(args["content"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !content.isEmpty, content.count <= 20_000 else { return reply(["error": "消息内容为空或超过 20000 字"]) }
+            let roleRaw = JSONField.string(args["role"]).lowercased()
+            let role = ["user", "assistant", "system"].contains(roleRaw) ? roleRaw : "assistant"
+            let speaker = role == "assistant" ? JSONField.string(args["speaker"]) : ""
+            let now = FormattingHelpers.nowISO()
+            let msg = ChatMessage(id: "msg-\(UUID().uuidString.lowercased())", role: role, content: content, createdAt: now, speakerName: speaker)
+            store.mutateSession(key: session.key) { s in s.messages.append(msg); s.updatedAt = now }
+            _ = store.persistSession(key: session.key)
+            recordAudit(pluginId: pluginId, op: "chat.appendMessage", allowed: true, detail: "追加 \(role) 消息 \(msg.id)")
+            return reply(["ok": true, "id": msg.id, "index": max(0, (store.currentSession?.messages.count ?? 1) - 1)])
+        case "chat.setMessages":
+            guard manifest.permissions.writeData else {
+                recordAudit(pluginId: pluginId, op: "chat.setMessages", allowed: false, detail: "清单未声明 writeData 权限")
+                return reply(["error": "权限不足：改写消息需要 writeData 权限"])
+            }
+            guard let session = store.currentSession, !session.isArchived else { return reply(["error": "当前没有可写入的会话或会话已归档"]) }
+            let list = args["messages"] as? [[String: Any]] ?? []
+            guard !list.isEmpty else { return reply(["ok": true, "changed": 0]) }
+            var changed = 0
+            store.mutateSession(key: session.key) { s in
+                for item in list {
+                    var idx: Int?
+                    if let i = (item["index"] as? NSNumber)?.intValue { idx = i }
+                    else if let id = item["id"] as? String, let found = s.messages.firstIndex(where: { $0.id == id }) { idx = found }
+                    guard let i = idx, s.messages.indices.contains(i) else { continue }
+                    let newContent = JSONField.string(item["content"])
+                    guard s.messages[i].content != newContent else { continue }
+                    s.messages[i].content = newContent
+                    let aidx = s.messages[i].alternativeIndex
+                    if s.messages[i].alternatives.indices.contains(aidx) { s.messages[i].alternatives[aidx] = newContent }
+                    changed += 1
+                }
+            }
+            if changed > 0 { _ = store.persistSession(key: session.key) }
+            recordAudit(pluginId: pluginId, op: "chat.setMessages", allowed: true, detail: "改写 \(changed) 条消息")
+            return reply(["ok": true, "changed": changed])
+        case "vars.get":
+            guard manifest.permissions.readLibrary else {
+                recordAudit(pluginId: pluginId, op: "vars.get", allowed: false, detail: "清单未声明 readLibrary 权限")
+                return reply(["error": "权限不足：未声明 readLibrary 权限"])
+            }
+            var vars: [String: Any] = [:]
+            for (k, v) in (store.currentSession?.macroVariables ?? [:]) { vars[k] = v }
+            vars["stat_data"] = store.currentSession?.mvuStatData ?? [:]
+            recordAudit(pluginId: pluginId, op: "vars.get", allowed: true, detail: "读取会话变量")
+            return reply(["ok": true, "variables": vars])
+        case "vars.set":
+            guard manifest.permissions.writeData else {
+                recordAudit(pluginId: pluginId, op: "vars.set", allowed: false, detail: "清单未声明 writeData 权限")
+                return reply(["error": "权限不足：写入变量需要 writeData 权限"])
+            }
+            guard store.currentSession != nil else { return reply(["error": "当前没有会话"]) }
+            guard let vars = args["variables"] as? [String: Any] else { return reply(["error": "variables 必须是对象"]) }
+            let setArgs: [String: Any] = ["variables": vars]
+            guard let setData = try? JSONSerialization.data(withJSONObject: setArgs), let setJSON = String(data: setData, encoding: .utf8) else { return reply(["error": "参数无效"]) }
+            _ = store.handleSTHostOp("vars.set", argsJSON: setJSON)
+            recordAudit(pluginId: pluginId, op: "vars.set", allowed: true, detail: "写入变量 \(vars.keys.count) 项")
+            return reply(["ok": true])
+        case "worldbook.get":
+            guard manifest.permissions.readLibrary else {
+                recordAudit(pluginId: pluginId, op: "worldbook.get", allowed: false, detail: "清单未声明 readLibrary 权限")
+                return reply(["error": "权限不足：未声明 readLibrary 权限"])
+            }
+            let entries = store.stWorldbookEntryDicts()
+            recordAudit(pluginId: pluginId, op: "worldbook.get", allowed: true, detail: "读取 \(entries.count) 条世界书条目")
+            return reply(["ok": true, "entries": entries])
         case "random":
             let sides = max(2, min(1000, JSONField.int(args["sides"], default: 6)))
             return reply(["value": AutoCheckEngine.secureRandomInt(upper: sides) + 1])
@@ -730,6 +899,50 @@ final class PluginManager {
             recordAudit(pluginId: pluginId, op: op, allowed: false, detail: "未知宿主操作")
             return reply(["error": "未知宿主操作：\(op)"])
         }
+    }
+
+    // MARK: 生命周期事件与插件斜杠命令
+
+    /// 向所有已启用插件广播生命周期事件（Atelier.on(event, fn) 接收）。
+    /// 已知事件：chat_changed / message_sent / message_received / message_edited / message_deleted / message_swiped / generation_started / generation_stopped。
+    func emit(_ event: String, payload: [String: Any] = [:]) {
+        guard let store, !store.plugins.isEmpty else { return }
+        var base: [String: Any] = [
+            "event": event,
+            "chatId": store.currentSession?.id ?? "",
+            "sessionKey": store.currentSession?.key ?? "",
+            "characterName": store.currentCharacter?.name ?? store.currentGroup?.name ?? "",
+            "userName": store.personaName
+        ]
+        for (k, v) in payload where base[k] == nil || k != "event" { base[k] = v }
+        guard JSONSerialization.isValidJSONObject(base),
+              let data = try? JSONSerialization.data(withJSONObject: base),
+              let json = String(data: data, encoding: .utf8) else { return }
+        for p in store.plugins where p.enabled {
+            guard let inst = instances[p.id] else { continue }
+            let res = inst.dispatch(event: event, payloadJSON: json)
+            let err = JSONField.string(res["error"])
+            if JSONField.bool(res["ok"], default: true) == false, !err.isEmpty {
+                inst.logs.append("\(event)：\(err)")
+                if inst.logs.count > 30 { inst.logs.removeFirst(inst.logs.count - 30) }
+            }
+        }
+    }
+
+    /// 执行已注册的插件斜杠命令；未注册时返回 nil（交由 STScript 引擎报错）。
+    func runPluginCommand(_ rawName: String, rawArgs: String) -> String? {
+        let key = rawName.lowercased().replacingOccurrences(of: "/", with: "")
+        guard let pid = pluginCommands[key], let inst = instances[pid] else { return nil }
+        let res = inst.runCommand(key, args: rawArgs)
+        let ok = JSONField.bool(res["ok"], default: false)
+        let output = JSONField.string(res["output"])
+        let err = JSONField.string(res["error"])
+        recordAudit(pluginId: pid, op: "slash.\(key)", allowed: ok, detail: ok ? "输出：\(output.prefix(80))" : "错误：\(err.prefix(80))")
+        return ok ? output : "插件命令错误：\(err)"
+    }
+
+    func registeredSlashCommands() -> Set<String> {
+        Set(pluginCommands.keys.map { "/" + $0 })
     }
 
     // MARK: 提示词与回复钩子
