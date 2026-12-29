@@ -66,7 +66,8 @@ struct AtelierNativeApp: App {
                 Button("命运骰子检定…") { store.showDiceSheet = true }
                     .keyboardShortcut("d", modifiers: .command)
 
-                Button("续写最后一条回复") { store.continueLastMessage() }
+                Button("增强输入提示词") { store.enhanceDraftPrompt() }
+                    .disabled(store.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isGenerating || store.isEnhancingPrompt)
                 Button("生成候选发言") { store.generateCandidateReplies() }
 
                 Button("命令面板与快速跳转…") { store.showCommandPalette = true }

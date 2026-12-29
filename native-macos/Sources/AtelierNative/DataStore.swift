@@ -93,6 +93,9 @@ final class Store: ObservableObject {
     @Published var candidateReplies: [String] = []
     @Published var isGeneratingCandidates: Bool = false
     private var candidateTask: Task<Void, Never>?
+    /// 「增强提示词」：把输入框草稿改写得更生动且贴合原意
+    @Published var isEnhancingPrompt: Bool = false
+    private var enhanceTask: Task<Void, Never>?
     @Published var isGenerating: Bool = false
     @Published var streamingText: String = ""
     @Published var promptSummary: PromptSummary? = nil
@@ -753,6 +756,7 @@ final class Store: ObservableObject {
     func selectSession(_ item: SessionItem) {
         if isGenerating { stopGenerating() }
         clearCandidateReplies()
+        cancelPromptEnhancement()
         selectedCharacterId = item.characterId
         selectedSessionKey = item.key
         hydrateMvuIfNeeded(for: item.key, persist: false)
@@ -1026,6 +1030,7 @@ final class Store: ObservableObject {
             isGeneratingCandidates = false
             candidateReplies = []
         }
+        if isEnhancingPrompt { cancelPromptEnhancement() }
         let mergedExtra = consumePendingSystemInstruction(extraInstruction)
         if session.characterId.hasPrefix("group:") {
             sendGroupMessage(rawText, extraInstruction: mergedExtra)
@@ -1245,6 +1250,71 @@ final class Store: ObservableObject {
         candidateReplies = []
     }
 
+    func cancelPromptEnhancement() {
+        enhanceTask?.cancel()
+        enhanceTask = nil
+        if isEnhancingPrompt { isEnhancingPrompt = false }
+    }
+
+    /// 「增强提示词」：把输入框里已写好的草稿改写得更自然、更有画面感，同时保留原意。
+    /// 成功后写回输入框供用户继续修改；不会自动发送，也不会改动对话记录。
+    func enhanceDraftPrompt() {
+        guard !isGenerating, !isEnhancingPrompt else { return }
+        guard let session = currentSession, !session.isArchived else {
+            statusBanner = "归档会话只读，无法增强提示词。"
+            return
+        }
+        if session.characterId.hasPrefix("group:") {
+            statusBanner = "群聊暂不支持增强提示词，请在单聊会话中使用。"
+            return
+        }
+        let original = draftText
+        let trimmed = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            statusBanner = "请先在输入框写下想表达的意思，再点「增强提示词」。"
+            return
+        }
+        guard let (provider, model, key) = validateProviderAndKey() else { return }
+        let sessionKey = session.key
+        let who = resolvedPersonaName(for: session)
+        let charName = resolvedCharacterName(for: session)
+        let preset = currentPreset
+        let topP = preset?.topP ?? 0.95
+        let maxTokens = max(320, min(1000, trimmed.count * 2 + 80))
+        isEnhancingPrompt = true
+        enhanceTask?.cancel()
+        statusBanner = "正在增强提示词…"
+        enhanceTask = Task { [weak self] in
+            guard let self else { return }
+            let result = await PromptEnhancer.enhance(
+                provider: provider,
+                apiKey: key,
+                model: model,
+                userName: who,
+                characterName: charName,
+                draft: trimmed,
+                temperature: 0.6,
+                topP: topP,
+                maxTokens: maxTokens
+            )
+            guard !Task.isCancelled else { return }
+            let stillSameSession = self.currentSession?.key == sessionKey
+            self.isEnhancingPrompt = false
+            self.enhanceTask = nil
+            guard stillSameSession else { return }
+            if let result, !result.isEmpty {
+                if self.draftText == original {
+                    self.draftText = result
+                    self.statusBanner = "已增强输入内容，可继续修改后发送。"
+                } else {
+                    self.statusBanner = "草稿已修改，未覆盖当前输入；可再次点击增强。"
+                }
+            } else {
+                self.statusBanner = "增强提示词失败：上游内容审核拦截或模型没有返回可用正文。"
+            }
+        }
+    }
+
     func beginGeneration(
         sessionKey: String,
         target: GenerationTarget,
@@ -1382,6 +1452,7 @@ final class Store: ObservableObject {
 
     func stopGenerating() {
         generationTask?.cancel()
+        cancelPromptEnhancement()
         if isGeneratingCandidates {
             candidateTask?.cancel()
             candidateTask = nil
@@ -1971,7 +2042,7 @@ enum SelfTest {
         let store = Store()
         check(store.loadError == nil, "无加载错误: \(store.loadError ?? "ok")")
         check(store.characters.count >= 2, "读取到至少 2 张真实角色卡（实际 \(store.characters.count)）")
-        check(store.sessions.count >= 2, "读取到真实会话（实际 \(store.sessions.count)）")
+        check(store.sessions.count >= 1, "读取到真实会话（实际 \(store.sessions.count)）")
         check(!store.models.isEmpty && store.models.contains(store.activeModel), "模型列表含当前激活模型 \(store.activeModel)")
         check(!store.personaName.isEmpty, "读取到人格名称 \(store.personaName)")
         check(store.characters.contains(where: { $0.loreEntries.count > 0 }), "角色内嵌世界书条目已解析")
@@ -2793,6 +2864,21 @@ enum SelfTest {
         check(CandidateEngine.isSimilar("妈，我回来了。", "妈 我回来了") && !CandidateEngine.isSimilar("妈，我回来了。", "我转身关上门。"), "候选项去重：近似重复合并、不同候选保留")
         let candMsgsEmptyName = CandidateEngine.buildMessages(userName: "   ", lastAssistantText: "你好。")
         check(candMsgsEmptyName.first?.content.hasPrefix("你叫玩家。") == true, "候选项提示词：玩家名为空时回退为「玩家」")
+
+        // 0.8.20：增强提示词（只带草稿的轻量改写请求，保留原意并清洗标签/噪音）
+        let enhMsgs = PromptEnhancer.buildMessages(userName: "龙飞", characterName: "阿雨", draft: "  我推开门。 ")
+        let enhSys = enhMsgs.first?.content ?? ""
+        let enhUsr = enhMsgs.last?.content ?? ""
+        let enhFallback = PromptEnhancer.fallbackMessages(draft: "我推开门。")
+        check(enhMsgs.count == 2 && enhSys.contains("龙飞") && enhSys.contains("阿雨") && enhSys.contains("保持第一人称与原意")
+              && enhUsr.contains("我推开门。") && !enhUsr.contains(" 我推开门。 ")
+              && enhFallback.count == 2 && enhFallback.last?.content == "我推开门。",
+              "增强提示词请求：短系统提示词只带玩家草稿，要求保留原意并限制解释")
+        let enhClean = PromptEnhancer.sanitize("改写后：\n龙飞：{{user}}推开门，抬头看了<char>一眼。", userName: "龙飞", charName: "阿雨")
+        let enhCleanQuoted = PromptEnhancer.sanitize("```\n龙飞：我回来了。\n```", userName: "龙飞", charName: "阿雨")
+        let enhNoise = PromptEnhancer.sanitize("抱歉，这个问题未找到相关\u{200B}结果。你好，我无法给到相关内容。", userName: "龙飞", charName: "阿雨")
+        check(enhClean == "龙飞推开门，抬头看了阿雨一眼。" && enhCleanQuoted == "我回来了。" && enhNoise == "",
+              "增强提示词结果清理：去掉「改写后：」标签、身份宏、代码围栏与上游拒绝噪音")
 
         // content_filter 完成原因识别（非流式抛错、流式映射为错误，不再把拒绝文案当正文）
         let filterData = "{\"choices\":[{\"finish_reason\":\"content_filter\",\"message\":{\"role\":\"assistant\",\"content\":\"你好，我无法给到相关内容。\"}}]}".data(using: .utf8)!

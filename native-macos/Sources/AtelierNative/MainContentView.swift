@@ -252,11 +252,29 @@ struct MainContentView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .clipped()
-            FooterView()
+            .overlay(alignment: .top) {
+                if let banner = store.statusBanner {
+                    StatusToastView(text: banner) {
+                        Motion.animate(Motion.fade) { store.statusBanner = nil }
+                    }
+                    .padding(.top, 10)
+                    .padding(.horizontal, 20)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .zIndex(20)
+                }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .clipped()
         .background(LamplitAmbientBackground())
+        .task(id: store.statusBanner) {
+            guard let banner = store.statusBanner else { return }
+            let isFailure = ["失败", "错误", "无法", "未能", "异常", "拦截", "不能"].contains { banner.contains($0) }
+            guard !isFailure else { return }
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled, store.statusBanner == banner else { return }
+            Motion.animate(Motion.fade) { store.statusBanner = nil }
+        }
     }
 
     // DSH 式下划线双页签：对话 / 画廊；右侧保留当前人物卡入口
@@ -293,16 +311,6 @@ struct MainContentView: View {
                 .animation(reduceMotion ? nil : Motion.hover, value: hovered)
             }
             Spacer()
-            if let card = store.currentCharacter {
-                Button {
-                    store.openCardDetail(card)
-                } label: {
-                    Label("人物卡", systemImage: "person.crop.square")
-                        .font(.caption)
-                }
-                .lmButton(.ghost, size: .mini)
-                .help("在右栏打开 \(card.name) 的详情")
-            }
         }
         .padding(.horizontal, 16)
         .padding(.top, 5)
@@ -1243,13 +1251,21 @@ struct ComposerFooter: View {
                 .help("按当前上下文重新生成最后一条角色回复（保留旧版本，可左右切换）")
 
                 Button {
-                    store.continueLastMessage()
+                    store.enhanceDraftPrompt()
                 } label: {
-                    Label("续写", systemImage: "text.append")
+                    HStack(spacing: 5) {
+                        if store.isEnhancingPrompt {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Image(systemName: "sparkles")
+                        }
+                        Text(store.isEnhancingPrompt ? "增强中…" : "增强提示词")
+                    }
                 }
                 .lmButton(.ghost, size: .mini)
-                .disabled(store.lastAssistantMessage == nil || store.currentSession?.isArchived == true)
-                .help("紧接最后一条角色回复继续写完（不重复已写内容）")
+                .disabled(store.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isGenerating || store.isEnhancingPrompt || store.currentSession == nil || store.currentSession?.isArchived == true)
+                .help("把输入框里的文字改写得更生动、更贴近你的原意，结果填回输入框供你继续修改")
 
                 Button {
                     store.generateCandidateReplies()
@@ -1322,66 +1338,38 @@ struct ComposerFooter: View {
     }
 }
 
-struct FooterView: View {
-    @EnvironmentObject var store: Store
+/// 无感状态提示：悬浮在内容顶部，不占据布局高度、不推动对话区，几秒后自动淡出。
+struct StatusToastView: View {
+    let text: String
+    let onClose: () -> Void
 
     var body: some View {
-        VStack(spacing: 0) {
-            if let banner = store.statusBanner {
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "info.circle")
-                        .font(.caption)
-                        .foregroundStyle(Brand.accent)
-                        .padding(.top, 1)
-                    Text(banner)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
-                        .textSelection(.enabled)
-                    Spacer()
-                    Button {
-                        Motion.animate(Motion.fade) { store.statusBanner = nil }
-                    } label: {
-                        Image(systemName: "xmark")
-                    }
-                    .lmCircleButton(.neutral, diameter: 20)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(Brand.accent.opacity(0.075))
-                .overlay(alignment: .top) {
-                    Rectangle().fill(Brand.accent.opacity(0.16)).frame(height: 0.75)
-                }
-                .transition(.asymmetric(
-                    insertion: .opacity.combined(with: .move(edge: .bottom)),
-                    removal: .opacity.combined(with: .scale(scale: 0.99, anchor: .bottom))
-                ))
+        HStack(spacing: 8) {
+            Image(systemName: "info.circle")
+                .font(.caption)
+                .foregroundStyle(Brand.accent)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.primary.opacity(0.86))
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .textSelection(.enabled)
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
             }
-            Divider()
-            HStack(spacing: 6) {
-                BrandMark(size: 14)
-                Text("\(Brand.chineseName) · 原生对话 · 会话分片随消息更新")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if let card = store.currentCharacter {
-                    Text("当前人物卡：\(card.name)")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 8)
-            .background(LamplitAmbientBackground())
+            .buttonStyle(.plain)
+            .help("关闭提示")
         }
-        .motion(Motion.snappy, value: store.statusBanner)
-        .task(id: store.statusBanner) {
-            guard let banner = store.statusBanner else { return }
-            let isFailure = ["失败", "错误", "无法", "未能", "异常", "拦截", "不能"].contains { banner.contains($0) }
-            guard !isFailure else { return }
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
-            guard !Task.isCancelled, store.statusBanner == banner else { return }
-            Motion.animate(Motion.fade) { store.statusBanner = nil }
-        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color(nsColor: .separatorColor).opacity(0.42), lineWidth: 0.75))
+        .shadow(color: .black.opacity(0.08), radius: 7, y: 2)
+        .frame(maxWidth: 460)
+        .accessibilityElement(children: .combine)
     }
 }

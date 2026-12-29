@@ -124,10 +124,14 @@ struct NativeReadingView: NSViewRepresentable {
         private var frameSyncScheduled: Bool = false
         private var frameObserver: NSObjectProtocol?
         private var scrollObserver: NSObjectProtocol?
+        private var boundsObserver: NSObjectProtocol?
+        private var lastProgrammaticScrollTime: CFTimeInterval = 0
+        private var lastProgrammaticScrollY: CGFloat = 0
 
         deinit {
             if let frameObserver { NotificationCenter.default.removeObserver(frameObserver) }
             if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
+            if let boundsObserver { NotificationCenter.default.removeObserver(boundsObserver) }
         }
 
         func observe(textView tv: NSTextView, scrollView: NSScrollView) {
@@ -151,6 +155,30 @@ struct NativeReadingView: NSViewRepresentable {
                 guard let self, let tv, let scrollView else { return }
                 self.scheduleFrameSync(textView: tv, scrollView: scrollView)
             }
+            // 只有用户滚离/滚回底部才改变自动跟随状态；滚动本身绝不触发回弹到底部。
+            scrollView.contentView.postsBoundsChangedNotifications = true
+            boundsObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: scrollView.contentView,
+                queue: .main
+            ) { [weak self, weak scrollView] _ in
+                guard let self, let scrollView else { return }
+                self.handleBoundsChange(scrollView: scrollView)
+            }
+        }
+
+        /// 用户手动滚动时更新贴底状态：滚离底部即停止自动跟随，滚回底部附近才恢复。
+        private func handleBoundsChange(scrollView: NSScrollView) {
+            guard let tv = textView else { return }
+            let originY = scrollView.contentView.bounds.origin.y
+            let now = CACurrentMediaTime()
+            if now - lastProgrammaticScrollTime < 0.12, abs(originY - lastProgrammaticScrollY) < 2 {
+                return
+            }
+            let maxY = max(0, tv.frame.height - scrollView.contentSize.height)
+            let distanceFromBottom = maxY - originY
+            let atBottom = distanceFromBottom <= 32
+            if stickToBottom != atBottom { stickToBottom = atBottom }
         }
 
         /// 合并同一轮主循环里的多次宽度/滚动同步，推迟到当前布局/约束 pass 结束后再执行。
@@ -249,14 +277,15 @@ struct NativeReadingView: NSViewRepresentable {
             guard sig != lastSignature else { return }
             let isSameSession = previousSessionKey == view.sessionKey && !previousSessionKey.isEmpty
             let wasGenerating = lastSignature.contains("|g1|")
-            let previousOffset = tv.enclosingScrollView?.contentView.bounds.origin.y ?? 0
-            let shouldStickBottom = !isSameSession
-                || view.isGenerating
-                || wasGenerating
-                || view.messages.count > previousCount
+            let structureChanged = view.messages.count > previousCount
                 || (last?.id ?? "") != previousLastId
                 || (last?.versionIndex ?? 0) != previousVersionIndex
-            stickToBottom = shouldStickBottom
+            let generationStarted = view.isGenerating && !wasGenerating
+            // 只有切换会话、新增/重生成消息或刚开始生成时才回到底部；
+            // 流式输出、窗口尺寸变化等重绘不再强行打断用户向上翻阅。
+            if !isSameSession || structureChanged || generationStarted {
+                stickToBottom = true
+            }
             lastSignature = sig
             previousSessionKey = view.sessionKey
             previousCount = view.messages.count
@@ -392,7 +421,7 @@ struct NativeReadingView: NSViewRepresentable {
             tv.textStorage?.setAttributedString(attr)
             tv.typingAttributes = [.font: bodyFont, .foregroundColor: NSColor.labelColor]
 
-            let wantsBottom = shouldStickBottom && (!view.messages.isEmpty || view.isGenerating)
+            let wantsBottom = stickToBottom && (!view.messages.isEmpty || view.isGenerating)
             // 布局尺寸与滚动统一合并到下一拍执行：不在 SwiftUI updateNSView（render pass）内改 NSTextView frame。
             if let scroll = tv.enclosingScrollView {
                 scheduleFrameSync(textView: tv, scrollView: scroll)
@@ -400,14 +429,14 @@ struct NativeReadingView: NSViewRepresentable {
             DispatchQueue.main.async { [weak self, weak tv] in
                 guard let self, let tv, let scroll = tv.enclosingScrollView else { return }
                 if wantsBottom {
-                    self.scrollToBottom(textView: tv, scrollView: scroll, animated: false)
-                } else if isSameSession {
-                    scroll.contentView.scroll(to: NSPoint(x: 0, y: previousOffset))
-                    scroll.reflectScrolledClipView(scroll.contentView)
-                } else {
-                    tv.scrollToBeginningOfDocument(nil)
-                    scroll.reflectScrolledClipView(scroll.contentView)
+                    // 若这期间用户已向上滚动，尊重用户位置，不再拉回底部。
+                    if self.stickToBottom {
+                        self.scrollToBottom(textView: tv, scrollView: scroll, animated: false)
+                    }
+                } else if !isSameSession {
+                    self.setScrollOffset(.zero, in: scroll)
                 }
+                // 同会话且未处于贴底状态时保持用户当前滚动位置不动。
             }
         }
 
@@ -423,8 +452,14 @@ struct NativeReadingView: NSViewRepresentable {
         private func scrollToBottom(textView tv: NSTextView, scrollView scroll: NSScrollView? = nil, animated: Bool = false) {
             guard let scroll = scroll ?? tv.enclosingScrollView else { return }
             let maxY = max(0, tv.frame.height - scroll.contentSize.height)
-            let target = NSPoint(x: 0, y: maxY)
-            scroll.contentView.scroll(to: target)
+            setScrollOffset(NSPoint(x: 0, y: maxY), in: scroll)
+        }
+
+        /// 统一记录程序化滚动，避免被误判成用户手动滚动而关闭贴底跟随。
+        private func setScrollOffset(_ point: NSPoint, in scroll: NSScrollView) {
+            lastProgrammaticScrollTime = CACurrentMediaTime()
+            lastProgrammaticScrollY = point.y
+            scroll.contentView.scroll(to: point)
             scroll.reflectScrolledClipView(scroll.contentView)
         }
 
