@@ -351,16 +351,15 @@ struct MainContentView: View {
                 }
                 HStack(spacing: 10) {
                     if let card = store.currentCharacter,
-                       let session = store.currentSession,
-                       !session.isArchived,
-                       !card.firstMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                       !card.allGreetings.isEmpty,
+                       store.currentSession?.isArchived != true {
                         Button {
-                            Motion.animate(Motion.gentle) { _ = store.seedGreeting() }
+                            _ = store.startWithGreeting(nil, for: card)
                         } label: {
                             Label("载入默认开场白", systemImage: "sparkles")
                         }
                         .lmButton(.primary, size: .regular)
-                        .help("把人物卡的默认开场白写入当前会话，然后就可以开始对话")
+                        .help("把人物卡的第一条可用开场白写入当前会话（没有会话时会自动新建），然后就可以开始对话")
                     }
                     if let card = store.currentCharacter {
                         Button("查看人物卡详情") {

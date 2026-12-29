@@ -472,14 +472,20 @@ final class Store: ObservableObject {
                 let sysPrompt = firstNonEmpty(JSONField.string(src["system_prompt"]), JSONField.string(promptConfig["systemPrompt"]), JSONField.string(dict["systemPrompt"]))
                 let postHistory = firstNonEmpty(JSONField.string(src["post_history_instructions"]), JSONField.string(promptConfig["postHistoryInstructions"]), JSONField.string(dict["postHistoryInstructions"]))
                 let depthPrompt = firstNonEmpty(JSONField.string(depthDict["prompt"]), JSONField.string(dict["depthPrompt"]))
+                let topFirst = JSONField.string(dict["firstMessage"])
+                let srcFirst = firstNonEmpty(JSONField.string(src["first_mes"]), JSONField.string(src["first_message"]))
+                let firstMessage = firstNonEmpty(topFirst, srcFirst)
+                let topAlt = JSONField.list(dict["alternateGreetings"]).map { JSONField.string($0) }
+                let srcAltRaw = JSONField.list(src["alternate_greetings"]).isEmpty ? JSONField.list(src["alternateGreetings"]) : JSONField.list(src["alternate_greetings"])
+                let alternateGreetings = topAlt.isEmpty ? srcAltRaw.map { JSONField.string($0) } : topAlt
                 loadedChars.append(CharacterCard(
                     id: id,
                     name: JSONField.string(dict["name"], default: "未命名角色"),
                     description: JSONField.string(dict["description"]),
                     personality: JSONField.string(dict["personality"]),
                     scenario: JSONField.string(dict["scenario"]),
-                    firstMessage: JSONField.string(dict["firstMessage"]),
-                    alternateGreetings: JSONField.list(dict["alternateGreetings"]).map { JSONField.string($0) },
+                    firstMessage: firstMessage,
+                    alternateGreetings: alternateGreetings,
                     tags: JSONField.list(dict["tags"]).map { JSONField.string($0) },
                     avatarURL: resolveMediaURL(JSONField.string(dict["avatarUrl"])),
                     portraitURL: resolveMediaURL(JSONField.string(dict["portraitUrl"])),
@@ -1387,24 +1393,53 @@ final class Store: ObservableObject {
         return true
     }
 
+    /// 使用指定开场白开始游玩：
+    /// 1. 该角色已有空会话 → 直接写入并初始化状态；
+    /// 2. 尚无会话，或当前会话已有消息 → 新建会话（旧 current 自动归档），保证任何角色卡都能从任意开场白开始。
+    /// 若未指定具体开场白，使用角色卡第一条非空开场白（先 firstMessage，再 alternateGreetings）。
+    @discardableResult
+    func startWithGreeting(_ greeting: String? = nil, for card: CharacterCard? = nil) -> Bool {
+        guard !isGenerating else {
+            statusBanner = "正在生成回复，请先停止后再切换开场白。"
+            return false
+        }
+        guard let card = card ?? currentCharacter else {
+            statusBanner = "当前没有可用的人物卡。"
+            return false
+        }
+        let raw = greeting ?? card.allGreetings.first ?? ""
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            statusBanner = "这张人物卡没有可用的开场白。"
+            return false
+        }
+        if let s = currentSession, s.characterId == card.id, !s.isArchived, s.messages.isEmpty {
+            let now = FormattingHelpers.nowISO()
+            let msg = ChatMessage(id: "msg-\(UUID().uuidString.lowercased())", role: "assistant", content: text, createdAt: now)
+            mutateSession(key: s.key) { session in
+                session.messages = [msg]
+                session.mvuStatData = [:]
+                session.mvuReceipts = []
+                session.updatedAt = now
+            }
+            settleMvu(sessionKey: s.key, messageId: msg.id, persist: false)
+            _ = persistSession(key: s.key)
+            statusBanner = "已载入开场白，可以开始对话了。"
+            return true
+        }
+        guard let key = createNewSession(for: card.id, greetingText: text) else {
+            return false
+        }
+        selectedCharacterId = card.id
+        selectedSessionKey = key
+        hydrateMvuIfNeeded(for: key, persist: false)
+        statusBanner = "已用这段开场白新建会话，可以开始对话了。"
+        return true
+    }
+
     @discardableResult
     func seedGreeting(_ greeting: String? = nil) -> Bool {
-        guard !isGenerating, let s = currentSession, !s.isArchived, s.messages.isEmpty else { return false }
-        let raw = greeting ?? currentCharacter?.firstMessage ?? ""
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return false }
-        let now = FormattingHelpers.nowISO()
-        let msg = ChatMessage(id: "msg-\(UUID().uuidString.lowercased())", role: "assistant", content: text, createdAt: now)
-        mutateSession(key: s.key) { session in
-            session.messages = [msg]
-            session.mvuStatData = [:]
-            session.mvuReceipts = []
-            session.updatedAt = now
-        }
-        settleMvu(sessionKey: s.key, messageId: msg.id, persist: false)
-        _ = persistSession(key: s.key)
-        statusBanner = "已载入开场白，可以开始对话了。"
-        return true
+        startWithGreeting(greeting, for: currentCharacter)
     }
 
     func mutateSession(key: String, _ body: (inout SessionItem) -> Void) {
@@ -2555,6 +2590,28 @@ enum SelfTest {
         let sr3 = StScriptEngine.run("/echo 第一句 | /echo 管道:{{pipe}}", context: StScriptContext())
         let srError = StScriptEngine.run("/unknown-command", context: StScriptContext())
         check(sr.ok && sr.actions == [.send("我推开门")] && sr.chatVariables["mood"] == "平静" && sr.chatVariables["mood_count"] == "3" && sr.globalVariables["turns"] == "2" && sr.output == "安静" && sr2.actions == [.system("保持克制"), .continueGeneration] && sr3.output == "第一句\n管道:第一句" && !srError.ok, "STScript 子集：变量/条件块/管道/宏与 /send /sys /continue 动作")
+
+        // 0.8.15：开场白不再依赖已有空会话或非空 firstMessage
+        let oldSessionKey = store.currentSession?.key
+        let oldCharId = store.selectedCharacterId
+        let altOnlyCard = CharacterCard(id: "char-greet-selftest", name: "仅备选开场卡", description: "", personality: "", scenario: "", firstMessage: "   ", alternateGreetings: ["备选开场一", "备选开场二"], tags: [], avatarURL: nil, portraitURL: nil, loreEntries: [], creatorNotes: "")
+        let firstStart = store.startWithGreeting(nil, for: altOnlyCard)
+        let firstKey = store.selectedSessionKey
+        let firstText = store.currentSession?.messages.first?.content ?? ""
+        let secondStart = store.startWithGreeting("备选开场二", for: altOnlyCard)
+        let secondKey = store.selectedSessionKey
+        let secondText = store.currentSession?.messages.first?.content ?? ""
+        let archivedAfterNew = store.sessions.filter { $0.characterId == altOnlyCard.id && $0.isArchived }.count
+        let emptyKey = store.createNewSession(for: altOnlyCard.id, greetingText: nil)
+        let archivedAfterEmpty = store.sessions.filter { $0.characterId == altOnlyCard.id && $0.isArchived }.count
+        if let emptyKey { store.selectSession(store.sessions.first(where: { $0.key == emptyKey })!) }
+        let reuseStart = store.startWithGreeting("备用开场三", for: altOnlyCard)
+        let archivedAfterReuse = store.sessions.filter { $0.characterId == altOnlyCard.id && $0.isArchived }.count
+        let reuseOK = reuseStart && store.selectedSessionKey == emptyKey && store.currentSession?.messages.count == 1 && store.currentSession?.messages.first?.content == "备用开场三" && archivedAfterReuse == archivedAfterEmpty
+        check(firstStart && firstKey != nil && firstText == "备选开场一" && secondStart && secondKey != firstKey && secondText == "备选开场二" && archivedAfterNew >= 1 && emptyKey != nil && reuseOK, "开场白启动：仅备选开场可用、已有会话时新建并归档旧会话、空会话直接复用")
+        if let oldSessionKey, let old = store.sessions.first(where: { $0.key == oldSessionKey }) {
+            store.selectSession(old)
+        } else if let oldCharId { store.selectedCharacterId = oldCharId }
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1
     }

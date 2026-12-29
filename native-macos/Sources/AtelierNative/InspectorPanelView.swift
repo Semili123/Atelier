@@ -8,12 +8,13 @@ struct InspectorPanelView: View {
     @State private var hoveredTab: InspectorTab?
 
     var body: some View {
+        // 右栏页签内容直接替换，不使用带位移的 transition / 隐式动画：
+        // 在 macOS 27 的 NavigationSplitView.inspector 中，VStack 同时布局进出场两套
+        // Form / ScrollView 会触发 AppKit 约束循环（Update Constraints passes 超限闪退）。
         VStack(spacing: 0) {
             if let detailId = store.cardDetailId,
                let card = store.characters.first(where: { $0.id == detailId }) {
                 CardDetailPanel(card: card)
-                    .id("detail-\(detailId)")
-                    .transition(.opacity.combined(with: .move(edge: .trailing)))
             } else {
                 tabHeader
                 Divider()
@@ -24,15 +25,11 @@ struct InspectorPanelView: View {
                     case .diagnostics: PromptDiagnosticsView()
                     }
                 }
-                .id(store.inspectorTab)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(LamplitAmbientBackground())
-        .motion(Motion.snappy, value: store.inspectorTab)
-        .motion(Motion.snappy, value: store.cardDetailId)
     }
 
     private var tabHeader: some View {
@@ -41,7 +38,7 @@ struct InspectorPanelView: View {
                 let selected = store.inspectorTab == tab
                 let hovered = hoveredTab == tab
                 Button {
-                    Motion.animate(Motion.snappy) { store.inspectorTab = tab }
+                    store.inspectorTab = tab
                 } label: {
                     VStack(spacing: 5) {
                         Text(tab.rawValue)
@@ -100,7 +97,7 @@ struct CardDetailPanel: View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Button {
-                    Motion.animate(Motion.snappy) { store.cardDetailId = nil }
+                    store.cardDetailId = nil
                 } label: {
                     Label("返回", systemImage: "chevron.left")
                         .labelStyle(.titleAndIcon)
@@ -237,24 +234,25 @@ struct CardDetailPanel: View {
                     GroupBox {
                         DisclosureGroup(isExpanded: $expandedGreetings) {
                             VStack(alignment: .leading, spacing: 10) {
-                                ForEach(Array(card.allGreetings.prefix(10).enumerated()), id: \.offset) { idx, g in
+                                ForEach(Array(card.allGreetings.enumerated()), id: \.offset) { idx, g in
+                                    let own = store.sessionForCharacter(card)
+                                    let canReuseEmpty = own != nil && own?.isArchived == false && own?.messages.isEmpty == true
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack {
                                             Text(idx == 0 ? "默认开场白" : "备选开场白 #\(idx)")
                                                 .font(.caption.weight(.semibold))
                                             Spacer()
-                                            if let own = store.sessionForCharacter(card), own.messages.isEmpty, !own.isArchived {
-                                                Button("用此开场白开始") {
-                                                    store.selectSession(own)
-                                                    if store.seedGreeting(g) {
-                                                        store.cardDetailId = nil
-                                                        store.mainTab = .chat
-                                                    }
+                                            Button(canReuseEmpty || own == nil ? "用此开场白开始" : "新建会话使用") {
+                                                if store.startWithGreeting(g, for: card) {
+                                                    store.cardDetailId = nil
+                                                    store.mainTab = .chat
                                                 }
-                                                .lmButton(.soft, size: .mini)
-                                                .font(.caption)
-                                                .help("把这段开场白写入该角色的空会话，然后开始对话")
                                             }
+                                            .lmButton(.soft, size: .mini)
+                                            .font(.caption)
+                                            .help(canReuseEmpty || own == nil
+                                                  ? "把这段开场白写入这个角色的会话并开始对话"
+                                                  : "保留当前会话到历史归档，新建一个以这段开场白开始的会话")
                                         }
                                         let shownGreeting = MessageTextSanitizer.displayText(g)
                                         Text(String(shownGreeting.prefix(140)) + (shownGreeting.count > 140 ? "…" : ""))
