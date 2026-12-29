@@ -106,11 +106,14 @@ struct MvuChange: Equatable {
     var op: String
     var before: MvuValue?
     var after: MvuValue?
+    /// 仅用于展示的遮罩说明（trend 方向、tiered 档位等），不参与变量写回。
+    var displayNote: String? = nil
 
     func toDict() -> [String: Any] {
         var d: [String: Any] = ["path": path, "op": op]
         if let before { d["before"] = before.anyValue }
         if let after { d["after"] = after.anyValue }
+        if let displayNote { d["displayNote"] = displayNote }
         return d
     }
 
@@ -121,13 +124,15 @@ struct MvuChange: Equatable {
         self.op = (dict["op"] as? String) ?? "replace"
         if let raw = dict["before"], !(raw is NSNull) { self.before = MvuValue(any: raw) } else { self.before = nil }
         if let raw = dict["after"], !(raw is NSNull) { self.after = MvuValue(any: raw) } else { self.after = nil }
+        self.displayNote = dict["displayNote"] as? String
     }
 
-    init(path: String, op: String, before: MvuValue?, after: MvuValue?) {
+    init(path: String, op: String, before: MvuValue?, after: MvuValue?, displayNote: String? = nil) {
         self.path = path
         self.op = op
         self.before = before
         self.after = after
+        self.displayNote = displayNote
     }
 }
 
@@ -359,7 +364,7 @@ enum MvuEngine {
                 let (pointer, segments) = try normalizePointer(rawOp.path)
                 let statSegments = Array(segments.dropFirst())
                 // MVU 约定下划线开头的字段为只读元数据，模型误输出修改时静默跳过而不回滚整批操作。
-                if statSegments.contains(where: { $0.hasPrefix("_") }) { continue }
+                if statSegments.contains(where: { $0.hasPrefix("_") || $0 == "$meta" || $0.hasPrefix("$") }) { continue }
                 if op != "remove" && rawOp.value == nil {
                     throw MvuError.message("\(statSegments.joined(separator: "/")) 缺少 value")
                 }
@@ -571,7 +576,7 @@ enum MvuEngine {
     // MARK: 初始变量（[InitVar] YAML / JSON 兼容）
 
     static func isInitVarEntry(_ title: String) -> Bool {
-        title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().contains("[initvar]")
+        MvuEntryRouter.isInitVarEntry(title)
     }
 
     private static func cleanInitBlocks(_ raw: String) -> [String] {
@@ -857,7 +862,9 @@ enum MvuEngine {
     /// 注入前台叙事模型的精简变量快照。
     static func buildContextPrompt(statData: [String: Any]) -> String {
         guard !statData.isEmpty else { return "" }
-        let value = MvuValue(any: statData).anyValue
+        let projected = MvuRules.pruneForBackground(statData).pruned
+        guard !projected.isEmpty else { return "" }
+        let value = MvuValue(any: projected).anyValue
         guard let data = try? JSONSerialization.data(withJSONObject: ["stat_data": value], options: [.sortedKeys]),
               var json = String(data: data, encoding: .utf8) else { return "" }
         if json.count > 6000 { json = String(json.prefix(6000)) + "…（已截断）" }
@@ -955,6 +962,7 @@ enum MvuEngine {
             } else if c.op == "remove" {
                 label = "移除"; tone = "neg"
             }
+            if let note = c.displayNote, !note.isEmpty { label = note; tone = "neutral" }
             map[c.path] = (label, tone)
         }
         return map

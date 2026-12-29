@@ -743,12 +743,14 @@ extension Store {
             throw BackgroundEngineError.noConfig("没有可用的后台模型配置，无法执行变量结算（请在后台页配置后台模型或 API 通道）")
         }
         let card = characters.first(where: { $0.id == session.characterId })
-        let ruleText = Self.mvuRuleText(card: card)
-        let statJSON = Self.jsonString(session.mvuStatData)
+        let ruleText = mvuUpdateRuleText(for: session, card: card)
+        let projected = MvuRules.pruneForBackground(session.mvuStatData)
+        let statJSON = Self.jsonString(projected.pruned)
         let prose = MessageTextSanitizer.displayText(msg.content)
         let sys = "你是 SillyTavern MVU 变量结算器。根据本轮正文与当前变量树，判断哪些状态需要变化，只输出 <UpdateVariable> 标签，不要解释别的内容。标签格式：<UpdateVariable><Analysis>简要分析</Analysis><JSONPatch>[{\"op\":\"replace\"或\"add\"或\"remove\",\"path\":\"/stat_data/键\",\"value\":新值}]</JSONPatch></UpdateVariable>。没有变化时输出 <UpdateVariable><JSONPatch>[]</JSONPatch></UpdateVariable>。只修改有必要更新的变量，不要编造未出现的重大变化。"
         var user = "【当前变量树 JSON】\n\(statJSON)\n\n【本轮正文】\n\(String(prose.prefix(6000)))\n"
-        if !ruleText.isEmpty { user += "\n【角色卡变量规则（节选）】\n\(String(ruleText.prefix(3600)))\n" }
+        if !projected.hints.isEmpty { user += "\n【协同管理变量约束】\n" + projected.hints.prefix(12).joined(separator: "\n") + "\n" }
+        if !ruleText.isEmpty { user += "\n【变量更新规则（角色卡/预设/绑定世界书）】\n\(String(ruleText.prefix(3600)))\n" }
         let messages = [ChatTurnMessage(role: "system", content: sys), ChatTurnMessage(role: "user", content: user)]
         let reply = try await ChatEngine.complete(config: config, messages: messages)
         switch MvuEngine.parsePatches(inMessage: reply) {
@@ -764,7 +766,7 @@ extension Store {
             if !msg.id.isEmpty, sessions[idx].mvuReceipts.contains(where: { $0.messageId == msg.id }) {
                 return "本条回复已结算，跳过重复写入"
             }
-            let result = MvuEngine.applyPatches(current: sessions[idx].mvuStatData, operations: operations)
+            let result = MvuRules.applyLLMPatches(state: sessions[idx].mvuStatData, operations: operations)
             switch result {
             case .failure(let error):
                 throw BackgroundEngineError.failed("变量补丁应用失败：\(error.localizedDescription)")
@@ -778,9 +780,7 @@ extension Store {
                         analysis: analysis ?? "后台结算",
                         changes: payload.changes
                     ))
-                    if sessions[idx].mvuReceipts.count > 30 {
-                        sessions[idx].mvuReceipts.removeFirst(sessions[idx].mvuReceipts.count - 30)
-                    }
+                    trimMvuReceipts(&sessions[idx])
                 }
                 mvuNotice = payload.changes.isEmpty ? "后台结算：本轮变量没有实际变化" : "后台已结算状态变量：\(payload.changes.count) 项变更"
                 return payload.changes.isEmpty ? "后台结算完成：本轮变量无变化" : "后台已结算状态变量：\(payload.changes.count) 项变更"
@@ -788,9 +788,18 @@ extension Store {
         }
     }
 
-    private static func mvuRuleText(card: CharacterCard?) -> String {
-        guard let card else { return "" }
-        let entries = card.loreEntries.filter { e in
+    /// [mvu_update] 条目只给后台变量结算读取（角色卡 + 当前预设 + 会话绑定世界书）；[mvu_code] 与 [InitVar] 永不进入任何提示词。
+    func mvuUpdateRuleText(for session: SessionItem, card: CharacterCard?) -> String {
+        var pool: [LoreEntry] = []
+        if let card { pool.append(contentsOf: card.loreEntries) }
+        let presetId = session.presetId.isEmpty ? activePresetId : session.presetId
+        if let preset = presets.first(where: { $0.id == presetId }) { pool.append(contentsOf: preset.worldEntries) }
+        let boundIds = session.contextBinding?.worldBookIds ?? []
+        for wb in worldBooks where boundIds.contains(wb.id) { pool.append(contentsOf: wb.entries) }
+        let entries = pool.filter { e in
+            guard e.enabled else { return false }
+            if MvuEntryRouter.isMvuCodeEntry(e.title) || MvuEntryRouter.isInitVarEntry(e.title) { return false }
+            if MvuEntryRouter.isMvuUpdateEntry(e.title) { return true }
             let c = e.content
             return c.contains("变量更新规则") || c.contains("UpdateVariable") || c.contains("JSONPatch") || e.title.lowercased().contains("mvu")
         }

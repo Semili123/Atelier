@@ -296,6 +296,7 @@ struct FlowTags: View {
 struct StatusContextForm: View {
     @EnvironmentObject var store: Store
     @State private var loreExpanded: Bool = false
+    @State private var showMvuEditor: Bool = false
 
     var body: some View {
         Form {
@@ -330,7 +331,8 @@ struct StatusContextForm: View {
                 }
             }
 
-            let mvuVM = MvuEngine.buildStatusViewModel(statData: effectiveMvu, receipts: store.currentSession?.mvuReceipts ?? [])
+            let rawMvuReceipts = store.currentSession?.mvuReceipts ?? []
+            let mvuVM = MvuEngine.buildStatusViewModel(statData: MvuRules.maskForDisplay(effectiveMvu), receipts: MvuRules.maskReceipts(rawMvuReceipts, statData: effectiveMvu))
             let mvuCardDetected = store.cardUsesMvu(store.currentCharacter)
             Section {
                 if effectiveMvu.isEmpty {
@@ -403,6 +405,11 @@ struct StatusContextForm: View {
                         .background(Capsule().fill((effectiveMvu.isEmpty ? Color.secondary : Brand.accent).opacity(0.12)))
                     Spacer(minLength: 4)
                     if !effectiveMvu.isEmpty, let key = store.currentSession?.key {
+                        Button("编辑") { showMvuEditor = true }
+                            .buttonStyle(.plain)
+                            .font(.caption2)
+                            .foregroundStyle(Brand.accent)
+                            .help("手动编辑状态变量（隐藏字段与只读字段不可改，受 limits 约束）")
                         Button("重读") { store.resetMvuState(sessionKey: key) }
                             .buttonStyle(.plain)
                             .font(.caption2)
@@ -449,6 +456,11 @@ struct StatusContextForm: View {
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
+        .sheet(isPresented: $showMvuEditor) {
+            if let key = store.currentSession?.key {
+                MvuVariableEditorSheet(sessionKey: key).environmentObject(store)
+            }
+        }
     }
 
     private var effectiveMvu: [String: Any] {

@@ -644,7 +644,9 @@ enum PromptEngine {
             linked = input.worldBooks.filter { input.sessionWorldBookIds.contains($0.id) }.flatMap { $0.entries }
         }
         let extensionWorld = input.extensions.filter { $0.enabled }.flatMap { $0.worldEntries }
-        let rawPool = (card?.loreEntries ?? []) + (preset?.worldEntries ?? []) + linked + extensionWorld
+        // [mvu_code]（程序变量规则，0 Token）与 [mvu_update]（只给后台变量结算）永不进入前台正文提示词。
+        let rawPool = ((card?.loreEntries ?? []) + (preset?.worldEntries ?? []) + linked + extensionWorld)
+            .filter { !MvuEntryRouter.isForegroundExcluded($0.title) }
         let dynamicLoreIDs = Set(rawPool.filter { $0.content.contains("<%") }.map { $0.id })
         // 先按当前状态变量渲染世界书里的 EJS 条件分支，再交给世界书引擎做预算/深度注入，
         // 避免未渲染的 multi-branch 模板撑爆 Token 预算或被整条丢弃。
@@ -1045,7 +1047,7 @@ enum PromptEngine {
 extension PromptEngine {
     /// 兼容旧版测试/调用的世界书匹配入口：只返回词条，不修改其它提示词结构。
     static func matchLore(card: CharacterCard?, preset: PresetInfo?, history: [ChatMessage], scanLimit: Int = 6, charBudget: Int = .max) -> [LoreEntry] {
-        let pool = (preset?.worldEntries ?? []) + (card?.loreEntries ?? [])
+        let pool = ((preset?.worldEntries ?? []) + (card?.loreEntries ?? [])).filter { !MvuEntryRouter.isForegroundExcluded($0.title) }
         let scan = history.suffix(max(1, scanLimit)).map { MessageTextSanitizer.displayText($0.content) }.joined(separator: "\n")
         let budget = charBudget == .max ? 2000 : max(50, charBudget / 2)
         return WorldEngine.resolve(entries: pool, scanText: scan, vectorQuery: scan, vectorEnabled: false, tokenBudget: budget).selected

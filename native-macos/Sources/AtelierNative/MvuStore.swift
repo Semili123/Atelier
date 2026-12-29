@@ -112,10 +112,10 @@ extension Store {
                 continue
             case .success(let analysis, let operations):
                 guard !operations.isEmpty else { continue }
-                var result = MvuEngine.applyPatches(current: state, operations: operations)
+                var result = MvuRules.applyLLMPatches(state: state, operations: operations)
                 // 底稿与开场白补丁结构冲突时，回退为空状态应用一次，保证新开一局仍可运行。
                 if case .failure = result, !state.isEmpty,
-                   case .success(let retry) = MvuEngine.applyPatches(current: [:], operations: operations) {
+                   case .success(let retry) = MvuRules.applyLLMPatches(state: [:], operations: operations) {
                     result = .success(retry)
                 }
                 switch result {
@@ -155,10 +155,8 @@ extension Store {
         }
     }
 
-    private func trimMvuReceipts(_ session: inout SessionItem) {
-        if session.mvuReceipts.count > 30 {
-            session.mvuReceipts.removeFirst(session.mvuReceipts.count - 30)
-        }
+    func trimMvuReceipts(_ session: inout SessionItem) {
+        MvuRules.cleanupSnapshots(&session)
     }
 
     /// 启动/回读分片后，为尚未初始化变量的已有会话补一次开场白初始化（只改内存，下一次写入时落盘）。
@@ -200,7 +198,7 @@ extension Store {
                 if sessions[idx].mvuStatData.isEmpty { mvuNotice = nil }
                 break
             }
-            let result = MvuEngine.applyPatches(current: sessions[idx].mvuStatData, operations: operations)
+            let result = MvuRules.applyLLMPatches(state: sessions[idx].mvuStatData, operations: operations)
             switch result {
             case .failure(let error):
                 mvuNotice = "状态变量结算失败：\(error.localizedDescription)"
@@ -239,6 +237,45 @@ extension Store {
             sessions[idx].messages.insert(msg, at: at)
         }
         _ = persistSession(key: sessionKey)
+    }
+
+    /// 手动编辑状态变量：隐藏字段/$meta/只读字段锁定不写入；写入仍受 limits 校验与 clamp 约束；记录一条手动回执。
+    @discardableResult
+    func applyMvuManualEdits(sessionKey: String, edits: [String: MvuValue]) -> Result<Int, MvuError> {
+        guard let idx = sessions.firstIndex(where: { $0.key == sessionKey }), !sessions[idx].isArchived else {
+            return .failure(.message("会话已归档或不存在"))
+        }
+        let state = sessions[idx].mvuStatData
+        var ops: [MvuPatchOperation] = []
+        for (path, value) in edits.sorted(by: { $0.key < $1.key }) {
+            let segs = MvuRules.pointerSegments(path)
+            guard !segs.isEmpty else { continue }
+            if MvuRules.isLockedForManualEdit(statData: state, path: path) { continue }
+            ops.append(MvuPatchOperation(op: "replace", path: MvuRules.pointerString(segs, rooted: true), value: value))
+        }
+        guard !ops.isEmpty else { return .success(0) }
+        switch MvuEngine.applyPatches(current: state, operations: ops) {
+        case .failure(let e): return .failure(e)
+        case .success(let payload):
+            switch MvuRules.enforceLimits(before: state, after: payload.next, changes: payload.changes) {
+            case .failure(let e):
+                mvuNotice = "手动编辑被 limits 拒绝：\(e.localizedDescription)"
+                return .failure(e)
+            case .success(let adjusted):
+                sessions[idx].mvuStatData = adjusted
+                sessions[idx].mvuReceipts.append(MvuReceipt(
+                    id: "mvu-\(UUID().uuidString.lowercased())",
+                    at: FormattingHelpers.nowISO(),
+                    messageId: "",
+                    analysis: "手动编辑 \(payload.changes.count) 项变量",
+                    changes: payload.changes
+                ))
+                trimMvuReceipts(&sessions[idx])
+                mvuNotice = "已手动更新 \(payload.changes.count) 项变量"
+                _ = persistSession(key: sessionKey)
+                return .success(payload.changes.count)
+            }
+        }
     }
 
     /// 手动清空当前会话的已结算变量与回执，并立刻从开场白 / [InitVar] 重新读取。

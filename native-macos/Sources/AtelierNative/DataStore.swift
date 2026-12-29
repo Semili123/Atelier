@@ -4033,6 +4033,156 @@ enum SelfTest {
         if let i = isoStore.customSkills.firstIndex(where: { $0.name == "测试后台Skill" }) { isoStore.deleteCustomSkill(isoStore.customSkills[i].id) }
         if let i = isoStore.customSkills.firstIndex(where: { $0.name == "导入测试" }) { isoStore.deleteCustomSkill(isoStore.customSkills[i].id) }
 
+        // 0.8.31 MVU 对齐：条目分流 / 分类投影 / 可见性 / limits / 手动编辑 / 快照清理
+        check(MvuEntryRouter.isMvuUpdateEntry("1_ [mvu_update] 变量更新规则")
+              && MvuEntryRouter.isMvuUpdateEntry("  [MVU_UPDATE] 规则")
+              && !MvuEntryRouter.isMvuUpdateEntry("普通世界书")
+              && MvuEntryRouter.isMvuCodeEntry("[mvu_code] 程序规则")
+              && MvuEntryRouter.isMvuCodeEntry("2. [MVU_CODE] 衍生规则")
+              && MvuEntryRouter.isInitVarEntry("0_[InitVar] 初始值")
+              && MvuEntryRouter.isForegroundExcluded("1_[mvu_update] 规则")
+              && MvuEntryRouter.isForegroundExcluded("[mvu_code] 程序")
+              && !MvuEntryRouter.isForegroundExcluded("普通世界书"),
+              "0.8.31 MVU 条目分流识别：[mvu_update] 仅后台、[mvu_code] 0 Token、[InitVar] 标题前缀")
+        let routeCard = CharacterCard(id: "route-card", name: "分流卡", description: "", personality: "", scenario: "", firstMessage: "", alternateGreetings: [], tags: [], avatarURL: nil, portraitURL: nil, loreEntries: [
+            LoreEntry(id: "route-code", title: "[mvu_code] 程序规则", keys: [], content: "MVU_CODE_SECRET_MARKER", constant: true),
+            LoreEntry(id: "route-update", title: "1_ [mvu_update] 更新规则", keys: [], content: "MVU_UPDATE_RULE_MARKER", constant: true),
+            LoreEntry(id: "route-normal", title: "普通设定", keys: [], content: "NORMAL_LORE_MARKER", constant: true)
+        ], creatorNotes: "", systemPrompt: "")
+        let routePrompt = PromptEngine.assemble(PromptEngine.Input(
+            card: routeCard, preset: nil, userName: "玩家", userDescription: "", history: [ChatMessage(id: "rm1", role: "user", content: "看看设定", createdAt: FormattingHelpers.nowISO())], contextLength: 4096, extraInstruction: "", worldBooks: [], sessionWorldBookIds: [], memorySummary: "", memoryBook: [], ragDocuments: [], sessionMacroVariables: [:], globalMacroVariables: [:], extensions: [], textRules: [], model: "m", contextBudgetRatio: 0.6, ragTopK: 4, vectorEnabled: false, sessionMessages: [], loreBudgetRatio: 0.1, loreMaxEntries: 8
+        ))
+        let routePromptText = routePrompt.messages.map { $0.content }.joined(separator: "\n")
+        check(!routePromptText.contains("MVU_CODE_SECRET_MARKER") && !routePromptText.contains("MVU_UPDATE_RULE_MARKER") && routePromptText.contains("NORMAL_LORE_MARKER") && !routePrompt.matchedLoreTitles.contains("[mvu_code] 程序规则") && !routePrompt.matchedLoreTitles.contains("1_ [mvu_update] 更新规则"),
+              "0.8.31 前台正文提示词永不加载 [mvu_code]（0 Token）与 [mvu_update] 条目，普通世界书正常注入")
+        let clsState: [String: Any] = [
+            "$meta": ["classification": [
+                "生命": ["llm": false, "code": true],
+                "好感": ["deltaOnly": true],
+                "队伍/*/隐藏": "code",
+                "体质": ["llm": true, "code": true, "hint": "modulate"]
+            ]],
+            "生命": 10, "好感": 5, "体质": 50,
+            "队伍": [["名字": "A", "隐藏": 3]]
+        ]
+        let clsPruned = MvuRules.pruneForBackground(clsState)
+        let clsRules = MvuRules.classification(from: clsState)
+        let clsCodeOwned = MvuRules.isCodeOwned(clsRules, segments: ["队伍", "0", "隐藏"])
+        let clsDeltaOnly = MvuRules.isDeltaOnly(clsRules, segments: ["好感"])
+        let lifeReplace = MvuRules.applyLLMPatches(state: clsState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/生命", value: .number(999))])
+        let favorReplace = MvuRules.applyLLMPatches(state: clsState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/好感", value: .number(99))])
+        let favorDelta = MvuRules.applyLLMPatches(state: clsState, operations: [MvuPatchOperation(op: "delta", path: "/stat_data/好感", value: .number(2))])
+        let teamReplace = MvuRules.applyLLMPatches(state: clsState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/队伍", value: .array([]))])
+        var codeOnlyPatchOK = false
+        if case .success(let r) = lifeReplace { codeOnlyPatchOK = (r.next["生命"] as? Int) == 10 && r.changes.isEmpty }
+        var deltaOnlyPatchOK = false
+        if case .success(let r) = favorDelta { deltaOnlyPatchOK = (r.next["好感"] as? Int) == 7 }
+        var deltaOnlyRejectOK = false
+        if case .failure(let e) = favorReplace { deltaOnlyRejectOK = e.localizedDescription.contains("delta") }
+        var mixedRejectOK = false
+        if case .failure(let e) = teamReplace { mixedRejectOK = e.localizedDescription.contains("混合容器") }
+        check(clsPruned.pruned["生命"] == nil && clsPruned.pruned["$meta"] == nil && clsPruned.pruned["好感"] != nil && (clsPruned.pruned["队伍"] as? [[String: Any]])?.first?["隐藏"] == nil && clsPruned.hints.contains(where: { $0.contains("/stat_data/好感") }) && clsCodeOwned && clsDeltaOnly && codeOnlyPatchOK && deltaOnlyPatchOK && deltaOnlyRejectOK && mixedRejectOK,
+              "0.8.31 变量分类（$meta.classification）：后台投影移除 code-only 字段与 $meta，code-only 写入被丢弃，deltaOnly 仅允许 delta，混合容器禁止整对象覆盖")
+        let limState: [String: Any] = [
+            "$meta": ["limits": [
+                "好感": ["min": 0, "max": 100, "clamp": true],
+                "混沌": ["min": 0, "integer": true],
+                "生命值": ["meter": true, "cap": 10],
+                "技能": ["values": ["a", "b"]],
+                "速度": ["maxStep": 2, "clamp": true]
+            ]],
+            "好感": 50, "混沌": 3, "生命值": "5/10", "技能": "a", "速度": 10
+        ]
+        let limParsed = MvuRules.limits(from: limState)
+        var limClampOK = false
+        if case .success(let r) = MvuRules.applyLLMPatches(state: limState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/好感", value: .number(150))]) {
+            limClampOK = (r.next["好感"] as? Int) == 100
+        }
+        var limStepClampOK = false
+        if case .success(let r) = MvuRules.applyLLMPatches(state: limState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/速度", value: .number(20))]) {
+            limStepClampOK = (r.next["速度"] as? Int) == 12
+        }
+        var limMinRejectOK = false
+        if case .failure = MvuRules.applyLLMPatches(state: limState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/混沌", value: .number(-1))]) { limMinRejectOK = true }
+        var limMeterRejectOK = false
+        if case .failure = MvuRules.applyLLMPatches(state: limState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/生命值", value: .string("12/10"))]) { limMeterRejectOK = true }
+        var limValueRejectOK = false
+        if case .failure = MvuRules.applyLLMPatches(state: limState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/技能", value: .string("c"))]) { limValueRejectOK = true }
+        var limIntRejectOK = false
+        if case .failure = MvuRules.applyLLMPatches(state: limState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/混沌", value: .number(2.5))]) { limIntRejectOK = true }
+        check(limParsed.count == 5 && limClampOK && limStepClampOK && limMinRejectOK && limMeterRejectOK && limValueRejectOK && limIntRejectOK,
+              "0.8.31 $meta.limits 范围校验：min/max/value/integer/meter/maxStep，clamp 收回越界值，其余越界整批拒绝")
+        let visState: [String: Any] = [
+            "$meta": ["visibility": [
+                "好感": "masked",
+                "危险度": ["mode": "trend", "largeDelta": 10],
+                "信任": ["mode": "tiered", "tiers": [[0, "疏离"], [60, "信赖"]]],
+                "暗牌": "unlisted"
+            ]],
+            "好感": 80, "危险度": 20, "信任": 75, "暗牌": "秘密值", "名字": "岩"
+        ]
+        let visMasked = MvuRules.maskForDisplay(visState)
+        let visReceipt = MvuReceipt(id: "vr1", at: "", messageId: "m1", analysis: "", changes: [
+            MvuChange(path: "/stat_data/好感", op: "replace", before: .number(80), after: .number(90)),
+            MvuChange(path: "/stat_data/危险度", op: "replace", before: .number(20), after: .number(35)),
+            MvuChange(path: "/stat_data/信任", op: "replace", before: .number(55), after: .number(75)),
+            MvuChange(path: "/stat_data/暗牌", op: "remove", before: .string("秘密值"), after: nil),
+            MvuChange(path: "/stat_data/名字", op: "replace", before: .string("岩"), after: .string("石"))
+        ])
+        let visMaskedReceipts = MvuRules.maskReceipts([visReceipt], statData: visState)
+        let vrChanges = visMaskedReceipts.first?.changes ?? []
+        let maskedRow = vrChanges.first(where: { $0.path == "/stat_data/好感" })
+        let trendRow = vrChanges.first(where: { $0.path == "/stat_data/危险度" })
+        let tierRow = vrChanges.first(where: { $0.path == "/stat_data/信任" })
+        let visLocked = MvuRules.isLockedForManualEdit(statData: visState, path: "/stat_data/好感")
+        let visMetaLocked = MvuRules.isLockedForManualEdit(statData: visState, path: "/stat_data/$meta/visibility")
+        let visNameFree = !MvuRules.isLockedForManualEdit(statData: visState, path: "/stat_data/名字")
+        check((visMasked["好感"] as? String) == "？？？" && visMasked["暗牌"] == nil && (visMasked["信任"] as? String) == "信赖" && (visMasked["名字"] as? String) == "岩" && vrChanges.count == 4 && maskedRow?.displayNote == "已发生变化" && maskedRow?.before == nil && maskedRow?.after == .string("？？？") && trendRow?.displayNote?.contains("大幅上升") == true && tierRow?.displayNote?.contains("信赖") == true && tierRow?.displayNote?.contains("疏离") == true && visLocked && visMetaLocked && visNameFree,
+              "0.8.31 变量可见性：masked/trend/tiered/unlisted 展示遮罩与回执遮罩（不泄露隐藏数值），隐藏字段在编辑器锁定")
+        let manualKey = isoStore.currentSession?.key ?? ""
+        isoStore.mutateSession(key: manualKey) { sess in
+            sess.mvuStatData = limState
+            sess.mvuReceipts = []
+        }
+        let manualClamp = isoStore.applyMvuManualEdits(sessionKey: manualKey, edits: ["/stat_data/好感": .number(120)])
+        let manualAfterClamp = isoStore.currentSession?.mvuStatData["好感"] as? Int
+        let manualReject = isoStore.applyMvuManualEdits(sessionKey: manualKey, edits: ["/stat_data/混沌": .number(-9)])
+        let manualRejectStayed = isoStore.currentSession?.mvuStatData["混沌"] as? Int
+        let manualLockedEdit = isoStore.applyMvuManualEdits(sessionKey: manualKey, edits: ["/stat_data/$meta/visibility": .object([:])])
+        var manualOK = false
+        if case .success(let n) = manualClamp, n == 1 { manualOK = true }
+        var manualRejectOK = false
+        if case .failure = manualReject { manualRejectOK = true }
+        var manualLockedOK = false
+        if case .success(let n) = manualLockedEdit, n == 0 { manualLockedOK = true }
+        check(manualOK && manualAfterClamp == 100 && manualRejectOK && manualRejectStayed == 3 && manualLockedOK && (isoStore.currentSession?.mvuReceipts.last?.analysis.contains("手动编辑") == true),
+              "0.8.31 状态变量手动编辑：走 limits 校验/clamp，越界拒绝，只读元数据不可写，并生成手动编辑回执")
+        isoStore.mutateSession(key: manualKey) { sess in
+            sess.mvuStatData = [:]
+            sess.mvuReceipts = []
+        }
+        var snapSession = isoStore.sessions.first ?? isoStore.currentSession!
+        snapSession.messages = [ChatMessage(id: "alive-msg", role: "assistant", content: "x", createdAt: FormattingHelpers.nowISO())]
+        snapSession.mvuReceipts = (0..<35).map { i in
+            MvuReceipt(id: "rs-a-\(i)", at: "", messageId: "alive-msg", analysis: "", changes: [])
+        } + (0..<5).map { i in
+            MvuReceipt(id: "rs-g-\(i)", at: "", messageId: "ghost-msg", analysis: "", changes: [])
+        }
+        MvuRules.cleanupSnapshots(&snapSession)
+        check(snapSession.mvuReceipts.count == 30 && snapSession.mvuReceipts.allSatisfy { $0.messageId == "alive-msg" },
+              "0.8.31 变量快照自动清理：移除已删除消息的孤立回执并只保留最近 30 条")
+        let bgCardWithMvu = CharacterCard(id: "bg-mvu-card", name: "后台规则卡", description: "", personality: "", scenario: "", firstMessage: "", alternateGreetings: [], tags: [], avatarURL: nil, portraitURL: nil, loreEntries: [
+            LoreEntry(id: "bg-update-1", title: "1_ [mvu_update] 更新规则", keys: [], content: "BG_UPDATE_RULE_MARKER", constant: true),
+            LoreEntry(id: "bg-code-1", title: "[mvu_code] 程序规则", keys: [], content: "BG_CODE_RULE_MARKER", constant: true),
+            LoreEntry(id: "bg-init-1", title: "[InitVar] 初始值", keys: [], content: "BG_INIT_MARKER", constant: true)
+        ], creatorNotes: "", systemPrompt: "")
+        var bgSess = isoStore.sessions.first ?? isoStore.currentSession!
+        bgSess.contextBinding = nil
+        bgSess.presetId = ""
+        let bgRuleText = isoStore.mvuUpdateRuleText(for: bgSess, card: bgCardWithMvu)
+        check(bgRuleText.contains("BG_UPDATE_RULE_MARKER") && !bgRuleText.contains("BG_CODE_RULE_MARKER") && !bgRuleText.contains("BG_INIT_MARKER"),
+              "0.8.31 后台变量结算读取 [mvu_update] 规则，但不读取 [mvu_code] 与 [InitVar]")
+
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1
     }
