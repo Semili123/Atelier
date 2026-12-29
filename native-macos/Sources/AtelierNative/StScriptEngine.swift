@@ -57,7 +57,7 @@ enum StScriptEngine {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("/") else { return false }
         let first = trimmed.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" || $0 == "|" }).first.map(String.init)?.lowercased() ?? ""
-        return knownCommands.contains(first) || extraCommands.contains(first) || knownCommands.contains("/" + first)
+        return knownCommands.contains(first) || extraCommands.contains(first)
     }
 
     // MARK: - Tokenizer

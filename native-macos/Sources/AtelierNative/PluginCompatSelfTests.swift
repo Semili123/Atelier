@@ -114,6 +114,37 @@ enum PluginCompatSelfTests {
         // 审计
         check(iso.pluginAudit.contains(where: { $0.pluginId == "tc-agent" && $0.op == "slash.greet" && $0.allowed }),
               "#21 插件斜杠命令：执行后写入插件审计日志")
+
+        // 回归：插件 vars.set 必须合并写入，不能把其他会话变量清空
+        _ = iso.handleSTHostOp("vars.set", argsJSON: "{\"variables\":{\"keepVar\":\"yes\",\"lastSent\":\"你好\",\"lastEvt\":\"message_sent\"}}")
+        let mergeRaw = pm.handleHostOp(pluginId: "tc-agent", op: "vars.set", argsJSON: "{\"variables\":{\"partial\":\"1\"}}")
+        let mv = iso.currentSession?.macroVariables ?? [:]
+        check(mergeRaw.contains("\"ok\":true") && mv["keepVar"] == "yes" && mv["partial"] == "1" && mv["lastSent"] == "你好",
+              "#21 插件 vars.set：合并写入保留原有变量（keepVar=\(mv["keepVar"] ?? "nil")，partial=\(mv["partial"] ?? "nil")）")
+
+        // 回归：chat.setMessages 缺 content / 空内容不得清空消息；有效内容或按 id 回退可改写
+        let lastMsg = iso.currentSession?.messages.last
+        let msgId = lastMsg?.id ?? ""
+        let beforeText = lastMsg?.content ?? ""
+        let missingRaw = pm.handleHostOp(pluginId: "tc-agent", op: "chat.setMessages", argsJSON: "{\"messages\":[{\"id\":\"\(msgId)\"}]}")
+        check(iso.currentSession?.messages.last?.content == beforeText && missingRaw.contains("\"changed\":0"),
+              "#21 插件 chat.setMessages：缺少 content 字段时跳过，不清空原消息")
+        _ = pm.handleHostOp(pluginId: "tc-agent", op: "chat.setMessages", argsJSON: "{\"messages\":[{\"id\":\"\(msgId)\",\"content\":\"   \"}]}")
+        check(iso.currentSession?.messages.last?.content == beforeText, "#21 插件 chat.setMessages：空内容被拒绝，原消息保留")
+        let fallbackRaw = pm.handleHostOp(pluginId: "tc-agent", op: "chat.setMessages", argsJSON: "{\"messages\":[{\"index\":999,\"id\":\"\(msgId)\",\"content\":\"改写后的回声\"}]}")
+        check(fallbackRaw.contains("\"changed\":1") && iso.currentSession?.messages.last?.content == "改写后的回声",
+              "#21 插件 chat.setMessages：index 越界时回退按 id 查找并改写（\(fallbackRaw)）")
+
+        // 回归：插件重载后旧斜杠命令必须清除
+        writePlugin(iso, id: "tc-cmd", permissions: ["readLibrary": true], js: "Atelier.command('onlynow', function(){ return 'x'; });")
+        pm.reloadAll()
+        let hadCmd = pm.registeredSlashCommands().contains("/onlynow")
+        let cmdDir = iso.dataDirectory.appendingPathComponent("plugins", isDirectory: true).appendingPathComponent("tc-cmd", isDirectory: true)
+        try? "// 重载后不再注册任何命令\n".write(to: cmdDir.appendingPathComponent("index.js"), atomically: true, encoding: .utf8)
+        pm.reload("tc-cmd")
+        let stillHasCmd = pm.registeredSlashCommands().contains("/onlynow")
+        check(hadCmd && !stillHasCmd, "#21 插件重载：重载后旧斜杠命令被清除（before=\(hadCmd)，after=\(stillHasCmd)）")
+        pm.uninstall("tc-cmd")
     }
 
     // MARK: 21-1 权限闸门
@@ -140,7 +171,11 @@ enum PluginCompatSelfTests {
             let seen = [];
             eventSource.on(event_types.MESSAGE_EDITED, function() {
               seen.push('edited');
-              TavernHelper.updateVariablesWith(function(v) { v.stEditedCount = String(seen.length); return v; });
+              TavernHelper.updateVariablesWith(function(v) {
+                v.stEditedCount = String(seen.length);
+                v.stChatLen = String(getContext().chat.length);
+                return v;
+              });
             });
             eventSource.on(event_types.MESSAGE_DELETED, function() {
               TavernHelper.updateVariablesWith(function(v) { v.stDeleted = 'yes'; return v; });
@@ -155,9 +190,12 @@ enum PluginCompatSelfTests {
         let ext = iso.extensions.first(where: { $0.source == "sillytavern" && $0.name == "自检事件扩展" })
         check(imported && ext != nil, "#21 酒馆扩展事件：导入带事件监听的扩展")
 
+        let realCount = iso.currentSession?.messages.count ?? -1
         iso.emitSTEvent("message_edited", text: "改后的文本", extra: ["messageId": "m1"])
         check(iso.currentSession?.macroVariables["stEditedCount"] == "1",
               "#21 酒馆扩展事件：emitSTEvent(message_edited) 派发到 eventSource 监听并写回变量（值 \(iso.currentSession?.macroVariables["stEditedCount"] ?? "nil")）")
+        check(iso.currentSession?.macroVariables["stChatLen"] == String(realCount),
+              "#21 酒馆扩展事件：emitSTEvent 的 chat 载荷与会话真实消息数一致，不重复追加合成消息（payload=\(iso.currentSession?.macroVariables["stChatLen"] ?? "nil")，real=\(realCount)）")
         iso.emitSTEvent("message_deleted", extra: ["messageId": "m1"])
         check(iso.currentSession?.macroVariables["stDeleted"] == "yes", "#21 酒馆扩展事件：emitSTEvent(message_deleted) 派发生效")
     }
@@ -239,6 +277,24 @@ enum PluginCompatSelfTests {
         check(res.ok && iso.currentSession?.macroVariables["runnerFlag"] == "ok",
               "#21 自动运行器：JavaScriptCore 执行酒馆助手脚本并写回变量（ok=\(res.ok)，err=\(res.error.prefix(80))）")
         check(res.logs.contains(where: { $0.contains("runner-done") }), "#21 自动运行器：捕获 console.log 输出（logs=\(res.logs)）")
+
+        // 回归：事件型脚本（只注册 eventSource.on / eventOn 监听）在自动运行时必须收到触发事件
+        let listenerScript = STHelperScript(
+            id: "sths-runner-evt", name: "事件监听",
+            content: "eventSource.on(event_types.MESSAGE_RECEIVED, function(idx, type){ TavernHelper.updateVariablesWith(function(v){ v.autoEvtHit = 'yes'; v.autoEvtArg = String(idx); return v; }); });",
+            enabled: true
+        )
+        let evRes = STHelperScriptJSRunner.run(listenerScript, store: iso, event: "message_received", payload: iso.stEventBasePayload())
+        check(evRes.ok && iso.currentSession?.macroVariables["autoEvtHit"] == "yes",
+              "#21 自动运行器：eventSource 监听脚本收到 message_received 事件并写回变量（ok=\(evRes.ok)，err=\(evRes.error.prefix(80))）")
+        let helperScript = STHelperScript(
+            id: "sths-runner-evt2", name: "eventOn 监听",
+            content: "eventOn('chat_changed', function(){ TavernHelper.updateVariablesWith(function(v){ v.autoHelperHit = 'yes'; return v; }); });",
+            enabled: true
+        )
+        let hRes = STHelperScriptJSRunner.run(helperScript, store: iso, event: "chat_changed", payload: iso.stEventBasePayload())
+        check(hRes.ok && iso.currentSession?.macroVariables["autoHelperHit"] == "yes",
+              "#21 自动运行器：eventOn 监听脚本收到 chat_changed 事件并写回变量（ok=\(hRes.ok)，err=\(hRes.error.prefix(80))）")
 
         let throwing = STHelperScript(id: "sths-runner-err", name: "抛错", content: "throw new Error('boom');", enabled: true)
         let bad = STHelperScriptJSRunner.run(throwing, store: iso)

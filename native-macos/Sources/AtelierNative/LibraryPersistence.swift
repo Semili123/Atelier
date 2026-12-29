@@ -233,8 +233,6 @@ extension Store {
         } else {
             ext.removeValue(forKey: "dsh_tavern")
         }
-        src["extensions"] = ext
-        d["sourceData"] = src
         if let thData = card.externalTavernHelperJSON.data(using: .utf8), let thObj = try? JSONSerialization.jsonObject(with: thData) as? [String: Any], !thObj.isEmpty {
             ext["tavern_helper"] = thObj
         } else {

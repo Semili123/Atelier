@@ -334,12 +334,12 @@ extension Store {
 
     /// 向所有已启用酒馆扩展派发一个 SillyTavern 事件（不覆盖 applyExtensionBeforePrompt / applyExtensionAfterResponse
     /// 已负责的提示词与回复改写类事件）。每个扩展的返回值这里只用于发现脚本错误，不写回文本。
-    func emitSTEvent(_ event: String, text: String? = nil, speakerName: String? = nil, extra: [String: Any] = [:]) {
-        let stExts = extensions.filter { $0.enabled && $0.isSillyTavern && !$0.entryJS.isEmpty }
-        guard !stExts.isEmpty else { return }
+    /// 构造酒馆扩展 / 酒馆助手脚本事件的载荷：chat 取会话当前真实消息，不再额外追加合成消息
+    /// （事件触发点都在消息写入会话之后，追加会把同一条消息在 chat 里重复一份）。
+    func stEventBasePayload(text: String? = nil, speakerName: String? = nil, extra: [String: Any] = [:]) -> [String: Any] {
         let charName = speakerName ?? currentCharacter?.name ?? currentGroup?.name ?? "角色"
         let textValue = text ?? (currentSession?.messages.last(where: { !$0.excludeFromContext })?.content ?? "")
-        let stChat = stChatEntries(appendAssistantText: text, speakerName: charName, userName: personaName)
+        let stChat = stChatEntries(appendAssistantText: nil, speakerName: charName, userName: personaName)
         let stChars = stCharactersPayload(characterName: charName, userName: personaName)
         var payload: [String: Any] = [
             "text": textValue,
@@ -352,7 +352,15 @@ extension Store {
             "maxContext": contextLength
         ]
         for (k, v) in extra { payload[k] = v }
-        guard JSONSerialization.isValidJSONObject(payload) else { return }
+        guard JSONSerialization.isValidJSONObject(payload) else { return [:] }
+        return payload
+    }
+
+    func emitSTEvent(_ event: String, text: String? = nil, speakerName: String? = nil, extra: [String: Any] = [:]) {
+        let stExts = extensions.filter { $0.enabled && $0.isSillyTavern && !$0.entryJS.isEmpty }
+        guard !stExts.isEmpty else { return }
+        let payload = stEventBasePayload(text: text, speakerName: speakerName, extra: extra)
+        guard !payload.isEmpty else { return }
         withSTHost {
             for ext in stExts {
                 let r = STExtensionRuntime.shared.dispatch(ext, dataDirectory: dataDirectory, event: event, payload: payload)

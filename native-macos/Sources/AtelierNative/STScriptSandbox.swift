@@ -465,7 +465,15 @@ enum STScriptSandboxHarness {
 /// 宿主桥直接接到 Store。适合「会话切换 / 回复完成时运行已启用脚本」这类不依赖真实 DOM 的自动化。
 @MainActor
 enum STHelperScriptJSRunner {
-    static func run(_ script: STHelperScript, store: Store) -> (ok: Bool, logs: [String], error: String) {
+    static func jsLiteral(_ s: String) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: [s]),
+           let str = String(data: data, encoding: .utf8) {
+            return String(str.dropFirst().dropLast())
+        }
+        return "\"\""
+    }
+
+    static func run(_ script: STHelperScript, store: Store, event: String? = nil, payload: [String: Any] = [:]) -> (ok: Bool, logs: [String], error: String) {
         guard let ctx = JSContext() else { return (false, [], "无法创建 JavaScript 运行环境") }
         var exceptionText: String?
         ctx.exceptionHandler = { _, v in exceptionText = v?.toString() ?? "JavaScript 异常" }
@@ -476,12 +484,7 @@ enum STHelperScriptJSRunner {
         _ = ctx.evaluateScript(STExtensionJSRuntime.bootstrap)
         if let evData = try? JSONSerialization.data(withJSONObject: STExtensionJSRuntime.eventTypes),
            let evJSON = String(data: evData, encoding: .utf8) {
-            let lit: String = {
-                if let d = try? JSONSerialization.data(withJSONObject: [evJSON]),
-                   let str = String(data: d, encoding: .utf8) { return String(str.dropFirst().dropLast()) }
-                return "\"{}\""
-            }()
-            _ = ctx.evaluateScript("__stSetEvents(\(lit));")
+            _ = ctx.evaluateScript("__stSetEvents(\(Self.jsLiteral(evJSON)));")
         }
         _ = ctx.evaluateScript("""
         globalThis.__atelierHelperLogs = [];
@@ -493,15 +496,27 @@ enum STHelperScriptJSRunner {
         let transformed = STExtensionJSRuntime.preprocess(source: script.content)
         let wrapped = "globalThis.__atelierScriptDone = false;\ntry {\n" + transformed + "\n;globalThis.__atelierScriptDone = true; } catch (__atelierScriptErr) { globalThis.__atelierScriptError = String(__atelierScriptErr && __atelierScriptErr.message ? (__atelierScriptErr.name ? __atelierScriptErr.name + ': ' : '') + __atelierScriptErr.message : __atelierScriptErr); globalThis.__atelierScriptDone = true; }"
         _ = ctx.evaluateScript(wrapped)
-        let evalErr = (ctx.evaluateScript("globalThis.__atelierScriptError || ''")?.toString() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var evalErr = (ctx.evaluateScript("globalThis.__atelierScriptError || ''")?.toString() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let done = ctx.evaluateScript("globalThis.__atelierScriptDone === true")?.toBool() ?? false
-        let err: String
+        var err: String
         if !evalErr.isEmpty {
             err = evalErr
         } else if done {
             err = ""
         } else {
             err = exceptionText ?? "脚本未能执行"
+        }
+        // 脚本顶层执行成功后，把触发事件派发给它在 eventSource / eventOn 上注册的监听器（否则事件型脚本只注册不触发）。
+        if err.isEmpty, let event {
+            var payloadJSON = "{}"
+            if JSONSerialization.isValidJSONObject(payload),
+               let pd = try? JSONSerialization.data(withJSONObject: payload),
+               let ps = String(data: pd, encoding: .utf8) { payloadJSON = ps }
+            let evLit = Self.jsLiteral(event)
+            let pLit = Self.jsLiteral(payloadJSON)
+            _ = ctx.evaluateScript("try { __stDispatch(\(evLit), \(pLit)); } catch (__evtErr) { globalThis.__atelierScriptError = String(__evtErr && __evtErr.message ? __evtErr.message : __evtErr); }")
+            evalErr = (ctx.evaluateScript("globalThis.__atelierScriptError || ''")?.toString() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !evalErr.isEmpty { err = "\(event) 事件处理出错：\(evalErr)" }
         }
         let logsRaw = (ctx.evaluateScript("JSON.stringify(globalThis.__atelierHelperLogs || [])")?.toString() ?? "[]")
         var logs: [String] = []
@@ -532,8 +547,9 @@ final class STScriptAutoRunner: ObservableObject {
         let stamp: String = {
             let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f.string(from: Date())
         }()
+        let payload = store.stEventBasePayload()
         for script in scripts {
-            let res = STHelperScriptJSRunner.run(script, store: store)
+            let res = STHelperScriptJSRunner.run(script, store: store, event: event, payload: payload)
             let head = "\(stamp) [\(event)] \(script.name)：\(res.ok ? "完成" : "出错")"
             append(head)
             for line in res.logs.prefix(4) { append("    " + line) }

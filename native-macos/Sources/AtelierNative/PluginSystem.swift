@@ -616,6 +616,7 @@ final class PluginManager {
         guard let store, let i = store.plugins.firstIndex(where: { $0.id == id }) else { return }
         store.plugins[i].enabled = enabled
         if enabled {
+            pluginCommands = pluginCommands.filter { $0.value != id }
             loadPluginIntoStore(at: i)
             if let err = store.plugins[i].loadError { store.pluginNotice = "已启用「\(store.plugins[i].manifest.name)」，但加载出现错误：\(err)" }
             else { store.pluginNotice = "已启用「\(store.plugins[i].manifest.name)」。" }
@@ -632,6 +633,7 @@ final class PluginManager {
     func reload(_ id: String) {
         guard let store, let i = store.plugins.firstIndex(where: { $0.id == id }) else { return }
         instances.removeValue(forKey: id)
+        pluginCommands = pluginCommands.filter { $0.value != id }
         if store.plugins[i].enabled {
             loadPluginIntoStore(at: i)
             store.pluginNotice = store.plugins[i].loadError == nil ? "已重载「\(store.plugins[i].manifest.name)」。" : "重载「\(store.plugins[i].manifest.name)」出现错误：\(store.plugins[i].loadError ?? "")"
@@ -682,8 +684,8 @@ final class PluginManager {
             let rawName = JSONField.string(args["name"]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let cleaned = rawName.hasPrefix("/") ? String(rawName.dropFirst()) : rawName
             guard !cleaned.isEmpty, cleaned.count <= 32,
-                  cleaned.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_" }) else {
-                return reply(["error": "命令名只能包含字母数字与 - _"]) 
+                  cleaned.unicodeScalars.allSatisfy({ $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_") }) else {
+                return reply(["error": "命令名只能包含字母数字与 - _"])
             }
             pluginCommands[cleaned] = pluginId
             return reply(["ok": true, "name": cleaned])
@@ -749,11 +751,14 @@ final class PluginManager {
             var changed = 0
             store.mutateSession(key: session.key) { s in
                 for item in list {
+                    // content 键必须显式给出字符串，且不能为空：缺键时绝不把原消息清空。
+                    guard let newContent = item["content"] as? String,
+                          !newContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          newContent.count <= 20_000 else { continue }
                     var idx: Int?
-                    if let i = (item["index"] as? NSNumber)?.intValue { idx = i }
+                    if let i = (item["index"] as? NSNumber)?.intValue, s.messages.indices.contains(i) { idx = i }
                     else if let id = item["id"] as? String, let found = s.messages.firstIndex(where: { $0.id == id }) { idx = found }
                     guard let i = idx, s.messages.indices.contains(i) else { continue }
-                    let newContent = JSONField.string(item["content"])
                     guard s.messages[i].content != newContent else { continue }
                     s.messages[i].content = newContent
                     let aidx = s.messages[i].alternativeIndex
@@ -781,10 +786,34 @@ final class PluginManager {
             }
             guard store.currentSession != nil else { return reply(["error": "当前没有会话"]) }
             guard let vars = args["variables"] as? [String: Any] else { return reply(["error": "variables 必须是对象"]) }
-            let setArgs: [String: Any] = ["variables": vars]
-            guard let setData = try? JSONSerialization.data(withJSONObject: setArgs), let setJSON = String(data: setData, encoding: .utf8) else { return reply(["error": "参数无效"]) }
-            _ = store.handleSTHostOp("vars.set", argsJSON: setJSON)
-            recordAudit(pluginId: pluginId, op: "vars.set", allowed: true, detail: "写入变量 \(vars.keys.count) 项")
+            // 合并写入：先把当前会话变量读出来，再覆盖/追加本次给出的键，避免部分写入把其他变量清空。
+            var merged: [String: Any] = [:]
+            if let curData = store.handleSTHostOp("vars.get", argsJSON: "{}").data(using: .utf8),
+               let curObj = try? JSONSerialization.jsonObject(with: curData) as? [String: Any],
+               let curVars = curObj["variables"] as? [String: Any] {
+                merged = curVars
+            }
+            for (k, v) in vars {
+                if k == "stat_data", let oldStat = merged[k] as? [String: Any], let newStat = v as? [String: Any] {
+                    var stat = oldStat
+                    for (sk, sv) in newStat { stat[sk] = sv }
+                    merged[k] = stat
+                } else {
+                    merged[k] = v
+                }
+            }
+            let setArgs: [String: Any] = ["variables": merged]
+            guard JSONSerialization.isValidJSONObject(setArgs),
+                  let setData = try? JSONSerialization.data(withJSONObject: setArgs),
+                  let setJSON = String(data: setData, encoding: .utf8) else { return reply(["error": "参数无效"]) }
+            let outRaw = store.handleSTHostOp("vars.set", argsJSON: setJSON)
+            if let outData = outRaw.data(using: .utf8),
+               let outObj = try? JSONSerialization.jsonObject(with: outData) as? [String: Any],
+               let err = outObj["error"] as? String, !err.isEmpty {
+                recordAudit(pluginId: pluginId, op: "vars.set", allowed: false, detail: "写入失败：\(err.prefix(60))")
+                return reply(["error": err])
+            }
+            recordAudit(pluginId: pluginId, op: "vars.set", allowed: true, detail: "写入变量 \(vars.keys.count) 项（合并）")
             return reply(["ok": true])
         case "worldbook.get":
             guard manifest.permissions.readLibrary else {
@@ -914,7 +943,7 @@ final class PluginManager {
             "characterName": store.currentCharacter?.name ?? store.currentGroup?.name ?? "",
             "userName": store.personaName
         ]
-        for (k, v) in payload where base[k] == nil || k != "event" { base[k] = v }
+        for (k, v) in payload where k != "event" { base[k] = v }
         guard JSONSerialization.isValidJSONObject(base),
               let data = try? JSONSerialization.data(withJSONObject: base),
               let json = String(data: data, encoding: .utf8) else { return }

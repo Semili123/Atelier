@@ -488,8 +488,9 @@ extension Store {
                 openCardDetail(saved)
                 if importedScripts > 0 {
                     statusBanner = "已导入人物卡「\(saved.name)」：\(saved.allGreetings.count) 条开场白、\(saved.loreEntries.count) 条世界书，以及 \(importedScripts) 个酒馆助手脚本（设置 → 扩展 → 酒馆扩展）。"
+                } else {
+                    statusBanner = "已导入人物卡「\(saved.name)」：\(saved.allGreetings.count) 条开场白、\(saved.loreEntries.count) 条世界书。"
                 }
-                statusBanner = "已导入人物卡「\(saved.name)」：\(saved.allGreetings.count) 条开场白、\(saved.loreEntries.count) 条世界书。"
                 return saved
             }
             return nil
