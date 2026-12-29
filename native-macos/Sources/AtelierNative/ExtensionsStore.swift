@@ -236,8 +236,8 @@ extension Store {
         _ = persistLibrary()
     }
 
-    func addTextRule(name: String, pattern: String, flags: String, replacement: String, scope: String, runOnPrompt: Bool, runOnDisplay: Bool) {
-        let rule = TextRule(id: "rule-\(UUID().uuidString.lowercased())", name: name, pattern: pattern, flags: flags, replacement: replacement, enabled: true, scope: scope, runOnPrompt: runOnPrompt, runOnDisplay: runOnDisplay, minDepth: nil, maxDepth: nil)
+    func addTextRule(name: String, pattern: String, flags: String, replacement: String, scope: String, runOnPrompt: Bool, runOnDisplay: Bool, placements: [Int] = [], minDepth: Int? = nil, maxDepth: Int? = nil, trimStrings: [String] = [], substituteRegex: Int = 0, runOnEdit: Bool = false) {
+        let rule = TextRule(id: "rule-\(UUID().uuidString.lowercased())", name: name, pattern: pattern, flags: flags, replacement: replacement, enabled: true, scope: scope, runOnPrompt: runOnPrompt, runOnDisplay: runOnDisplay, minDepth: minDepth, maxDepth: maxDepth, placements: placements, trimStrings: trimStrings, substituteRegex: substituteRegex, runOnEdit: runOnEdit)
         textRules.append(rule)
         _ = persistLibrary()
     }

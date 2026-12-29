@@ -36,7 +36,7 @@ extension Store {
             sessionMacroVariables: session?.macroVariables ?? [:],
             globalMacroVariables: globalMacroVariables,
             extensions: extensions,
-            textRules: textRules,
+            textRules: resolvedRegexRules(for: session),
             model: currentModelForSession,
             contextBudgetRatio: effectiveBudgetRatio,
             ragTopK: ragTopK,

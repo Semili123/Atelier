@@ -90,7 +90,8 @@ enum CardTools {
             depthPromptDepth: JSONField.int(depth["depth"], default: 4),
             depthPromptRole: JSONField.int(depth["role"], default: 0),
             characterVersion: pick(["character_version", "characterVersion"]),
-            sourceCharacterBookName: JSONField.string(book["name"])
+            sourceCharacterBookName: JSONField.string(book["name"]),
+            regexScripts: RegexRuleCodec.parseRules(ext["regex_scripts"], idPrefix: "card-\(id)-regex")
         )
     }
 
@@ -191,7 +192,11 @@ enum CardTools {
             "tags": card.tags,
             "creator": "灯下 Fablewick",
             "character_version": card.characterVersion,
-            "extensions": ["depth_prompt": ["prompt": card.depthPrompt, "depth": card.depthPromptDepth, "role": card.depthPromptRole]]
+            "extensions": {
+                var ext: [String: Any] = ["depth_prompt": ["prompt": card.depthPrompt, "depth": card.depthPromptDepth, "role": card.depthPromptRole]]
+                if !card.regexScripts.isEmpty { ext["regex_scripts"] = RegexRuleCodec.exportSTArray(card.regexScripts) }
+                return ext
+            }()
         ]
         return ["spec": "chara_card_v2", "spec_version": "2.0", "data": data]
     }
@@ -376,7 +381,7 @@ enum CardTools {
             default: break
             }
         }
-        return CharacterCard(id: original.id, name: name, description: desc, personality: pers, scenario: scen, firstMessage: first, alternateGreetings: alt, tags: tags, avatarURL: original.avatarURL, portraitURL: original.portraitURL, loreEntries: original.loreEntries, creatorNotes: original.creatorNotes, systemPrompt: sys, postHistoryInstructions: phi, exampleDialogues: ex, depthPrompt: depth, depthPromptDepth: original.depthPromptDepth, depthPromptRole: original.depthPromptRole, characterVersion: original.characterVersion, sourceCharacterBookName: original.sourceCharacterBookName)
+        return CharacterCard(id: original.id, name: name, description: desc, personality: pers, scenario: scen, firstMessage: first, alternateGreetings: alt, tags: tags, avatarURL: original.avatarURL, portraitURL: original.portraitURL, loreEntries: original.loreEntries, creatorNotes: original.creatorNotes, systemPrompt: sys, postHistoryInstructions: phi, exampleDialogues: ex, depthPrompt: depth, depthPromptDepth: original.depthPromptDepth, depthPromptRole: original.depthPromptRole, characterVersion: original.characterVersion, sourceCharacterBookName: original.sourceCharacterBookName, regexScripts: original.regexScripts)
     }
 }
 
@@ -456,7 +461,7 @@ extension Store {
                 }
             }
             if finalId != card.id || avatarURL != card.avatarURL || portraitURL != card.portraitURL {
-                card = CharacterCard(id: finalId, name: card.name, description: card.description, personality: card.personality, scenario: card.scenario, firstMessage: card.firstMessage, alternateGreetings: card.alternateGreetings, tags: card.tags, avatarURL: avatarURL, portraitURL: portraitURL, loreEntries: card.loreEntries, creatorNotes: card.creatorNotes, systemPrompt: card.systemPrompt, postHistoryInstructions: card.postHistoryInstructions, exampleDialogues: card.exampleDialogues, depthPrompt: card.depthPrompt, depthPromptDepth: card.depthPromptDepth, depthPromptRole: card.depthPromptRole, characterVersion: card.characterVersion, sourceCharacterBookName: card.sourceCharacterBookName)
+                card = CharacterCard(id: finalId, name: card.name, description: card.description, personality: card.personality, scenario: card.scenario, firstMessage: card.firstMessage, alternateGreetings: card.alternateGreetings, tags: card.tags, avatarURL: avatarURL, portraitURL: portraitURL, loreEntries: card.loreEntries, creatorNotes: card.creatorNotes, systemPrompt: card.systemPrompt, postHistoryInstructions: card.postHistoryInstructions, exampleDialogues: card.exampleDialogues, depthPrompt: card.depthPrompt, depthPromptDepth: card.depthPromptDepth, depthPromptRole: card.depthPromptRole, characterVersion: card.characterVersion, sourceCharacterBookName: card.sourceCharacterBookName, regexScripts: card.regexScripts)
             }
             guard saveCharacterCard(card) else { return nil }
             reloadKeepingSelection(nil)

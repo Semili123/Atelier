@@ -670,8 +670,11 @@ enum PromptEngine {
         let effectiveLoreBudget = hasMvuLore ? max(loreBudget, mvuLoreBudget) : loreBudget
         let scanDepth = max(1, input.loreScanDepth)
         let scanMessages = Array(cleanHistory.suffix(scanDepth))
-        let rawScan = scanMessages.map { MessageTextSanitizer.displayText($0.content) }.joined(separator: "\n")
-        let scanText = applyPromptRules(rawScan, rules: input.textRules, depth: 0)
+        let regexIdentity = RegexIdentity(charName: cardName, userName: input.userName)
+        let scanText = scanMessages.map { msg -> String in
+            let base = MessageTextSanitizer.displayText(msg.content)
+            return applyPromptRules(base, rules: input.textRules, role: msg.role, depth: 0, identity: regexIdentity)
+        }.joined(separator: "\n")
         let world = WorldEngine.resolve(
             entries: pool, scanText: scanText, vectorQuery: scanText, vectorEnabled: input.vectorEnabled,
             tokenBudget: effectiveLoreBudget, maxEntries: max(1, input.loreMaxEntries),
@@ -682,7 +685,11 @@ enum PromptEngine {
         let matchedTitles = world.selected.map { $0.title }
 
         func loreText(_ entries: [LoreEntry]) -> String {
-            entries.map { "【\($0.title)】\(expand($0.content))" }.joined(separator: "\n")
+            entries.map { e -> String in
+                let expanded = expand(e.content)
+                let ruled = RegexTextEngine.applyWorldbook(expanded, rules: input.textRules, depth: 0, charName: cardName, userName: input.userName)
+                return "【\(e.title)】\(ruled)"
+            }.joined(separator: "\n")
         }
         func sortLore(_ entries: [LoreEntry]) -> [LoreEntry] {
             entries.sorted { a, b in
@@ -812,9 +819,9 @@ enum PromptEngine {
         var droppedMessages: [ChatMessage] = []
         let identityChar = cardName
         let identityUser = input.userName
-        for msg in cleanHistory.reversed() {
+        for (offset, msg) in cleanHistory.reversed().enumerated() {
             let base = MacroEngine.resolveIdentity(MessageTextSanitizer.displayText(msg.content), charName: identityChar, userName: identityUser)
-            let content = applyPromptRules(base, rules: input.textRules, depth: 0)
+            let content = applyPromptRules(base, rules: input.textRules, role: msg.role, depth: offset, identity: regexIdentity)
             guard !content.isEmpty else { continue }
             let display = msg.speakerName.isEmpty ? content : "【\(msg.speakerName)】\(content)"
             let cost = TokenEstimator.estimate(display) + 4
@@ -964,9 +971,9 @@ enum PromptEngine {
         // 聊天轮次
         var chatTurns: [ChatTurnMessage] = []
         chatTurns.append(contentsOf: preHistoryTurns)
-        for msg in keptMessages {
+        for (idx, msg) in keptMessages.enumerated() {
             let base = MacroEngine.resolveIdentity(MessageTextSanitizer.displayText(msg.content), charName: identityChar, userName: identityUser)
-            let content = applyPromptRules(base, rules: input.textRules, depth: 0)
+            let content = applyPromptRules(base, rules: input.textRules, role: msg.role, depth: keptMessages.count - 1 - idx, identity: regexIdentity)
             guard !content.isEmpty else { continue }
             let display = msg.speakerName.isEmpty ? content : "【\(msg.speakerName)】\(content)"
             chatTurns.append(ChatTurnMessage(role: msg.role.lowercased(), content: display))
@@ -984,7 +991,7 @@ enum PromptEngine {
             injections.append(InjectionBlock(content: expand(postHistory), depth: 0, role: "system", name: "角色卡后置指令"))
         }
         for block in injections {
-            let text = applyPromptRules(expand(block.content), rules: input.textRules, depth: block.depth)
+            let text = applyPromptRules(expand(block.content), rules: input.textRules, role: block.role == "user" ? "user" : "assistant", depth: block.depth, identity: regexIdentity)
             guard !text.isEmpty else { continue }
             let pos = max(0, min(chatTurns.count, chatTurns.count - max(0, block.depth)))
             chatTurns.insert(ChatTurnMessage(role: block.role, content: text), at: pos)
@@ -1023,8 +1030,9 @@ enum PromptEngine {
         )
     }
 
-    static func applyPromptRules(_ text: String, rules: [TextRule], depth: Int) -> String {
-        RegexTextEngine.apply(text, rules: rules.filter { $0.runOnPrompt }, depth: depth)
+    static func applyPromptRules(_ text: String, rules: [TextRule], role: String = "assistant", depth: Int, identity: RegexIdentity) -> String {
+        let placement = role == "user" ? 1 : (role == "reasoning" ? 6 : 2)
+        return RegexTextEngine.apply(text, rules: rules, placement: placement, depth: depth, isMarkdown: false, identity: identity)
     }
 }
 

@@ -1,0 +1,545 @@
+import Foundation
+
+// MARK: - 正则规则编码 / 解码（SillyTavern 兼容字段）
+
+enum RegexRuleCodec {
+    /// 由旧 scope 推导 SillyTavern placement。
+    static func placements(fromScope scope: String) -> [Int] {
+        switch scope {
+        case "user": return [1]
+        case "assistant": return [2]
+        case "world": return [5]
+        case "reasoning": return [6]
+        default: return [1, 2]
+        }
+    }
+
+    static func scope(fromPlacements placements: [Int]) -> String {
+        if placements == [1] { return "user" }
+        if placements == [2] { return "assistant" }
+        if placements == [5] { return "world" }
+        if placements == [6] { return "reasoning" }
+        return "both"
+    }
+
+    static func displayScopeLabel(_ rule: TextRule) -> String {
+        let p = rule.placements.isEmpty ? placements(fromScope: rule.scope) : rule.placements
+        var names: [String] = []
+        if p.contains(1) { names.append("用户输入") }
+        if p.contains(2) { names.append("AI 输出") }
+        if p.contains(3) { names.append("斜杠命令") }
+        if p.contains(5) { names.append("世界书") }
+        if p.contains(6) { names.append("思考") }
+        return names.isEmpty ? "未设置" : names.joined(separator: " / ")
+    }
+
+    /// 解析 `/pattern/flags` 或纯 pattern。
+    static func parseFindRegex(_ raw: String) -> (pattern: String, flags: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return (raw, "") }
+        let chars = Array(trimmed)
+        var closing: Int?
+        var j = chars.count - 1
+        while j > 0 {
+            if chars[j] == "/" {
+                var backslashes = 0
+                var k = j - 1
+                while k > 0 && chars[k] == "\\" { backslashes += 1; k -= 1 }
+                if backslashes % 2 == 0 { closing = j; break }
+            }
+            j -= 1
+        }
+        guard let closing, closing + 1 <= chars.count else { return (raw, "") }
+        let flags = String(chars[(closing + 1)...])
+        guard flags.allSatisfy({ $0.isLetter }) else { return (raw, "") }
+        let body = String(chars[1..<closing]).replacingOccurrences(of: "\\/", with: "/")
+        return (body, flags)
+    }
+
+    static func parseSubstituteMode(_ raw: Any?) -> Int {
+        if let s = raw as? String {
+            let lower = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lower == "raw" || lower == "1" { return 1 }
+            if lower == "escaped" || lower == "2" { return 2 }
+            return 0
+        }
+        if let v = JSONField.int(raw, default: 0) as Int?, v == 1 || v == 2 { return v }
+        return 0
+    }
+
+    static func parseOptionalInt(_ raw: Any?) -> Int? {
+        guard let raw, !(raw is NSNull) else { return nil }
+        if let s = raw as? String {
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.isEmpty { return nil }
+            return Int(t)
+        }
+        if raw is NSNumber { return JSONField.int(raw, default: 0) }
+        return nil
+    }
+
+    static func parseOptionalString(_ raw: Any?) -> String? {
+        guard let raw, !(raw is NSNull) else { return nil }
+        let s = JSONField.string(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? nil : s
+    }
+
+    /// 从持久化字典或 SillyTavern 脚本字典解析为 TextRule。
+    static func parseRule(_ r: [String: Any], fallbackId: String = "rule-\(UUID().uuidString.lowercased())") -> TextRule? {
+        let isST = r["findRegex"] != nil || r["scriptName"] != nil || r["replaceString"] != nil
+        let name = JSONField.string(r["scriptName"]).isEmpty
+            ? JSONField.string(r["name"], default: isST ? "ST 正则" : "规则")
+            : JSONField.string(r["scriptName"])
+
+        var pattern = JSONField.string(r["pattern"])
+        var flags = JSONField.string(r["flags"])
+        if isST || r["findRegex"] != nil {
+            let rawFind = JSONField.string(r["findRegex"])
+            guard !rawFind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            let parsed = parseFindRegex(rawFind)
+            pattern = parsed.pattern
+            flags = parsed.flags
+        }
+        guard !pattern.isEmpty else { return nil }
+
+        let replacement = r["replaceString"] == nil ? JSONField.string(r["replacement"]) : JSONField.string(r["replaceString"])
+        let enabled: Bool
+        if r["enabled"] != nil { enabled = JSONField.bool(r["enabled"], default: true) }
+        else { enabled = !JSONField.bool(r["disabled"]) }
+
+        let placements = JSONField.list(r["placement"] ?? r["placements"]).map { JSONField.int($0) }.filter { $0 > 0 }
+        let explicitScope = JSONField.string(r["scope"])
+        let scope: String
+        if !placements.isEmpty { scope = explicitScope.isEmpty ? RegexRuleCodec.scope(fromPlacements: placements) : explicitScope }
+        else if !explicitScope.isEmpty { scope = explicitScope }
+        else { scope = "assistant" }
+
+        let hasPromptFlag = r["runOnPrompt"] != nil
+        let hasDisplayFlag = r["runOnDisplay"] != nil
+        let markdownOnly = JSONField.bool(r["markdownOnly"])
+        let promptOnly = JSONField.bool(r["promptOnly"])
+        let runOnPrompt = hasPromptFlag ? JSONField.bool(r["runOnPrompt"]) : (promptOnly || !markdownOnly)
+        let runOnDisplay = hasDisplayFlag ? JSONField.bool(r["runOnDisplay"]) : !promptOnly
+
+        let trims: [String]
+        if let arr = r["trimStrings"] as? [Any] {
+            trims = arr.map { JSONField.string($0) }.filter { !$0.isEmpty }
+        } else {
+            trims = JSONField.string(r["trimStrings"])
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+
+        let existingId = JSONField.string(r["id"])
+        let rule = TextRule(
+            id: (isST || existingId.isEmpty) ? fallbackId : existingId,
+            name: name,
+            pattern: pattern,
+            flags: flags,
+            replacement: replacement,
+            enabled: enabled,
+            scope: scope,
+            runOnPrompt: runOnPrompt,
+            runOnDisplay: runOnDisplay,
+            minDepth: parseOptionalInt(r["minDepth"]),
+            maxDepth: parseOptionalInt(r["maxDepth"]),
+            placements: placements,
+            trimStrings: trims,
+            substituteRegex: parseSubstituteMode(r["substituteRegex"] ?? r["substitute_regex"]),
+            runOnEdit: JSONField.bool(r["runOnEdit"])
+        )
+        return rule
+    }
+
+    /// 解析持久化数组或 SillyTavern 导出（单条 / 数组 / { regex_scripts: [...] }）。
+    static func parseRules(_ raw: Any?, idPrefix: String = "rule") -> [TextRule] {
+        var list: [Any] = []
+        if let arr = raw as? [Any] { list = arr }
+        else if let dict = raw as? [String: Any] {
+            if let arr = dict["regex_scripts"] as? [Any] { list = arr }
+            else if dict["findRegex"] != nil || dict["pattern"] != nil { list = [dict] }
+        }
+        var out: [TextRule] = []
+        for (i, item) in list.enumerated() {
+            guard let d = item as? [String: Any], let rule = parseRule(d, fallbackId: "\(idPrefix)-\(i)-\(UUID().uuidString.lowercased().prefix(6))") else { continue }
+            out.append(rule)
+        }
+        return out
+    }
+
+    static func parseSTScripts(_ raw: Any, idPrefix: String = "st-rule") -> [TextRule] {
+        parseRules(raw, idPrefix: idPrefix)
+    }
+
+    static func importSTRegexJSON(_ data: Data) -> [TextRule] {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) else { return [] }
+        return parseRules(obj)
+    }
+
+    static func exportSTArray(_ rules: [TextRule]) -> [[String: Any]] {
+        rules.map { r in
+            let placements = r.placements.isEmpty ? RegexRuleCodec.placements(fromScope: r.scope) : r.placements
+            var d: [String: Any] = [
+                "id": r.id,
+                "scriptName": r.name,
+                "findRegex": "/\(r.pattern.replacingOccurrences(of: "/", with: "\\/"))/\(r.flags)",
+                "replaceString": r.replacement,
+                "placement": placements,
+                "disabled": !r.enabled,
+                "markdownOnly": r.runOnDisplay && !r.runOnPrompt,
+                "promptOnly": r.runOnPrompt && !r.runOnDisplay,
+                "runOnEdit": r.runOnEdit,
+                "substituteRegex": r.substituteRegex == 1 ? "RAW" : (r.substituteRegex == 2 ? "ESCAPED" : "NONE")
+            ]
+            if !r.trimStrings.isEmpty { d["trimStrings"] = r.trimStrings }
+            if let v = r.minDepth { d["minDepth"] = v }
+            if let v = r.maxDepth { d["maxDepth"] = v }
+            return d
+        }
+    }
+
+    static func exportSTRegexJSON(_ rules: [TextRule]) -> Data? {
+        try? JSONSerialization.data(withJSONObject: exportSTArray(rules), options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+    }
+
+    static func storedDict(_ r: TextRule) -> [String: Any] {
+        var d: [String: Any] = [
+            "id": r.id, "name": r.name, "pattern": r.pattern, "flags": r.flags,
+            "replacement": r.replacement, "enabled": r.enabled, "scope": r.scope,
+            "runOnPrompt": r.runOnPrompt, "runOnDisplay": r.runOnDisplay
+        ]
+        if !r.placements.isEmpty { d["placements"] = r.placements }
+        if !r.trimStrings.isEmpty { d["trimStrings"] = r.trimStrings }
+        if r.substituteRegex != 0 { d["substituteRegex"] = r.substituteRegex }
+        if r.runOnEdit { d["runOnEdit"] = true }
+        if let v = r.minDepth { d["minDepth"] = v }
+        if let v = r.maxDepth { d["maxDepth"] = v }
+        return d
+    }
+
+    static func storedArray(_ rules: [TextRule]) -> [[String: Any]] {
+        rules.map(storedDict)
+    }
+}
+
+// MARK: - 正则引擎（SillyTavern 语义）
+
+struct RegexIdentity: Equatable {
+    var charName: String
+    var userName: String
+}
+
+enum RegexTextEngine {
+    struct AppliedRecord: Equatable {
+        let name: String
+        let count: Int
+    }
+
+    struct Result: Equatable {
+        var text: String
+        var applied: [AppliedRecord]
+        var warnings: [String]
+    }
+
+    static func effectivePlacements(_ rule: TextRule) -> [Int] {
+        rule.placements.isEmpty ? RegexRuleCodec.placements(fromScope: rule.scope) : rule.placements
+    }
+
+    static func shouldRun(_ rule: TextRule, placement: Int, depth: Int, isMarkdown: Bool, isEdit: Bool = false) -> Bool {
+        guard rule.enabled else { return false }
+        guard effectivePlacements(rule).contains(placement) else { return false }
+        if isMarkdown && !rule.runOnDisplay { return false }
+        if !isMarkdown && !rule.runOnPrompt { return false }
+        if isEdit && !rule.runOnEdit { return false }
+        if let minD = rule.minDepth, depth < minD { return false }
+        if let maxD = rule.maxDepth, depth > maxD { return false }
+        return true
+    }
+
+    private static func escapeRegexValue(_ value: String) -> String {
+        NSRegularExpression.escapedPattern(for: value)
+    }
+
+    private static func substituteIdentity(_ input: String, identity: RegexIdentity, pattern: Bool, escape: Bool) -> String {
+        guard !input.isEmpty else { return input }
+        let ns = input as NSString
+        let regex = try? NSRegularExpression(pattern: "\\{\\{\\s*(char|user)\\s*\\}\\}|<(char|user)>", options: [.caseInsensitive])
+        guard let regex else { return input }
+        let matches = regex.matches(in: input, options: [], range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return input }
+        var out = ""
+        var cursor = 0
+        for m in matches {
+            if m.range.location > cursor { out += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)) }
+            let token = ns.substring(with: m.range)
+            let lower = token.lowercased()
+            let isChar = lower.contains("char")
+            let value = isChar ? identity.charName : identity.userName
+            out += escape ? escapeRegexValue(value) : value
+            cursor = m.range.location + m.range.length
+        }
+        if cursor < ns.length { out += ns.substring(from: cursor) }
+        return out
+    }
+
+    private struct ReplacementToken {
+        enum Kind { case literal(String); case group(Int); case named(String) }
+        let kind: Kind
+    }
+
+    private static func parseReplacementTemplate(_ raw: String) -> [ReplacementToken] {
+        let template = raw.replacingOccurrences(of: "{{match}}", with: "$0", options: [.caseInsensitive])
+        var tokens: [ReplacementToken] = []
+        let chars = Array(template)
+        var literal = ""
+        var i = 0
+        while i < chars.count {
+            if chars[i] == "$" {
+                if i + 1 < chars.count, chars[i + 1] == "<" {
+                    if let close = chars[(i + 2)...].firstIndex(of: ">") {
+                        let name = String(chars[(i + 2)..<close])
+                        if !name.isEmpty {
+                            if !literal.isEmpty { tokens.append(ReplacementToken(kind: .literal(literal))); literal = "" }
+                            tokens.append(ReplacementToken(kind: .named(name)))
+                            i = close + 1
+                            continue
+                        }
+                    }
+                } else if i + 1 < chars.count, chars[i + 1] == "&" {
+                    if !literal.isEmpty { tokens.append(ReplacementToken(kind: .literal(literal))); literal = "" }
+                    tokens.append(ReplacementToken(kind: .group(0)))
+                    i += 2
+                    continue
+                } else if i + 1 < chars.count, chars[i + 1].isNumber {
+                    var j = i + 1
+                    var digits = ""
+                    while j < chars.count && chars[j].isNumber && digits.count < 2 { digits.append(chars[j]); j += 1 }
+                    if let idx = Int(digits) {
+                        if !literal.isEmpty { tokens.append(ReplacementToken(kind: .literal(literal))); literal = "" }
+                        tokens.append(ReplacementToken(kind: .group(idx)))
+                        i = j
+                        continue
+                    }
+                }
+            }
+            literal.append(chars[i])
+            i += 1
+        }
+        if !literal.isEmpty { tokens.append(ReplacementToken(kind: .literal(literal))) }
+        return tokens
+    }
+
+    private static func replacementString(for match: NSTextCheckingResult, in text: String, tokens: [ReplacementToken], trims: [String]) -> String {
+        let ns = text as NSString
+        var out = ""
+        for token in tokens {
+            switch token.kind {
+            case .literal(let s):
+                out += s
+            case .group(let idx):
+                guard idx < match.numberOfRanges else { continue }
+                let r = match.range(at: idx)
+                guard r.location != NSNotFound, r.location + r.length <= ns.length else { continue }
+                var value = ns.substring(with: r)
+                for trim in trims where !trim.isEmpty { value = value.replacingOccurrences(of: trim, with: "") }
+                out += value
+            case .named(let name):
+                let r = match.range(withName: name)
+                guard r.location != NSNotFound, r.location + r.length <= ns.length else { continue }
+                var value = ns.substring(with: r)
+                for trim in trims where !trim.isEmpty { value = value.replacingOccurrences(of: trim, with: "") }
+                out += value
+            }
+        }
+        return out
+    }
+
+    private static func compile(_ pattern: String, flags: String) throws -> (NSRegularExpression, Bool) {
+        var opts: NSRegularExpression.Options = []
+        if flags.contains("i") { opts.insert(.caseInsensitive) }
+        if flags.contains("m") { opts.insert(.anchorsMatchLines) }
+        if flags.contains("s") { opts.insert(.dotMatchesLineSeparators) }
+        let regex = try NSRegularExpression(pattern: pattern, options: opts)
+        return (regex, flags.contains("g"))
+    }
+
+    private static func runRule(_ text: String, rule: TextRule, identity: RegexIdentity) throws -> (String, Int) {
+        var pattern = rule.pattern
+        var flags = rule.flags
+        // 兼容 pattern 自带 /.../flags 写法
+        let parsed = RegexRuleCodec.parseFindRegex(pattern)
+        if pattern.hasPrefix("/"), parsed.flags.allSatisfy({ $0.isLetter }) {
+            pattern = parsed.pattern
+            flags = flags.isEmpty ? parsed.flags : flags
+        }
+        if rule.substituteRegex == 1 || rule.substituteRegex == 2 {
+            pattern = substituteIdentity(pattern, identity: identity, pattern: true, escape: rule.substituteRegex == 2)
+        }
+        let trims = rule.trimStrings.map { substituteIdentity($0, identity: identity, pattern: false, escape: false) }
+        let (regex, global) = try compile(pattern, flags: flags)
+        let ns = text as NSString
+        let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return (text, 0) }
+        let limit = global ? matches.count : 1
+        let tokens = parseReplacementTemplate(rule.replacement)
+        var out = ""
+        var cursor = 0
+        for idx in 0..<limit {
+            let m = matches[idx]
+            if m.range.location > cursor {
+                out += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+            }
+            out += replacementString(for: m, in: text, tokens: tokens, trims: trims)
+            cursor = m.range.location + m.range.length
+        }
+        if cursor < ns.length { out += ns.substring(from: cursor) }
+        return (out, limit)
+    }
+
+    /// 通用入口：按 placement / isMarkdown / depth 过滤并依次应用规则。
+    static func applyDetailed(
+        _ text: String,
+        rules: [TextRule],
+        placement: Int,
+        depth: Int,
+        isMarkdown: Bool,
+        isEdit: Bool = false,
+        identity: RegexIdentity = RegexIdentity(charName: "", userName: ""),
+        ignorePlacement: Bool = false
+    ) -> Result {
+        guard !text.isEmpty, !rules.isEmpty else { return Result(text: text, applied: [], warnings: []) }
+        var out = text
+        var applied: [AppliedRecord] = []
+        var warnings: [String] = []
+        for rule in rules {
+            if ignorePlacement {
+                guard rule.enabled else { continue }
+                if isMarkdown && !rule.runOnDisplay { continue }
+                if !isMarkdown && !rule.runOnPrompt { continue }
+                if isEdit && !rule.runOnEdit { continue }
+                if let minD = rule.minDepth, depth < minD { continue }
+                if let maxD = rule.maxDepth, depth > maxD { continue }
+            } else if !shouldRun(rule, placement: placement, depth: depth, isMarkdown: isMarkdown, isEdit: isEdit) {
+                continue
+            }
+            guard !rule.pattern.isEmpty else { continue }
+            do {
+                let (next, count) = try runRule(out, rule: rule, identity: identity)
+                if count > 0 {
+                    out = next
+                    applied.append(AppliedRecord(name: rule.name.isEmpty ? rule.id : rule.name, count: count))
+                }
+            } catch {
+                warnings.append((rule.name.isEmpty ? rule.id : rule.name) + "：" + error.localizedDescription)
+            }
+        }
+        return Result(text: out, applied: applied, warnings: warnings)
+    }
+
+    static func apply(
+        _ text: String,
+        rules: [TextRule],
+        placement: Int,
+        depth: Int,
+        isMarkdown: Bool,
+        isEdit: Bool = false,
+        identity: RegexIdentity = RegexIdentity(charName: "", userName: "")
+    ) -> String {
+        applyDetailed(text, rules: rules, placement: placement, depth: depth, isMarkdown: isMarkdown, isEdit: isEdit, identity: identity).text
+    }
+
+    // MARK: 向后兼容旧调用
+
+    static func apply(_ text: String, rules: [TextRule], depth: Int) -> String {
+        applyDetailed(text, rules: rules, placement: 2, depth: depth, isMarkdown: false, ignorePlacement: true).text
+    }
+
+    static func applyDisplay(
+        _ text: String,
+        rules: [TextRule],
+        role: String,
+        depth: Int,
+        charName: String = "",
+        userName: String = ""
+    ) -> String {
+        let placement = role == "user" ? 1 : 2
+        return apply(text, rules: rules, placement: placement, depth: depth, isMarkdown: true, identity: RegexIdentity(charName: charName, userName: userName))
+    }
+
+    static func applyPrompt(
+        _ text: String,
+        rules: [TextRule],
+        role: String,
+        depth: Int,
+        charName: String,
+        userName: String
+    ) -> String {
+        let placement = role == "user" ? 1 : (role == "reasoning" ? 6 : 2)
+        return apply(text, rules: rules, placement: placement, depth: depth, isMarkdown: false, identity: RegexIdentity(charName: charName, userName: userName))
+    }
+
+    static func applyWorldbook(
+        _ text: String,
+        rules: [TextRule],
+        depth: Int,
+        charName: String,
+        userName: String
+    ) -> String {
+        apply(text, rules: rules, placement: 5, depth: depth, isMarkdown: false, identity: RegexIdentity(charName: charName, userName: userName))
+    }
+
+    static func importSTRegexJSON(_ data: Data) -> [TextRule] {
+        RegexRuleCodec.importSTRegexJSON(data)
+    }
+
+    static func exportSTRegexJSON(_ rules: [TextRule]) -> Data? {
+        RegexRuleCodec.exportSTRegexJSON(rules)
+    }
+}
+
+// MARK: - 三层正则会话解析（全局 / 预设 / 卡片 + 会话级覆盖）
+
+extension Store {
+    /// 当前会话实际生效的正则并集：全局规则 + 当前预设规则 + 当前角色卡规则（按会话覆盖启停）。
+    func resolvedRegexRules(for session: SessionItem?) -> [TextRule] {
+        var out = textRules
+        let overrides = session?.regexOverrides ?? [:]
+        let presetId = (session?.presetId ?? "").isEmpty ? activePresetId : (session?.presetId ?? "")
+        if let preset = presets.first(where: { $0.id == presetId }) {
+            for (idx, var rule) in preset.regexScripts.enumerated() {
+                if let ov = overrides["preset#\(idx)"] { rule.enabled = ov }
+                out.append(rule)
+            }
+        }
+        if let card = characters.first(where: { $0.id == session?.characterId }) {
+            for (idx, var rule) in card.regexScripts.enumerated() {
+                if let ov = overrides["card#\(idx)"] { rule.enabled = ov }
+                out.append(rule)
+            }
+        }
+        return out
+    }
+
+    func effectiveRegexEnabled(defaultEnabled: Bool, overrideKey: String, session: SessionItem?) -> Bool {
+        if let ov = session?.regexOverrides[overrideKey] { return ov }
+        return defaultEnabled
+    }
+
+    /// 设置会话级覆盖：enabled 为 nil 时清除覆盖（回退到规则自身默认值）。
+    func setRegexOverride(overrideKey: String, enabled: Bool?, sessionKey: String? = nil) {
+        let key = sessionKey ?? selectedSessionKey ?? ""
+        mutateSession(key: key) { s in
+            if let enabled { s.regexOverrides[overrideKey] = enabled }
+            else { s.regexOverrides.removeValue(forKey: overrideKey) }
+        }
+        _ = persistSession(key: key)
+    }
+
+    func regexLayerSummary(for session: SessionItem?) -> String {
+        let presetId = (session?.presetId ?? "").isEmpty ? activePresetId : (session?.presetId ?? "")
+        let presetCount = presets.first(where: { $0.id == presetId })?.regexScripts.count ?? 0
+        let cardCount = characters.first(where: { $0.id == session?.characterId })?.regexScripts.count ?? 0
+        return "全局 \(textRules.count) 条 · 预设 \(presetCount) 条 · 卡片 \(cardCount) 条"
+    }
+}

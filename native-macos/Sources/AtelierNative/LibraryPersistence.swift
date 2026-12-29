@@ -40,6 +40,7 @@ extension Store {
                 "stopSequences": p.stopSequences
             ]
             if let seed = p.seed { d["seed"] = seed }
+            if !p.regexScripts.isEmpty { d["regexScripts"] = RegexRuleCodec.storedArray(p.regexScripts) }
             d["prompts"] = p.prompts.map { item -> [String: Any] in
                 var pd: [String: Any] = [
                     "id": item.id, "identifier": item.identifier, "name": item.name, "role": item.role, "content": item.content,
@@ -74,12 +75,7 @@ extension Store {
             if !e.stDependencies.isEmpty { d["stDependencies"] = e.stDependencies }
             return d
         }
-        lib["textRules"] = textRules.map { r -> [String: Any] in
-            var d: [String: Any] = ["id": r.id, "name": r.name, "pattern": r.pattern, "flags": r.flags, "replacement": r.replacement, "enabled": r.enabled, "scope": r.scope, "runOnPrompt": r.runOnPrompt, "runOnDisplay": r.runOnDisplay]
-            if let v = r.minDepth { d["minDepth"] = v }
-            if let v = r.maxDepth { d["maxDepth"] = v }
-            return d
-        }
+        lib["textRules"] = RegexRuleCodec.storedArray(textRules)
         lib["userPersonas"] = userPersonas.map { p -> [String: Any] in
             ["id": p.id, "name": p.name, "description": p.description, "placement": p.placement, "depth": p.depth]
         }
@@ -197,6 +193,7 @@ extension Store {
         }
         src["extensions"] = ext
         d["sourceData"] = src
+        if !card.regexScripts.isEmpty { d["regexScripts"] = RegexRuleCodec.storedArray(card.regexScripts) } else { d.removeValue(forKey: "regexScripts") }
         if let v = card.avatarURL?.absoluteString, !v.isEmpty { d["avatarUrl"] = v }
         if let v = card.portraitURL?.absoluteString, !v.isEmpty { d["portraitUrl"] = v }
         if d["createdAt"] == nil { d["createdAt"] = isoNowString() }
@@ -249,7 +246,8 @@ extension Store {
             systemPrompt: systemPrompt, postHistoryInstructions: postHistoryInstructions,
             exampleDialogues: exampleDialogues, depthPrompt: depthPrompt,
             depthPromptDepth: depthPromptDepth, depthPromptRole: depthPromptRole,
-            characterVersion: original.characterVersion, sourceCharacterBookName: original.sourceCharacterBookName
+            characterVersion: original.characterVersion, sourceCharacterBookName: original.sourceCharacterBookName,
+            regexScripts: original.regexScripts
         )
     }
 }

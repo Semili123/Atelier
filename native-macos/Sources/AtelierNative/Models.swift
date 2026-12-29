@@ -103,6 +103,8 @@ struct CharacterCard: Identifiable, Hashable {
     var depthPromptRole: Int
     var characterVersion: String
     var sourceCharacterBookName: String
+    /// 角色卡自带的正则脚本（SillyTavern extensions.regex_scripts）
+    var regexScripts: [TextRule] = []
 
     init(
         id: String,
@@ -124,7 +126,8 @@ struct CharacterCard: Identifiable, Hashable {
         depthPromptDepth: Int = 4,
         depthPromptRole: Int = 0,
         characterVersion: String = "",
-        sourceCharacterBookName: String = ""
+        sourceCharacterBookName: String = "",
+        regexScripts: [TextRule] = []
     ) {
         self.id = id
         self.name = name
@@ -146,6 +149,7 @@ struct CharacterCard: Identifiable, Hashable {
         self.depthPromptRole = depthPromptRole
         self.characterVersion = characterVersion
         self.sourceCharacterBookName = sourceCharacterBookName
+        self.regexScripts = regexScripts
     }
 
     var allGreetings: [String] {
@@ -266,6 +270,8 @@ struct SessionItem: Identifiable, Hashable {
     var autoCheckResults: [AutoCheckResult] = []
     /// 上下文压缩生效截止消息：只把此消息之后的历史原文送入前台提示词
     var compactedThroughMessageId: String = ""
+    /// 会话级正则启停覆盖：键为 "preset#<索引>" / "card#<索引>"，值 true 启用 / false 停用
+    var regexOverrides: [String: Bool] = [:]
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
@@ -420,6 +426,8 @@ struct PresetInfo: Identifiable, Hashable {
     var seed: Int? = nil
     /// 停止词（OpenAI stop / Anthropic stop_sequences / Ollama options.stop）。
     var stopSequences: [String] = []
+    /// 预设自带的正则脚本（SillyTavern extensions.regex_scripts）
+    var regexScripts: [TextRule] = []
 
     init(
         id: String,
@@ -438,7 +446,8 @@ struct PresetInfo: Identifiable, Hashable {
         presencePenalty: Double = 0,
         repetitionPenalty: Double = 1.0,
         seed: Int? = nil,
-        stopSequences: [String] = []
+        stopSequences: [String] = [],
+        regexScripts: [TextRule] = []
     ) {
         self.id = id
         self.name = name
@@ -457,6 +466,7 @@ struct PresetInfo: Identifiable, Hashable {
         self.repetitionPenalty = repetitionPenalty
         self.seed = seed
         self.stopSequences = stopSequences
+        self.regexScripts = regexScripts
     }
 }
 
@@ -537,6 +547,14 @@ struct TextRule: Identifiable, Hashable {
     var runOnDisplay: Bool
     var minDepth: Int?
     var maxDepth: Int?
+    /// SillyTavern placement：1 用户输入 / 2 AI 输出 / 3 斜杠命令 / 5 世界书 / 6 思考；为空时回退 scope
+    var placements: [Int] = []
+    /// 替换前从捕获值中删除的字面字符串
+    var trimStrings: [String] = []
+    /// 0 不替换 / 1 RAW / 2 ESCAPED：在正则表达式中替换 {{char}}/{{user}} 身份词
+    var substituteRegex: Int = 0
+    /// 编辑消息时是否也生效
+    var runOnEdit: Bool = false
 }
 
 struct ExtensionInfo: Identifiable, Hashable {

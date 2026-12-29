@@ -366,7 +366,7 @@ struct MainContentView: View {
                 character: store.currentCharacter,
                 groupName: store.currentGroup?.name,
                 pendingSpeakerName: store.pendingSpeakerName,
-                displayRules: store.textRules,
+                displayRules: store.resolvedRegexRules(for: store.currentSession),
                 personaName: store.resolvedPersonaName(for: store.currentSession),
                 messages: msgs,
                 sessionKey: store.selectedSessionKey ?? "",

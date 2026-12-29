@@ -191,7 +191,8 @@ extension Store {
             presencePenalty: max(-2, min(2, JSONField.double(raw["presence_penalty"] ?? raw["presencePenalty"], default: 0))),
             repetitionPenalty: max(0.5, min(2, JSONField.double(raw["repetition_penalty"] ?? raw["repetitionPenalty"], default: 1.0))),
             seed: parsedSeed,
-            stopSequences: rawStops
+            stopSequences: rawStops,
+            regexScripts: RegexRuleCodec.parseRules(JSONField.dict(raw["extensions"])["regex_scripts"] ?? raw["regex_scripts"], idPrefix: "preset-regex")
         )
         presets.append(preset)
         _ = persistLibrary()
@@ -237,6 +238,11 @@ extension Store {
             "usePresetSampling": preset.usePresetSampling,
             "contextBudgetRatio": preset.contextBudgetRatio
         ]
+        if !preset.regexScripts.isEmpty {
+            var ext = JSONField.dict(dict["extensions"])
+            ext["regex_scripts"] = RegexRuleCodec.exportSTArray(preset.regexScripts)
+            dict["extensions"] = ext
+        }
         if preset.topK > 0 { dict["top_k"] = preset.topK }
         if preset.minP > 0 { dict["min_p"] = preset.minP }
         if abs(preset.frequencyPenalty) > 0.0001 { dict["frequency_penalty"] = preset.frequencyPenalty }

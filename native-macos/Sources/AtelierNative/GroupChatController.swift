@@ -144,7 +144,7 @@ extension Store {
             memorySummary: session.memorySummary, memoryBook: session.memoryBook,
             ragDocuments: ragEnabled ? ragDocuments : [],
             sessionMacroVariables: session.macroVariables, globalMacroVariables: globalMacroVariables,
-            extensions: extensions, textRules: textRules, model: currentModelForSession,
+            extensions: extensions, textRules: resolvedRegexRules(for: session), model: currentModelForSession,
             contextBudgetRatio: max(0.5, contextBudgetRatio), ragTopK: ragTopK,
             vectorEnabled: vectorSearchEnabled, sessionMessages: history,
             loreScanDepth: loreScanDepth, loreBudgetRatio: loreBudgetRatio, loreMaxEntries: loreMaxEntries

@@ -442,7 +442,8 @@ final class Store: ObservableObject {
                     presencePenalty: max(-2, min(2, JSONField.double(p["presencePenalty"], default: 0))),
                     repetitionPenalty: max(0.5, min(2, JSONField.double(p["repetitionPenalty"], default: 1.0))),
                     seed: p["seed"] == nil ? nil : JSONField.int(p["seed"], default: 0),
-                    stopSequences: JSONField.list(p["stopSequences"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
+                    stopSequences: JSONField.list(p["stopSequences"]).map { JSONField.string($0) }.filter { !$0.isEmpty },
+                    regexScripts: RegexRuleCodec.parseRules(p["regexScripts"], idPrefix: "preset-\(pid)-regex")
                 )
             }
             worldBooks = JSONField.list(lib["worldBooks"]).compactMap { raw in
@@ -494,29 +495,7 @@ final class Store: ObservableObject {
                     stDependencies: JSONField.list(e["stDependencies"]).map { JSONField.string($0) }
                 )
             }
-            textRules = JSONField.list(lib["textRules"]).compactMap { raw in
-                guard let r = raw as? [String: Any] else { return nil }
-                let rid = JSONField.string(r["id"])
-                let pattern = JSONField.string(r["pattern"])
-                guard !rid.isEmpty, !pattern.isEmpty else { return nil }
-                let hasPromptFlag = r["runOnPrompt"] != nil
-                let hasDisplayFlag = r["runOnDisplay"] != nil
-                let promptOnly = JSONField.bool(r["promptOnly"])
-                let markdownOnly = JSONField.bool(r["markdownOnly"])
-                return TextRule(
-                    id: rid,
-                    name: JSONField.string(r["name"], default: "规则"),
-                    pattern: pattern,
-                    flags: JSONField.string(r["flags"]),
-                    replacement: JSONField.string(r["replacement"]),
-                    enabled: JSONField.bool(r["enabled"], default: true),
-                    scope: JSONField.string(r["scope"], default: "both"),
-                    runOnPrompt: hasPromptFlag ? JSONField.bool(r["runOnPrompt"]) : (promptOnly || !markdownOnly),
-                    runOnDisplay: hasDisplayFlag ? JSONField.bool(r["runOnDisplay"]) : !promptOnly,
-                    minDepth: r["minDepth"] == nil ? nil : JSONField.int(r["minDepth"]),
-                    maxDepth: r["maxDepth"] == nil ? nil : JSONField.int(r["maxDepth"])
-                )
-            }
+            textRules = RegexRuleCodec.parseRules(lib["textRules"], idPrefix: "rule")
             let rawPersonas = JSONField.list(lib["userPersonas"]).compactMap { $0 as? [String: Any] }
             userPersonas = rawPersonas.compactMap { p in
                 let pid = JSONField.string(p["id"])
@@ -588,6 +567,10 @@ final class Store: ObservableObject {
                 let topAlt = JSONField.list(dict["alternateGreetings"]).map { JSONField.string($0) }
                 let srcAltRaw = JSONField.list(src["alternate_greetings"]).isEmpty ? JSONField.list(src["alternateGreetings"]) : JSONField.list(src["alternate_greetings"])
                 let alternateGreetings = topAlt.isEmpty ? srcAltRaw.map { JSONField.string($0) } : topAlt
+                let cardRegex = RegexRuleCodec.parseRules(
+                    dict["regexScripts"] ?? JSONField.dict(JSONField.dict(dict["sourceData"])["extensions"])["regex_scripts"],
+                    idPrefix: "card-\(id)-regex"
+                )
                 loadedChars.append(CharacterCard(
                     id: id,
                     name: JSONField.string(dict["name"], default: "未命名角色"),
@@ -608,7 +591,8 @@ final class Store: ObservableObject {
                     depthPromptDepth: JSONField.int(depthDict["depth"], default: JSONField.int(dict["depthPromptDepth"], default: 4)),
                     depthPromptRole: JSONField.int(depthDict["role"], default: JSONField.int(dict["depthPromptRole"], default: 0)),
                     characterVersion: JSONField.string(src["character_version"]),
-                    sourceCharacterBookName: JSONField.string(cb["name"])
+                    sourceCharacterBookName: JSONField.string(cb["name"]),
+                    regexScripts: cardRegex
                 ))
             }
             characters = loadedChars.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -726,7 +710,10 @@ final class Store: ObservableObject {
             guideQueue: GuideItem.parseList(s["guideQueue"]),
             backgroundTasks: BackgroundTaskRecord.parseList(s["backgroundTasks"]),
             autoCheckResults: AutoCheckResult.parseList(s["autoCheckResults"]),
-            compactedThroughMessageId: JSONField.string(s["compactedThroughMessageId"])
+            compactedThroughMessageId: JSONField.string(s["compactedThroughMessageId"]),
+            regexOverrides: (s["regexOverrides"] as? [String: Any])?.reduce(into: [String: Bool]()) { out, pair in
+                out[pair.key] = JSONField.bool(pair.value)
+            } ?? [:]
         )
     }
 
@@ -1860,6 +1847,7 @@ final class Store: ObservableObject {
         if !session.backgroundTasks.isEmpty { current["backgroundTasks"] = session.backgroundTasks.map { $0.toDict() } } else { current.removeValue(forKey: "backgroundTasks") }
         if !session.autoCheckResults.isEmpty { current["autoCheckResults"] = session.autoCheckResults.map { $0.toDict() } } else { current.removeValue(forKey: "autoCheckResults") }
         if !session.compactedThroughMessageId.isEmpty { current["compactedThroughMessageId"] = session.compactedThroughMessageId } else { current.removeValue(forKey: "compactedThroughMessageId") }
+        if !session.regexOverrides.isEmpty { current["regexOverrides"] = session.regexOverrides } else { current.removeValue(forKey: "regexOverrides") }
         if let binding = session.contextBinding {
             var bd: [String: Any] = ["personaId": binding.personaId, "worldBookIds": binding.worldBookIds, "promptOverrides": binding.promptOverrides]
             if binding.personaId.isEmpty && binding.worldBookIds.isEmpty && binding.promptOverrides.isEmpty { bd = [:] }
@@ -2497,6 +2485,36 @@ enum SelfTest {
         let exportedRegexData = RegexTextEngine.exportSTRegexJSON(importedRules)
         let exportedStr = exportedRegexData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
         check(importedRules.count == 1 && importedRules[0].flags.contains("g") && importedRules[0].scope == "assistant" && importedRules[0].runOnPrompt && importedRules[0].runOnDisplay && exportedStr.contains("findRegex") && exportedStr.contains("去标签"), "SillyTavern 正则脚本 JSON 导入/导出往返")
+
+        // v0.8.29 正则对齐：完整 ST 字段、placement/depth、trimStrings、命名组、substituteRegex、runOnEdit 与导出往返
+        let fullSTJSON = "[{\"scriptName\":\"完整字段\",\"findRegex\":\"/<tag>(?<inner>.*?)<\\\\/tag>/gi\",\"replaceString\":\"[$<inner>]\",\"placement\":[2,5],\"trimStrings\":[\"[\",\"]\"],\"substituteRegex\":\"RAW\",\"runOnEdit\":true,\"minDepth\":1,\"maxDepth\":3,\"markdownOnly\":false,\"promptOnly\":false,\"disabled\":false}]".data(using: .utf8)!
+        let fullRules = RegexTextEngine.importSTRegexJSON(fullSTJSON)
+        let fullRule = fullRules.first
+        let fullOK = fullRules.count == 1 && fullRule?.placements == [2, 5] && fullRule?.trimStrings == ["[", "]"] && fullRule?.substituteRegex == 1 && fullRule?.runOnEdit == true && fullRule?.minDepth == 1 && fullRule?.maxDepth == 3 && fullRule?.flags.contains("g") == true && fullRule?.flags.contains("i") == true
+        let fullApply = RegexTextEngine.applyDetailed("<tag>[秘密]</tag>", rules: fullRules, placement: 2, depth: 2, isMarkdown: false)
+        let fullTooDeep = RegexTextEngine.applyDetailed("<tag>[秘密]</tag>", rules: fullRules, placement: 2, depth: 4, isMarkdown: false)
+        let fullWrongPlacement = RegexTextEngine.applyDetailed("<tag>[秘密]</tag>", rules: fullRules, placement: 1, depth: 2, isMarkdown: false)
+        let fullWorld = RegexTextEngine.applyDetailed("<tag>[秘密]</tag>", rules: fullRules, placement: 5, depth: 1, isMarkdown: false)
+        let fullEditOff = RegexTextEngine.applyDetailed("<tag>[秘密]</tag>", rules: [TextRule(id: "e1", name: "编辑禁用", pattern: "x", flags: "g", replacement: "y", enabled: true, scope: "assistant", runOnPrompt: true, runOnDisplay: true, minDepth: nil, maxDepth: nil)], placement: 2, depth: 0, isMarkdown: true, isEdit: true)
+        check(fullOK && fullApply.text == "[秘密]" && fullApply.applied.count == 1 && fullTooDeep.text == "<tag>[秘密]</tag>" && fullWrongPlacement.text == "<tag>[秘密]</tag>" && fullWorld.text == "[秘密]" && fullEditOff.text == "<tag>[秘密]</tag>", "0.8.29 正则完整 ST 字段：placement / depth / 命名组 / trimStrings / runOnEdit 生效")
+        let fullReexport = RegexTextEngine.exportSTRegexJSON(fullRules).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] } ?? []
+        let reimported = RegexRuleCodec.parseRules(fullReexport, idPrefix: "re")
+        check(reimported.first?.placements == [2, 5] && reimported.first?.trimStrings == ["[", "]"] && reimported.first?.substituteRegex == 1 && reimported.first?.runOnEdit == true && reimported.first?.minDepth == 1 && reimported.first?.maxDepth == 3, "0.8.29 正则导出往返：placement / trimStrings / substituteRegex / runOnEdit / depth 不丢失")
+        let escRule = TextRule(id: "esc", name: "身份转义", pattern: "{{char}}", flags: "g", replacement: "角色", enabled: true, scope: "assistant", runOnPrompt: true, runOnDisplay: true, minDepth: nil, maxDepth: nil, placements: [], trimStrings: [], substituteRegex: 2)
+        let escOut = RegexTextEngine.apply("AXB 和 A.B", rules: [escRule], placement: 2, depth: 0, isMarkdown: false, identity: RegexIdentity(charName: "A.B", userName: "玩家"))
+        let rawRule = TextRule(id: "raw", name: "身份直填", pattern: "{{char}}", flags: "g", replacement: "角色", enabled: true, scope: "assistant", runOnPrompt: true, runOnDisplay: true, minDepth: nil, maxDepth: nil, placements: [], trimStrings: [], substituteRegex: 1)
+        let rawOut = RegexTextEngine.apply("AXB 和 A.B", rules: [rawRule], placement: 2, depth: 0, isMarkdown: false, identity: RegexIdentity(charName: "A.B", userName: "玩家"))
+        check(escOut == "AXB 和 角色" && rawOut == "角色 和 角色", "0.8.29 正则 substituteRegex：ESCAPED 转义元字符按字面匹配，RAW 直填按正则匹配")
+        let pOnlyRule = TextRule(id: "po", name: "仅提示词", pattern: "甲", flags: "g", replacement: "乙", enabled: true, scope: "assistant", runOnPrompt: true, runOnDisplay: false, minDepth: nil, maxDepth: nil)
+        let promptOnlyOut = RegexTextEngine.apply("甲", rules: [pOnlyRule], placement: 2, depth: 0, isMarkdown: false)
+        let displaySkip = RegexTextEngine.apply("甲", rules: [pOnlyRule], placement: 2, depth: 0, isMarkdown: true)
+        check(promptOnlyOut == "乙" && displaySkip == "甲", "0.8.29 正则 promptOnly / markdownOnly 投影分离：仅提示词规则不改显示")
+        let worldRule = TextRule(id: "w1", name: "世界书规则", pattern: "旧称", flags: "g", replacement: "新称", enabled: true, scope: "both", runOnPrompt: true, runOnDisplay: true, minDepth: nil, maxDepth: nil, placements: [5])
+        let worldOut = RegexTextEngine.applyWorldbook("旧称出现", rules: [worldRule], depth: 0, charName: "角色", userName: "玩家")
+        let aiSkip = RegexTextEngine.apply("旧称出现", rules: [worldRule], placement: 2, depth: 0, isMarkdown: false)
+        check(worldOut == "新称出现" && aiSkip == "旧称出现", "0.8.29 正则 placement=5：世界书内容规则只作用于世界书条目")
+        let namedOut = RegexTextEngine.apply("abc-123", rules: [TextRule(id: "n1", name: "命名组", pattern: "(?<word>[a-z]+)-(\\d+)", flags: "g", replacement: "$<word>/$2/{{match}}/$0", enabled: true, scope: "assistant", runOnPrompt: true, runOnDisplay: true, minDepth: nil, maxDepth: nil)], placement: 2, depth: 0, isMarkdown: false)
+        check(namedOut == "abc/123/abc-123/abc-123", "0.8.29 正则替换模板：$<命名组> / $2 / {{match}} / $0 全部可用")
         let hookOK = ExtensionRuntime.execute(script: "return context.text + ':' + context.hook + ':' + context.characterName;", hook: "beforePrompt", text: "系统提示", messages: [], worldEntries: [], characterName: "阿雨", userName: "龙飞")
         let hookObj = ExtensionRuntime.execute(script: "return { text: String(context.messages.length) + '条:' + context.worldEntries.length };", hook: "afterResponse", text: "回复", messages: [["role": "user", "content": "hi"]], worldEntries: [["title": "w"]], characterName: "阿雨", userName: "龙飞")
         let hookErr = ExtensionRuntime.execute(script: "throw new Error('boom');", hook: "beforePrompt", text: "x", messages: [], worldEntries: [])
@@ -3900,6 +3918,46 @@ enum SelfTest {
         } else {
             check(false, "0.8.25 侧栏折叠状态持久化：无法创建隔离的 UserDefaults 测试域")
         }
+        // v0.8.29 正则三层：全局 + 预设 + 卡片合并与会话级覆盖
+        let gRule = TextRule(id: "layer-g", name: "全局层", pattern: "甲", flags: "g", replacement: "乙", enabled: true, scope: "both", runOnPrompt: true, runOnDisplay: true, minDepth: nil, maxDepth: nil)
+        let pRule = TextRule(id: "layer-p", name: "预设层", pattern: "丙", flags: "g", replacement: "丁", enabled: true, scope: "assistant", runOnPrompt: true, runOnDisplay: true, minDepth: nil, maxDepth: nil)
+        let cRule = TextRule(id: "layer-c", name: "卡片层", pattern: "戊", flags: "g", replacement: "己", enabled: true, scope: "assistant", runOnPrompt: true, runOnDisplay: true, minDepth: nil, maxDepth: nil)
+        isoStore.textRules = [gRule]
+        if let ci = isoStore.characters.firstIndex(where: { $0.id == "char-iso-test" }) {
+            isoStore.characters[ci].regexScripts = [cRule]
+        } else {
+            var layerCardForTest = isoCard
+            layerCardForTest.regexScripts = [cRule]
+            isoStore.characters.append(layerCardForTest)
+        }
+        if let cur = isoStore.currentSession {
+            isoStore.mutateSession(key: cur.key) { $0.presetId = "preset-regex-layer"; $0.regexOverrides = [:] }
+        }
+        var layerPreset = PresetInfo(id: "preset-regex-layer", name: "正则层测试预设", temperature: 0.8, topP: 0.95, systemPrompt: "", authorNote: "", worldEntries: [])
+        layerPreset.regexScripts = [pRule]
+        isoStore.presets.removeAll { $0.id == "preset-regex-layer" }
+        isoStore.presets.append(layerPreset)
+        isoStore.activePresetId = layerPreset.id
+        let mergedAll = isoStore.resolvedRegexRules(for: isoStore.currentSession)
+        let mergedText = RegexTextEngine.apply("甲丙戊", rules: mergedAll, placement: 2, depth: 0, isMarkdown: false)
+        check(mergedAll.count == 3 && mergedText == "乙丁己" && isoStore.regexLayerSummary(for: isoStore.currentSession) == "全局 1 条 · 预设 1 条 · 卡片 1 条", "0.8.29 正则三层合并：全局 + 当前预设 + 当前角色卡按顺序生效")
+        isoStore.setRegexOverride(overrideKey: "preset#0", enabled: false)
+        let mergedPresetOff = isoStore.resolvedRegexRules(for: isoStore.currentSession)
+        let presetOffText = RegexTextEngine.apply("甲丙戊", rules: mergedPresetOff, placement: 2, depth: 0, isMarkdown: false)
+        let presetOffStored = isoStore.currentSession?.regexOverrides["preset#0"] == false && isoStore.currentSession?.regexOverrides["card#0"] == nil
+        isoStore.setRegexOverride(overrideKey: "card#0", enabled: false)
+        let mergedCardOffText = RegexTextEngine.apply("甲丙戊", rules: isoStore.resolvedRegexRules(for: isoStore.currentSession), placement: 2, depth: 0, isMarkdown: false)
+        isoStore.setRegexOverride(overrideKey: "preset#0", enabled: nil)
+        isoStore.setRegexOverride(overrideKey: "card#0", enabled: nil)
+        let restored = isoStore.resolvedRegexRules(for: isoStore.currentSession)
+        let restoredText = RegexTextEngine.apply("甲丙戊", rules: restored, placement: 2, depth: 0, isMarkdown: false)
+        check(presetOffStored && presetOffText == "乙丙己" && mergedCardOffText == "乙丙戊" && restored.allSatisfy({ $0.enabled }) && restoredText == "乙丁己", "0.8.29 正则会话覆盖：预设/卡片规则可单独停用并恢复默认，不改写原始规则")
+        let layerPresetJSON = isoStore.exportPresetJSON(layerPreset)
+        let layerPresetRound = layerPresetJSON.flatMap { isoStore.importPresetJSON($0, fallbackName: "往返预设") }
+        let cardExport = CardTools.exportDict(for: isoStore.characters.first(where: { $0.id == "char-iso-test" }) ?? isoCard)
+        let cardRegexRound = RegexRuleCodec.parseRules(JSONField.dict(JSONField.dict(cardExport["data"])["extensions"])["regex_scripts"], idPrefix: "round")
+        check(layerPresetRound?.regexScripts.count == 1 && layerPresetRound?.regexScripts.first?.name == "预设层" && cardRegexRound.count == 1 && cardRegexRound.first?.name == "卡片层", "0.8.29 预设/角色卡导出携带并还原 extensions.regex_scripts")
+
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1
     }

@@ -347,12 +347,13 @@ struct NativeReadingView: NSViewRepresentable {
                     style.paragraphSpacing = 12
                     style.lineBreakMode = .byWordWrapping
                     let sanitizedRaw = MessageTextSanitizer.displayText(msg.content, renderOptions: true)
+                    let regexChar = view.groupName != nil ? (msg.speakerName.isEmpty ? (view.groupName ?? "角色") : msg.speakerName) : (view.character?.name ?? "角色")
                     let sanitized = MacroEngine.resolveIdentity(
                         sanitizedRaw,
-                        charName: view.groupName != nil ? (msg.speakerName.isEmpty ? (view.groupName ?? "角色") : msg.speakerName) : (view.character?.name ?? "角色"),
+                        charName: regexChar,
                         userName: view.personaName
                     )
-                    let text = RegexTextEngine.applyDisplay(sanitized, rules: view.displayRules, role: msg.role, depth: view.messages.count - 1 - idx)
+                    let text = RegexTextEngine.applyDisplay(sanitized, rules: view.displayRules, role: msg.role, depth: view.messages.count - 1 - idx, charName: regexChar, userName: view.personaName)
                     attr.append(self.dialogueStyledString(text + "\n", font: bodyFont, color: NSColor.labelColor, paragraphStyle: style, dialogueColor: dialogueColor))
 
                     for url in msg.imageURLs {
@@ -399,15 +400,18 @@ struct NativeReadingView: NSViewRepresentable {
                     style.paragraphSpacing = 12
                     style.lineBreakMode = .byWordWrapping
                     let live: String
+                    let streamChar = view.groupName != nil ? (view.pendingSpeakerName ?? view.groupName ?? "角色") : (view.character?.name ?? "角色")
                     let cleanedStream = RegexTextEngine.applyDisplay(
                         MacroEngine.resolveIdentity(
                             MessageTextSanitizer.displayText(view.streamingText, renderOptions: true),
-                            charName: view.groupName != nil ? (view.pendingSpeakerName ?? view.groupName ?? "角色") : (view.character?.name ?? "角色"),
+                            charName: streamChar,
                             userName: view.personaName
                         ),
                         rules: view.displayRules,
                         role: "assistant",
-                        depth: 0
+                        depth: 0,
+                        charName: streamChar,
+                        userName: view.personaName
                     )
                     if cleanedStream.isEmpty {
                         live = view.isStreaming && !view.streamingText.isEmpty ? "…" : (view.streamingText.isEmpty ? "…" : "")
