@@ -171,6 +171,19 @@ final class Store: ObservableObject {
     @Published var debugAgentMessages: [WorkbenchMessage] = []
     @Published var debugAgentProposals: [WorkbenchAction] = []
     @Published var isDebugAgentRunning: Bool = false
+    // 酒馆插件 / 右侧工具面板 / 资料库（0.8.22）
+    let pluginManager = PluginManager()
+    @Published var plugins: [InstalledPlugin] = []
+    @Published var pluginUpdates: [String: String] = [:]
+    @Published var pluginNotice: String? = nil
+    @Published var pluginAudit: [PluginAuditEntry] = []
+    @Published var pluginPanelState: [String: [String: String]] = [:]
+    @Published var pluginPanelFields: [String: [String: String]] = [:]
+    @Published var pluginPanelToast: [String: String] = [:]
+    @Published var activeToolPanel: String? = nil
+    @Published var cardMemories: [String: [CardMemoryEntry]] = [:]
+    @Published var guideLibraryTemplates: [GuideItem] = []
+    @Published var customSkills: [CustomSkill] = []
     private var generationTask: Task<Void, Never>?
     private var streamBuffer: String = ""
     private var lastStreamPublish: Date = .distantPast
@@ -592,6 +605,9 @@ final class Store: ObservableObject {
             ensureGalleryModelSelection()
             refreshVectorIndexStatus()
             recordAutoBackupIfNeeded()
+            loadCardMemories(from: settings)
+            loadToolLibrary(from: settings)
+            pluginManager.configure(store: self)
         } catch {
             loadError = error.localizedDescription
         }
@@ -1511,7 +1527,7 @@ final class Store: ObservableObject {
             return
         }
         let rawCleaned = withoutNoise
-        let hooked = applyExtensionAfterResponse(rawCleaned, speakerName: speaker).trimmingCharacters(in: .whitespacesAndNewlines)
+        let hooked = pluginManager.afterReply(applyExtensionAfterResponse(rawCleaned, speakerName: speaker), speakerName: speaker).trimmingCharacters(in: .whitespacesAndNewlines)
         let cleaned = resolveIdentityText(UpstreamNoiseFilter.strip(hooked), sessionKey: sessionKey).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
             statusBanner = stopped ? "已停止生成。" : "模型没有返回任何正文内容。"
@@ -3357,6 +3373,177 @@ enum SelfTest {
             check(debugOpen && wbOpen, "P2-1/P2-4 工作台入口：改卡工作台与调试 Agent 打开时重置会话状态")
         } else {
             check(false, "0.8.21 后台任务中心自检：无法定位测试会话")
+        }
+        // 0.8.22：酒馆插件体系（SDK 桥接 / 清单与生命周期 / 权限沙盒与审计 / 安装器）/ 右侧工具面板 / 改卡记忆 / 正则与 Skill 库
+        do {
+            let plugDir = FileManager.default.temporaryDirectory.appendingPathComponent("atelier-selftest-plugins-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: plugDir.appendingPathComponent("shards/characters"), withIntermediateDirectories: true)
+            try? "{}".data(using: .utf8)?.write(to: plugDir.appendingPathComponent("shards/meta.json"))
+            try? "{}".data(using: .utf8)?.write(to: plugDir.appendingPathComponent("shards/library.json"))
+            let prevDir = ProcessInfo.processInfo.environment["ATELIER_DATA_DIR"]
+            setenv("ATELIER_DATA_DIR", plugDir.path, 1)
+            let pStore = Store()
+            if let prevDir { setenv("ATELIER_DATA_DIR", prevDir, 1) } else { unsetenv("ATELIER_DATA_DIR") }
+            let pm = pStore.pluginManager
+
+            // 清单与生命周期：内置插件落盘、加载、注册面板
+            let builtinIds = Set(pStore.plugins.map(\.id))
+            check(builtinIds.contains("dsh-dice") && builtinIds.contains("narrative-damper") && builtinIds.contains("story-compass")
+                  && pStore.plugins.allSatisfy({ $0.builtin && $0.enabled && $0.panel != nil && $0.loadError == nil }),
+                  "0.8.22 插件清单与生命周期：3 个内置插件自动落盘 data/plugins、JSContext 加载并注册声明式面板")
+
+            // 命运之骰：2d6 普通掷骰与 d100 检定
+            pm.ensurePanelState(pluginId: "dsh-dice", autoRefresh: false)
+            pStore.setPluginPanelValue("6", pluginId: "dsh-dice", controlId: "sides")
+            pStore.setPluginPanelValue("2", pluginId: "dsh-dice", controlId: "count")
+            pStore.setPluginPanelValue("0", pluginId: "dsh-dice", controlId: "modifier")
+            pStore.setPluginPanelValue("普通掷骰", pluginId: "dsh-dice", controlId: "mode")
+            pm.runPanelAction(pluginId: "dsh-dice", actionId: "roll")
+            let diceResult = Int(pStore.pluginPanelFields["dsh-dice"]?["result"] ?? "") ?? -1
+            let diceDetail = pStore.pluginPanelFields["dsh-dice"]?["detail"] ?? ""
+            check((2...12).contains(diceResult) && diceDetail.contains("2d6"), "0.8.22 命运之骰插件：JS 通过 Atelier SDK 调用宿主 CSPRNG 完成 2d6 掷骰并写入面板字段")
+            pStore.setPluginPanelValue("d100 检定", pluginId: "dsh-dice", controlId: "mode")
+            pStore.setPluginPanelValue("60", pluginId: "dsh-dice", controlId: "target")
+            pm.runPanelAction(pluginId: "dsh-dice", actionId: "roll")
+            let d100Text = pStore.pluginPanelFields["dsh-dice"]?["result"] ?? ""
+            check(["大成功", "大失败", "成功", "失败"].contains(where: { d100Text.hasPrefix($0) }), "0.8.22 命运之骰插件：d100 检定输出大成功 / 大失败 / 成功 / 失败并记录历史")
+
+            // SDK 桥接：beforePrompt 注入 + 套路检测
+            let damperFolder = plugDir.appendingPathComponent("plugins/narrative-damper")
+            if let damperManifest = pStore.plugins.first(where: { $0.id == "narrative-damper" })?.manifest,
+               let inst = PluginInstance(manifest: damperManifest, folderURL: damperFolder, dataDirectory: plugDir, manager: pm) {
+                let payload = "{\"recentMessages\":[{\"role\":\"assistant\",\"content\":\"她的嘴角微微上扬，眼中闪过一丝狡黠。\"}]}"
+                let r = inst.dispatch(event: "beforePrompt", payloadJSON: payload)
+                let res = r["result"] as? [String: Any]
+                let inj = (res?["injections"] as? [[String: Any]])?.first
+                let content = JSONField.string(inj?["content"])
+                check(JSONField.bool(r["ok"], default: false) && content.contains("叙事阻尼器") && content.contains("嘴角上扬"),
+                      "0.8.22 SDK 桥接：叙事阻尼器 beforePrompt 钩子经 JSContext 返回注入，并识别最近文本中的套路表达")
+            } else {
+                check(false, "0.8.22 SDK 桥接：叙事阻尼器插件实例无法创建")
+            }
+
+            // 剧情罗盘：动作 + 宿主存储持久化 + 注入
+            let compassFolder = plugDir.appendingPathComponent("plugins/story-compass")
+            if let compassManifest = pStore.plugins.first(where: { $0.id == "story-compass" })?.manifest,
+               let inst = PluginInstance(manifest: compassManifest, folderURL: compassFolder, dataDirectory: plugDir, manager: pm) {
+                let add = inst.runAction("addGoal", stateJSON: "{\"newGoal\":\"找到失踪的向导\",\"index\":\"1\"}")
+                let fieldsAfterAdd = add["fields"] as? [String: Any]
+                let goalsText = JSONField.string(fieldsAfterAdd?["goals"])
+                let hookRes = inst.dispatch(event: "beforePrompt", payloadJSON: "{}")
+                let hookInj = ((hookRes["result"] as? [String: Any])?["injections"] as? [[String: Any]])?.first
+                let hookContent = JSONField.string(hookInj?["content"])
+                let done = inst.runAction("completeGoal", stateJSON: "{\"newGoal\":\"\",\"index\":\"1\"}")
+                let doneGoals = JSONField.string((done["fields"] as? [String: Any])?["goals"])
+                var persistedAcrossInstance = false
+                if let second = PluginInstance(manifest: compassManifest, folderURL: compassFolder, dataDirectory: plugDir, manager: pm) {
+                    let refresh = second.runAction("refresh", stateJSON: "{}")
+                    persistedAcrossInstance = JSONField.string((refresh["fields"] as? [String: Any])?["goals"]).contains("找到失踪的向导")
+                }
+                check(JSONField.bool(add["ok"], default: false) && goalsText.contains("找到失踪的向导") && hookContent.contains("剧情罗盘") && hookContent.contains("找到失踪的向导")
+                      && doneGoals.contains("✓ 找到失踪的向导") && persistedAcrossInstance,
+                      "0.8.22 SDK 桥接：剧情罗盘经 Atelier.storage 持久化目标，beforePrompt 注入方向指引，新实例可恢复")
+            } else {
+                check(false, "0.8.22 SDK 桥接：剧情罗盘插件实例无法创建")
+            }
+
+            // 权限沙盒与审计
+            let deniedGuide = pm.handleHostOp(pluginId: "narrative-damper", op: "guide.add", argsJSON: "{\"text\":\"越权写入\"}")
+            let deniedNet = pm.handleHostOp(pluginId: "dsh-dice", op: "http.get", argsJSON: "{\"url\":\"https://evil.example.com/x\"}")
+            let auditGuide = pStore.pluginAudit.contains(where: { $0.pluginId == "narrative-damper" && $0.op == "guide.add" && !$0.allowed })
+            let auditNet = pStore.pluginAudit.contains(where: { $0.pluginId == "dsh-dice" && $0.op == "http.get" && !$0.allowed })
+            check(deniedGuide.contains("权限不足") && deniedNet.contains("权限不足") && auditGuide && auditNet,
+                  "0.8.22 权限沙盒与审计：未声明 writeData 的 guide.add 与白名单外 http.get 被拒绝并写入审计记录")
+            let perms = PluginPermissions(network: ["api.github.com", "*.example.org"], storage: true, readLibrary: true, writeData: false, promptInject: true, modelCall: false)
+            check(PluginSandbox.networkAllowed(url: "https://api.github.com/repos/a/b/releases/latest", permissions: perms)
+                  && PluginSandbox.networkAllowed(url: "https://cdn.example.org/a.zip", permissions: perms)
+                  && !PluginSandbox.networkAllowed(url: "https://evil.com/a", permissions: perms)
+                  && !PluginSandbox.networkAllowed(url: "https://example.org.evil.com/a", permissions: perms)
+                  && !PluginSandbox.networkAllowed(url: "file:///etc/passwd", permissions: perms),
+                  "0.8.22 权限沙盒：网络域名白名单精确 / 通配匹配，拒绝后缀伪装与非 http(s) 协议")
+
+            // 生命周期：停用 / 启用 / 内置不可删
+            pm.setEnabled("dsh-dice", false)
+            let disabledOK = pStore.plugins.first(where: { $0.id == "dsh-dice" })?.enabled == false && pStore.plugins.first(where: { $0.id == "dsh-dice" })?.panel == nil
+            pm.setEnabled("dsh-dice", true)
+            let reenabledOK = pStore.plugins.first(where: { $0.id == "dsh-dice" })?.enabled == true && pStore.plugins.first(where: { $0.id == "dsh-dice" })?.panel != nil
+            pm.uninstall("dsh-dice")
+            let builtinKept = pStore.plugins.contains(where: { $0.id == "dsh-dice" })
+            check(disabledOK && reenabledOK && builtinKept, "0.8.22 插件生命周期：停用卸载运行时与面板、重新启用恢复加载，内置插件拒绝删除")
+
+            // 安装器：ZIP 安装 / 重载保留 / 卸载；版本比较与 GitHub 地址解析
+            let zipParent = plugDir.appendingPathComponent("zip-src")
+            let zipSrcDir = zipParent.appendingPathComponent("selftest-zip-plugin")
+            try? FileManager.default.createDirectory(at: zipSrcDir, withIntermediateDirectories: true)
+            let manifestStr = "{\"manifestVersion\":2,\"id\":\"selftest-zip-plugin\",\"name\":\"自检 ZIP 插件\",\"version\":\"1.0.0\",\"entry\":\"index.js\",\"permissions\":{\"storage\":true,\"promptInject\":false}}"
+            let jsStr = "exports.panel={title:'自检 ZIP 插件',controls:[],actions:[{id:'ping',label:'Ping',primary:true}],fields:[{id:'pong',label:'Pong'}]}; exports.actions={ping:function(s){return {state:s,fields:{pong:'pong-ok'},toast:'pong'};}};"
+            try? manifestStr.write(to: zipSrcDir.appendingPathComponent("manifest.json"), atomically: true, encoding: .utf8)
+            try? jsStr.write(to: zipSrcDir.appendingPathComponent("index.js"), atomically: true, encoding: .utf8)
+            let zipURL = zipParent.appendingPathComponent("selftest-zip-plugin.zip")
+            let zipProc = Process()
+            zipProc.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+            zipProc.arguments = ["-qr", zipURL.path, "selftest-zip-plugin"]
+            zipProc.currentDirectoryURL = zipParent
+            try? zipProc.run()
+            zipProc.waitUntilExit()
+            var zipInstalledOK = false
+            var zipActionOK = false
+            var zipReloadOK = false
+            if case .success(let zipped) = pm.installFromZip(zipURL) {
+                zipInstalledOK = zipped.id == "selftest-zip-plugin" && zipped.panel != nil && pStore.plugins.contains(where: { $0.id == "selftest-zip-plugin" })
+                pm.runPanelAction(pluginId: "selftest-zip-plugin", actionId: "ping")
+                zipActionOK = pStore.pluginPanelFields["selftest-zip-plugin"]?["pong"] == "pong-ok"
+                pm.reloadAll()
+                zipReloadOK = pStore.plugins.first(where: { $0.id == "selftest-zip-plugin" })?.panel != nil && pStore.plugins.first(where: { $0.id == "dsh-dice" })?.panel != nil
+                pm.uninstall("selftest-zip-plugin")
+            }
+            let zipUninstalled = !pStore.plugins.contains(where: { $0.id == "selftest-zip-plugin" })
+            check(zipInstalledOK && zipActionOK && zipReloadOK && zipUninstalled, "0.8.22 安装器：ZIP 安装第三方插件、执行面板动作、重载后保留、卸载移除")
+            let parseOK = PluginManager.parseGitHubRepo("https://github.com/owner/repo.git")?.repo == "repo"
+                && PluginManager.parseGitHubRepo("github.com/owner/repo")?.owner == "owner"
+                && PluginManager.parseGitHubRepo("https://gitlab.com/owner/repo") == nil
+                && PluginManager.parseGitHubRepo("https://github.com/only-owner") == nil
+            let versionOK = PluginSandbox.compareVersions("v1.2.0", "1.1.9") == 1
+                && PluginSandbox.compareVersions("1.0.0", "1.0") == 0
+                && PluginSandbox.compareVersions("0.9.9", "1.0.0") == -1
+            check(parseOK && versionOK, "0.8.22 更新检查基础：GitHub 仓库地址解析校验与语义化版本比较")
+
+            // 右侧工具面板入口状态
+            isoStore.inspectorTab = .tools
+            isoStore.openToolPanel("cardMemories")
+            let panelOpened = isoStore.activeToolPanel == "cardMemories" && isoStore.showInspector && isoStore.inspectorTab.rawValue == "工具"
+            isoStore.closeToolPanel()
+            check(panelOpened && isoStore.activeToolPanel == nil, "0.8.22 右侧工具面板框架：新增「工具」页签，卡片点击进入详情并可返回")
+
+            // 改卡记忆：保存前快照 + 一键恢复
+            let memBefore = isoStore.cardMemories["char-iso-test"]?.count ?? 0
+            var changedCard = isoCard
+            changedCard.description = "改卡后的新描述"
+            let savedChanged = isoStore.saveCharacterCard(changedCard)
+            let memAfter = isoStore.cardMemories["char-iso-test"]?.count ?? 0
+            let newestMem = isoStore.cardMemories["char-iso-test"]?.first
+            let snapOldDesc = JSONField.string(newestMem?.snapshot["description"])
+            let restoredOK = newestMem.map { isoStore.restoreCardMemory(cardId: "char-iso-test", entryId: $0.id) } ?? false
+            let restoredDesc = isoStore.characters.first(where: { $0.id == "char-iso-test" })?.description ?? ""
+            check(savedChanged && memAfter == memBefore + 1 && snapOldDesc == "{{char}}的好友" && restoredOK && restoredDesc == "{{char}}的好友",
+                  "0.8.22 改卡记忆：保存角色卡前自动记录快照，可一键恢复旧版本")
+
+            // 资料库：正则模板、自定义 Skill（load_skill 可读）、Guide 模板
+            let rulesBefore = isoStore.textRules.count
+            let tpl = RegexRuleTemplate.all[0]
+            let tplAdded = isoStore.addRegexTemplate(tpl)
+            let tplDup = isoStore.addRegexTemplate(tpl)
+            let regexOK = tplAdded && !tplDup && isoStore.textRules.count == rulesBefore + 1
+            let skillAdded = isoStore.addCustomSkill(name: "自检技能", content: "SELFTEST-SKILL-CONTENT")
+            let skillOut = isoStore.executeTool(name: "load_skill", argumentsJSON: "{\"name\":\"自检技能\"}", sessionKey: isoStore.selectedSessionKey ?? isoStore.sessions.first?.key)
+            if let sid = isoStore.customSkills.first(where: { $0.name == "自检技能" })?.id { isoStore.deleteCustomSkill(sid) }
+            let skillOK = skillAdded && skillOut.ok && skillOut.output.contains("SELFTEST-SKILL-CONTENT") && !isoStore.customSkills.contains(where: { $0.name == "自检技能" })
+            let guideTplAdded = isoStore.addGuideTemplate(text: "自检 Guide 模板", turns: 2)
+            if let gid = isoStore.guideLibraryTemplates.first(where: { $0.text == "自检 Guide 模板" })?.id { isoStore.deleteGuideTemplate(gid) }
+            let guideTplOK = guideTplAdded && !isoStore.guideLibraryTemplates.contains(where: { $0.text == "自检 Guide 模板" })
+            check(regexOK && skillOK && guideTplOK, "0.8.22 资料库面板：正则模板去重添加、自定义 Skill 可被 load_skill 读取、Guide 模板增删")
+
+            try? FileManager.default.removeItem(at: plugDir)
         }
         try? FileManager.default.removeItem(at: isoDir)
 

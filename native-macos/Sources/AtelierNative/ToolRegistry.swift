@@ -573,7 +573,9 @@ extension Store {
         case "load_skill":
             let key = JSONField.string(args["name"]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if let guide = Store.builtinSkillGuides[key] { return guide }
-            return "未找到指南「\(key)」。可用指南：\(Store.builtinSkillGuides.keys.sorted().joined(separator: "、"))"
+            if let custom = customSkills.first(where: { $0.name.lowercased() == key || $0.id.lowercased() == key }) { return custom.content }
+            let names = Store.builtinSkillGuides.keys.sorted() + customSkills.map(\.name)
+            return "未找到指南「\(key)」。可用指南：\(names.joined(separator: "、"))"
 
         case "write_guide":
             let text = JSONField.string(args["text"]).trimmingCharacters(in: .whitespacesAndNewlines)

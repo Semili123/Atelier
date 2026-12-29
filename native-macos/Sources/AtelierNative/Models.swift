@@ -730,6 +730,7 @@ enum InspectorTab: String, CaseIterable {
     case session = "本局设置"
     case diagnostics = "提示词诊断"
     case background = "后台"
+    case tools = "工具"
 }
 
 /// 对话框内的思考等级：关闭 / 低 / 中 / 高。

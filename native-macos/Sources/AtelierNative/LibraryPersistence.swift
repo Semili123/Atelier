@@ -125,6 +125,12 @@ extension Store {
         settings["ttsLocalModels"] = ttsLocalModels.map { ShardParsing.ttsModelDict($0) }
         settings["dialogueHighlight"] = dialogueHighlight
         settings["dialogueHighlightStyle"] = dialogueHighlightStyle
+        settings["backgroundEngine"] = backgroundPreferences.toDict()
+        settings["cardMemories"] = cardMemoriesDict()
+        settings["guideLibraryTemplates"] = guideLibraryTemplates.map { g -> [String: Any] in
+            ["id": g.id, "text": g.text, "remainingTurns": g.remainingTurns, "createdAt": g.createdAt]
+        }
+        settings["customSkills"] = customSkillsArray()
         meta["settings"] = settings
         meta["activePresetId"] = activePresetId
         meta["globalMacroVariables"] = globalMacroVariables
@@ -198,8 +204,10 @@ extension Store {
 
     @discardableResult
     func saveCharacterCard(_ card: CharacterCard) -> Bool {
+        let previous = characters.first(where: { $0.id == card.id })
+        var written = false
+        var writeError: String?
         ShardIO.lock.lock()
-        defer { ShardIO.lock.unlock() }
         let url = characterShardURL(for: card.id)
         var existing: [String: Any] = [:]
         if let data = try? Data(contentsOf: url), let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -210,14 +218,23 @@ extension Store {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
             try data.write(to: url, options: .atomic)
+            written = true
+        } catch {
+            writeError = error.localizedDescription
+        }
+        ShardIO.lock.unlock()
+        if written {
             if let idx = characters.firstIndex(where: { $0.id == card.id }) { characters[idx] = card }
             else { characters.append(card) }
             characters.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            // 改卡记忆：保存前版本快照（仅当内容确有变化）。persistMetaSettings 需要 ShardIO.lock，故放在解锁之后。
+            if let previous, previous != card {
+                recordCardMemory(cardId: card.id, previous: previous, label: "保存前快照")
+            }
             return true
-        } catch {
-            statusBanner = "保存人物卡失败：\(error.localizedDescription)"
-            return false
         }
+        statusBanner = "保存人物卡失败：\(writeError ?? "未知错误")"
+        return false
     }
 
     func cardWithEdits(_ original: CharacterCard, name: String, description: String, personality: String, scenario: String, firstMessage: String, alternateGreetings: [String], exampleDialogues: String, systemPrompt: String, postHistoryInstructions: String, depthPrompt: String, depthPromptDepth: Int, depthPromptRole: Int, tags: [String]) -> CharacterCard {

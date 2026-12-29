@@ -15,6 +15,8 @@ struct InspectorPanelView: View {
             if let detailId = store.cardDetailId,
                let card = store.characters.first(where: { $0.id == detailId }) {
                 CardDetailPanel(card: card)
+            } else if store.activeToolPanel != nil {
+                ToolPanelDetailView()
             } else {
                 tabHeader
                 Divider()
@@ -24,6 +26,7 @@ struct InspectorPanelView: View {
                     case .session: SessionSettingsForm()
                     case .diagnostics: PromptDiagnosticsView()
                     case .background: BackgroundTasksView()
+                    case .tools: ToolPanelHomeView()
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -35,10 +38,11 @@ struct InspectorPanelView: View {
 
     private var tabHeader: some View {
         HStack(spacing: 4) {
-            ForEach([InspectorTab.status, InspectorTab.session, InspectorTab.diagnostics, InspectorTab.background], id: \.self) { tab in
+            ForEach([InspectorTab.status, InspectorTab.session, InspectorTab.diagnostics, InspectorTab.background, InspectorTab.tools], id: \.self) { tab in
                 let selected = store.inspectorTab == tab
                 let hovered = hoveredTab == tab
                 Button {
+                    store.activeToolPanel = nil
                     store.inspectorTab = tab
                 } label: {
                     VStack(spacing: 5) {
@@ -52,7 +56,7 @@ struct InspectorPanelView: View {
                         }
                         .frame(height: 2)
                     }
-                    .frame(minWidth: 62)
+                    .frame(minWidth: tab == .tools ? 34 : 50)
                     .padding(.top, 4)
                     .background(
                         RoundedRectangle(cornerRadius: 7, style: .continuous)

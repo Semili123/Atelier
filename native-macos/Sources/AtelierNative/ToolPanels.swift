@@ -1,0 +1,645 @@
+import SwiftUI
+
+// MARK: - 右侧工具面板：首页（分组卡片槽位）
+
+struct ToolPanelCardItem: Identifiable {
+    let id: String
+    let title: String
+    let icon: String
+}
+
+struct ToolPanelHomeView: View {
+    @EnvironmentObject var store: Store
+
+    private let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+
+    private var libraryItems: [ToolPanelCardItem] {
+        [
+            ToolPanelCardItem(id: "guide", title: "Guide 库", icon: "text.bubble.fill"),
+            ToolPanelCardItem(id: "cardMemories", title: "改卡记忆", icon: "clock.arrow.circlepath"),
+            ToolPanelCardItem(id: "regex", title: "正则库", icon: "curlybraces"),
+            ToolPanelCardItem(id: "skill", title: "Skill 库", icon: "books.vertical.fill")
+        ]
+    }
+
+    private var pluginItems: [ToolPanelCardItem] {
+        store.plugins.filter { $0.enabled && $0.panel != nil }.map { p in
+            ToolPanelCardItem(id: "plugin:\(p.id)", title: p.panel?.title ?? p.manifest.name, icon: p.panel?.icon ?? p.manifest.icon)
+        }
+    }
+
+    private var otherItems: [ToolPanelCardItem] {
+        [
+            ToolPanelCardItem(id: "background", title: "后台任务", icon: "bolt.fill"),
+            ToolPanelCardItem(id: "diagnostics", title: "提示词诊断", icon: "waveform.path.ecg"),
+            ToolPanelCardItem(id: "settings:plugins", title: "酒馆插件", icon: "puzzlepiece.extension.fill"),
+            ToolPanelCardItem(id: "settings:data", title: "导出与导入", icon: "square.and.arrow.up.on.square.fill")
+        ]
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                section("其他资料", items: libraryItems)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("插件")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    if pluginItems.isEmpty {
+                        Text("还没有启用的插件面板。可到「设置 → 酒馆插件」安装或启用插件。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        LazyVGrid(columns: columns, spacing: 8) {
+                            ForEach(pluginItems) { item in cardButton(item) }
+                        }
+                    }
+                }
+                section("其他", items: otherItems)
+            }
+            .padding(14)
+        }
+    }
+
+    private func section(_ title: String, items: [ToolPanelCardItem]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+            LazyVGrid(columns: columns, spacing: 8) {
+                ForEach(items) { item in cardButton(item) }
+            }
+        }
+    }
+
+    private func cardButton(_ item: ToolPanelCardItem) -> some View {
+        Button {
+            if item.id.hasPrefix("settings:") {
+                store.settingsTab = String(item.id.dropFirst("settings:".count))
+                openNativeSettingsWindow()
+            } else if item.id == "background" || item.id == "diagnostics" {
+                store.activeToolPanel = nil
+                store.inspectorTab = item.id == "background" ? .background : .diagnostics
+            } else {
+                store.openToolPanel(item.id)
+            }
+        } label: {
+            VStack(spacing: 6) {
+                Image(systemName: item.icon)
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(Brand.accent)
+                    .frame(height: 22)
+                Text(item.title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .padding(.horizontal, 4)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(nsColor: .controlBackgroundColor).opacity(0.65)))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - 右侧工具面板：详情容器
+
+struct ToolPanelDetailView: View {
+    @EnvironmentObject var store: Store
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    store.closeToolPanel()
+                } label: {
+                    Label("返回", systemImage: "chevron.left")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Brand.accent)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            Divider()
+            Group {
+                switch store.activeToolPanel ?? "" {
+                case "guide": GuideLibraryPanel()
+                case "cardMemories": CardMemoryPanel()
+                case "regex": RegexLibraryPanel()
+                case "skill": SkillLibraryPanel()
+                default:
+                    if let id = store.activeToolPanel, id.hasPrefix("plugin:") {
+                        PluginPanelView(pluginId: String(id.dropFirst("plugin:".count)))
+                    } else {
+                        Text("请选择左侧卡片打开一个工具面板。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(16)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
+}
+
+// MARK: - Guide 库（剧情指引模板 + 当前队列）
+
+struct GuideLibraryPanel: View {
+    @EnvironmentObject var store: Store
+    @State private var newText = ""
+    @State private var newTurns = 1
+    @State private var templateMessage = ""
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                panelTitle("Guide 库", "剧情指引：写入后将在接下来的若干轮回复中持续注入；模板可跨会话复用。", icon: "text.bubble.fill")
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("写入当前会话")
+                        .font(.system(size: 12, weight: .semibold))
+                    TextField("例如：让角色在下一轮主动提起旧照片", text: $newText, axis: .vertical)
+                        .lineLimit(2...4)
+                        .textFieldStyle(.plain)
+                        .settingsFieldBackground()
+                    HStack(spacing: 8) {
+                        Stepper("持续 \(newTurns) 轮", value: $newTurns, in: 1...99)
+                            .font(.caption)
+                        Spacer()
+                        Button("加入当前队列") {
+                            if store.addGuide(newText, turns: newTurns) { newText = "" }
+                        }
+                        .lmButton(.primary, size: .mini)
+                        .disabled(newText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.currentSession == nil)
+                        Button("存为模板") {
+                            if store.addGuideTemplate(text: newText, turns: newTurns) {
+                                templateMessage = "已保存为模板。"
+                                newText = ""
+                            }
+                        }
+                        .lmButton(.secondary, size: .mini)
+                        .disabled(newText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .padding(10)
+                .background(panelBox)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("当前队列（\(store.currentSession?.guideQueue.count ?? 0)）")
+                        .font(.system(size: 12, weight: .semibold))
+                    if let session = store.currentSession, !session.guideQueue.isEmpty {
+                        ForEach(session.guideQueue) { g in
+                            HStack(alignment: .top, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(g.text).font(.caption).fixedSize(horizontal: false, vertical: true)
+                                    Text("剩余 \(g.remainingTurns) 轮").font(.caption2).foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 4)
+                                Button("移除") { store.removeGuide(g.id) }
+                                    .lmButton(.danger, size: .mini)
+                            }
+                            .padding(8)
+                            .background(panelBox)
+                        }
+                    } else {
+                        Text("当前会话还没有剧情指引。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("模板库（\(store.guideLibraryTemplates.count)）")
+                        .font(.system(size: 12, weight: .semibold))
+                    if !templateMessage.isEmpty {
+                        SettingsNotice(text: templateMessage, isError: false)
+                    }
+                    if store.guideLibraryTemplates.isEmpty {
+                        Text("还没有保存的模板。把常用叙事指令写入队列前点「存为模板」。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(store.guideLibraryTemplates) { t in
+                            HStack(alignment: .top, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(t.text).font(.caption).fixedSize(horizontal: false, vertical: true)
+                                    Text("默认持续 \(t.remainingTurns) 轮").font(.caption2).foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 4)
+                                Button("加入队列") {
+                                    if store.addGuide(t.text, turns: t.remainingTurns) { templateMessage = "已加入当前队列。" }
+                                }
+                                .lmButton(.soft, size: .mini)
+                                Button("删除") { store.deleteGuideTemplate(t.id) }
+                                    .lmButton(.danger, size: .mini)
+                            }
+                            .padding(8)
+                            .background(panelBox)
+                        }
+                    }
+                }
+            }
+            .padding(12)
+        }
+    }
+}
+
+// MARK: - 改卡记忆
+
+struct CardMemoryPanel: View {
+    @EnvironmentObject var store: Store
+
+    private var currentCard: CharacterCard? { store.currentCharacter }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                panelTitle("改卡记忆", "每次保存角色卡（编辑器保存、改卡工作台、卡片工具）前自动记录一份快照，最多保留 20 份，可一键恢复。", icon: "clock.arrow.circlepath")
+                if let card = currentCard {
+                    let memories = store.cardMemories[card.id] ?? []
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("当前角色卡：\(card.name)")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("描述 \(card.description.count) 字 · 世界书 \(card.loreEntries.count) 条 · 快照 \(memories.count) 份")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if memories.isEmpty {
+                        Text("还没有历史快照。修改并保存角色卡后，旧版本会出现在这里。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(memories) { m in
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 6) {
+                                    Text(m.name).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                                    SettingsTag(text: m.label, color: .secondary)
+                                    Spacer(minLength: 4)
+                                    Text(m.timeLabel).font(.caption2).foregroundStyle(.secondary)
+                                }
+                                Text(m.summary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                                HStack {
+                                    Spacer()
+                                    Button("恢复此版本") {
+                                        _ = store.restoreCardMemory(cardId: card.id, entryId: m.id)
+                                    }
+                                    .lmButton(.secondary, size: .mini)
+                                }
+                            }
+                            .padding(9)
+                            .background(panelBox)
+                        }
+                    }
+                } else {
+                    Text("请先打开一张角色卡或进入其会话，再查看改卡记忆。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(12)
+        }
+    }
+}
+
+// MARK: - 正则库
+
+struct RegexLibraryPanel: View {
+    @EnvironmentObject var store: Store
+    @State private var message = ""
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                panelTitle("正则库", "常用正则模板一键加入；已启用的规则可在显示的正文与发送前提示词中生效（与设置 → 正则文本共用同一份规则）。", icon: "curlybraces")
+                if !message.isEmpty { SettingsNotice(text: message, isError: false) }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("模板")
+                        .font(.system(size: 12, weight: .semibold))
+                    ForEach(RegexRuleTemplate.all) { tpl in
+                        let exists = store.textRules.contains(where: { $0.name == tpl.name && $0.pattern == tpl.pattern })
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(tpl.name).font(.system(size: 12, weight: .semibold))
+                                SettingsTag(text: tpl.scope == "display" ? "显示时" : (tpl.scope == "prompt" ? "发送前" : "两者"), color: .secondary)
+                                Spacer()
+                                Button(exists ? "已添加" : "添加为规则") {
+                                    if store.addRegexTemplate(tpl) { message = "已添加规则「\(tpl.name)」。" }
+                                }
+                                .lmButton(.soft, size: .mini)
+                                .disabled(exists)
+                            }
+                            Text(tpl.detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            Text("\(tpl.pattern)  [\(tpl.flags)]")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(2)
+                        }
+                        .padding(9)
+                        .background(panelBox)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("已安装规则（\(store.textRules.count)）")
+                        .font(.system(size: 12, weight: .semibold))
+                    if store.textRules.isEmpty {
+                        Text("还没有正则规则。").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        ForEach(store.textRules) { rule in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Toggle("", isOn: Binding(
+                                        get: { rule.enabled },
+                                        set: { v in store.updateTextRule(rule.id) { $0.enabled = v } }
+                                    ))
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .controlSize(.mini)
+                                    Text(rule.name.isEmpty ? rule.pattern : rule.name)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    Button("删除") { store.deleteTextRule(rule.id) }
+                                        .lmButton(.danger, size: .mini)
+                                }
+                                Text("\(rule.pattern)  [\(rule.flags)]")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(2)
+                                Text("作用域 \(rule.scope) · 发送前 \(rule.runOnPrompt ? "开" : "关") · 显示时 \(rule.runOnDisplay ? "开" : "关")")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(9)
+                            .background(panelBox)
+                            .opacity(rule.enabled ? 1 : 0.65)
+                        }
+                    }
+                }
+            }
+            .padding(12)
+        }
+    }
+}
+
+// MARK: - Skill 库
+
+struct SkillLibraryPanel: View {
+    @EnvironmentObject var store: Store
+    @State private var name = ""
+    @State private var content = ""
+    @State private var message = ""
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                panelTitle("Skill 库", "内置写作指南与自定义 Skill。启用后台调试 Agent 时可通过工具 load_skill 按名称读取。", icon: "books.vertical.fill")
+                if !message.isEmpty { SettingsNotice(text: message, isError: false) }
+
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("新增自定义 Skill").font(.system(size: 12, weight: .semibold))
+                    TextField("名称（例如：古风对白规范）", text: $name)
+                        .textFieldStyle(.plain)
+                        .settingsFieldBackground()
+                    TextField("内容：给模型的指南正文", text: $content, axis: .vertical)
+                        .lineLimit(3...6)
+                        .textFieldStyle(.plain)
+                        .settingsFieldBackground()
+                    HStack {
+                        Spacer()
+                        Button("添加 Skill") {
+                            if store.addCustomSkill(name: name, content: content) {
+                                message = "已添加 Skill「\(name.trimmingCharacters(in: .whitespacesAndNewlines))」。"
+                                name = ""; content = ""
+                            } else if let banner = store.statusBanner {
+                                message = banner
+                            }
+                        }
+                        .lmButton(.primary, size: .mini)
+                        .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .padding(10)
+                .background(panelBox)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("内置指南（\(Store.builtinSkillGuides.count)）")
+                        .font(.system(size: 12, weight: .semibold))
+                    ForEach(Store.builtinSkillGuides.keys.sorted(), id: \.self) { key in
+                        DisclosureGroup {
+                            Text(Store.builtinSkillGuides[key] ?? "")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 4)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "book.closed.fill").font(.system(size: 10)).foregroundStyle(Brand.accent)
+                                Text(key).font(.system(size: 12, weight: .medium))
+                            }
+                        }
+                        .padding(9)
+                        .background(panelBox)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("自定义 Skill（\(store.customSkills.count)）")
+                        .font(.system(size: 12, weight: .semibold))
+                    if store.customSkills.isEmpty {
+                        Text("还没有自定义 Skill。").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        ForEach(store.customSkills) { s in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(s.name).font(.system(size: 12, weight: .semibold))
+                                    SettingsTag(text: "自定义", color: .teal)
+                                    Spacer()
+                                    Button("删除") { store.deleteCustomSkill(s.id) }
+                                        .lmButton(.danger, size: .mini)
+                                }
+                                Text(s.content)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(4)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(9)
+                            .background(panelBox)
+                        }
+                    }
+                }
+            }
+            .padding(12)
+        }
+    }
+}
+
+// MARK: - 声明式插件面板渲染
+
+struct PluginPanelView: View {
+    @EnvironmentObject var store: Store
+    let pluginId: String
+
+    private var plugin: InstalledPlugin? { store.plugins.first(where: { $0.id == pluginId }) }
+
+    var body: some View {
+        ScrollView {
+            if let plugin, let spec = plugin.panel {
+                VStack(alignment: .leading, spacing: 14) {
+                    panelTitle(spec.title, spec.detail.isEmpty ? plugin.manifest.detail : spec.detail, icon: spec.icon)
+                    if let err = plugin.loadError, !err.isEmpty {
+                        SettingsNotice(text: err, isError: true)
+                    }
+                    if let toast = store.pluginPanelToast[pluginId], !toast.isEmpty {
+                        SettingsNotice(text: toast, isError: false)
+                    }
+                    if !spec.controls.isEmpty {
+                        VStack(alignment: .leading, spacing: 9) {
+                            ForEach(spec.controls) { control in
+                                controlView(control)
+                            }
+                        }
+                        .padding(10)
+                        .background(panelBox)
+                    }
+                    let visibleActions = spec.actions.filter { $0.id != "refresh" }
+                    if !visibleActions.isEmpty {
+                        HStack(spacing: 8) {
+                            ForEach(visibleActions) { action in
+                                Button(action.label) {
+                                    store.pluginManager.runPanelAction(pluginId: pluginId, actionId: action.id)
+                                }
+                                .lmButton(action.primary ? .primary : .secondary, size: .small)
+                            }
+                            Spacer()
+                        }
+                    }
+                    ForEach(spec.fields) { field in
+                        let value = store.pluginPanelFields[pluginId]?[field.id] ?? ""
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(field.label)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Text(value.isEmpty ? "—" : value)
+                                .font(field.multiline ? .system(size: 12) : .system(size: 20, weight: .bold, design: .rounded))
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                                .background(panelBox)
+                        }
+                    }
+                }
+                .padding(12)
+                .onAppear { store.pluginManager.ensurePanelState(pluginId: pluginId, autoRefresh: true) }
+            } else {
+                Text("插件面板不可用：插件可能已停用或被卸载。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(16)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func controlView(_ c: PluginPanelControl) -> some View {
+        let current = store.pluginPanelState[pluginId]?[c.id] ?? c.defaultValue
+        switch c.kind {
+        case .picker(let options):
+            HStack(spacing: 8) {
+                Text(c.label).font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                Picker(c.label, selection: Binding(
+                    get: { current },
+                    set: { store.setPluginPanelValue($0, pluginId: pluginId, controlId: c.id) }
+                )) {
+                    ForEach(options, id: \.self) { Text($0).tag($0) }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: 150)
+            }
+        case .stepper(let mn, let mx, let step):
+            HStack(spacing: 8) {
+                Text(c.label).font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                Stepper(value: Binding(
+                    get: { Double(current) ?? mn },
+                    set: { v in
+                        let val = step >= 1 ? String(Int(v.rounded())) : String(format: "%.1f", v)
+                        store.setPluginPanelValue(val, pluginId: pluginId, controlId: c.id)
+                    }
+                ), in: mn...mx, step: step) {
+                    Text(step >= 1 ? String(Int(Double(current) ?? mn)) : (current))
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .frame(minWidth: 30)
+                }
+                .controlSize(.small)
+            }
+        case .toggle:
+            Toggle(c.label, isOn: Binding(
+                get: { current == "true" || current == "1" },
+                set: { store.setPluginPanelValue($0 ? "true" : "false", pluginId: pluginId, controlId: c.id) }
+            ))
+            .font(.caption)
+        case .text:
+            VStack(alignment: .leading, spacing: 3) {
+                Text(c.label).font(.caption).foregroundStyle(.secondary)
+                TextField(c.label, text: Binding(
+                    get: { current },
+                    set: { store.setPluginPanelValue($0, pluginId: pluginId, controlId: c.id) }
+                ))
+                .textFieldStyle(.plain)
+                .settingsFieldBackground()
+            }
+        case .textarea:
+            VStack(alignment: .leading, spacing: 3) {
+                Text(c.label).font(.caption).foregroundStyle(.secondary)
+                TextField(c.label, text: Binding(
+                    get: { current },
+                    set: { store.setPluginPanelValue($0, pluginId: pluginId, controlId: c.id) }
+                ), axis: .vertical)
+                .lineLimit(3...6)
+                .textFieldStyle(.plain)
+                .settingsFieldBackground()
+            }
+        }
+    }
+}
+
+// MARK: - 面板公共样式
+
+private let panelBox = RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color(nsColor: .textBackgroundColor).opacity(0.6))
+
+private func panelTitle(_ title: String, _ detail: String, icon: String) -> some View {
+    HStack(alignment: .top, spacing: 9) {
+        Image(systemName: icon)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(Brand.accent)
+            .frame(width: 22, height: 22)
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 15, weight: .semibold))
+            if !detail.isEmpty {
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        Spacer(minLength: 0)
+    }
+}
