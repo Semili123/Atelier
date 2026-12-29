@@ -493,7 +493,7 @@ struct SkillLibraryPanel: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                panelTitle("Skill 库", "内置写作指南与自定义 Skill。启用后台调试 Agent 时可通过工具 load_skill 按名称读取。", icon: "books.vertical.fill")
+                panelTitle("Skill 库", "内置写作指南与自定义 Skill。改卡工作台与调试 Agent 可通过工具 load_skill 按名称读取。", icon: "books.vertical.fill")
                 if !message.isEmpty { SettingsNotice(text: message, isError: false) }
 
                 VStack(alignment: .leading, spacing: 7) {

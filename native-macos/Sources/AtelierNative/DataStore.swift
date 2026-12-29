@@ -3634,6 +3634,17 @@ enum SelfTest {
             let guideTplOK = guideTplAdded && !isoStore.guideLibraryTemplates.contains(where: { $0.text == "自检 Guide 模板" })
             check(regexOK && skillOK && guideTplOK, "0.8.22 资料库面板：正则模板去重添加、自定义 Skill 可被 load_skill 读取、Guide 模板增删")
 
+            // 0.8.25：引入改编自 DSH 内置 Skill 的三份内置指南，可由 load_skill 读取
+            let guideSessionKey = isoStore.selectedSessionKey ?? isoStore.sessions.first?.key
+            let polishOut = isoStore.executeTool(name: "load_skill", argumentsJSON: "{\"name\":\"card-polish\"}", sessionKey: guideSessionKey)
+            let skillGuideOut = isoStore.executeTool(name: "load_skill", argumentsJSON: "{\"name\":\"skill-authoring\"}", sessionKey: guideSessionKey)
+            let writingGuideOut = isoStore.executeTool(name: "load_skill", argumentsJSON: "{\"name\":\"writing-skill-authoring\"}", sessionKey: guideSessionKey)
+            check(Store.builtinSkillGuides.count == 8
+                  && polishOut.ok && polishOut.output.contains("审稿标准") && polishOut.output.contains("文风联想") && polishOut.output.contains("propose_card_patch")
+                  && skillGuideOut.ok && skillGuideOut.output.contains("Skill 库") && skillGuideOut.output.contains("load_skill")
+                  && writingGuideOut.ok && writingGuideOut.output.contains("场景写作") && writingGuideOut.output.contains("适用场景"),
+                  "0.8.25 Skill 库：card-polish / skill-authoring / writing-skill-authoring 三份内置指南可由 load_skill 读取")
+
             // 0.8.23：命运之骰规则内核（四骰制五档裁定 / 免骰 / 对抗 / 表达式 / 宿命带）
             let f2 = FateDiceEngine.evaluateOutcome(rule: "2d6", dice: [6, 6], difficulty: "moderate")
             let f2low = FateDiceEngine.evaluateOutcome(rule: "2d6", dice: [1, 1], difficulty: "moderate")
