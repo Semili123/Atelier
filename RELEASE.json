@@ -5,7 +5,7 @@
   "arch": "arm64",
   "artifact": "Atelier-0.8.47-macos-arm64.zip",
   "sourceSha256": "291d4f24c107ca16d569022f96c27dfa7d8e661242af50772063925dba80f722",
-  "sourceCommit": "cdfb5dcc234d209ecbe3d9c71edda466428ff0c1",
-  "packagedAt": "2026-12-29T23:34:57+08:00",
+  "sourceCommit": "3e90647ba5de5128d6764bd56cb3abd6f5070b14",
+  "packagedAt": "2026-12-30T00:32:45+08:00",
   "keepArchives": 1
 }
