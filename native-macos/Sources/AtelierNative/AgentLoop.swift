@@ -119,10 +119,11 @@ enum AgentLoop {
         var totalCalls = 0
         var finalText = ""
         var artifacts: [String] = []
+        var loadedSkills = Set<String>()
 
         for iteration in 0..<maxIterations {
             try Task.checkCancellation()
-            let reply = try await ChatEngine.completeWithTools(config: config, messages: raw, tools: ToolRegistry.openAITools())
+            let reply = try await ChatEngine.completeWithTools(config: config, messages: raw, tools: ToolRegistry.openAITools(loadedSkills: loadedSkills))
             var calls = reply.toolCalls
             var content = reply.content
             if calls.isEmpty {
@@ -157,6 +158,11 @@ enum AgentLoop {
             for call in batch {
                 totalCalls += 1
                 let res = store.executeTool(name: call.name, argumentsJSON: call.arguments, sessionKey: sessionKey, sink: sink)
+                if call.name == "load_skill", res.ok, let argsData = call.arguments.data(using: .utf8),
+                   let argsObj = try? JSONSerialization.jsonObject(with: argsData) as? [String: Any] {
+                    let loadedName = JSONField.string(argsObj["name"]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !loadedName.isEmpty { loadedSkills.insert(loadedName) }
+                }
                 let line = "\(call.name)：\(res.ok ? "成功" : "失败")｜\(res.output.prefix(160))"
                 box.lines.append(line)
                 artifacts.append(line)
@@ -179,7 +185,8 @@ enum AgentLoop {
         store: Store,
         trace box: TraceBox
     ) async throws -> AgentRunResult {
-        let system = systemPrompt + "\n\n" + ToolRegistry.textProtocolInstructions
+        var loadedSkills = Set<String>()
+        let system = systemPrompt + "\n\n" + ToolRegistry.textProtocolInstructions(loadedSkills: loadedSkills)
         var turns: [ChatTurnMessage] = [ChatTurnMessage(role: "system", content: system)]
         for m in history where m.role == "user" || m.role == "assistant" {
             turns.append(ChatTurnMessage(role: m.role, content: m.content))
@@ -190,6 +197,7 @@ enum AgentLoop {
 
         for iteration in 0..<maxIterations {
             try Task.checkCancellation()
+            turns[0] = ChatTurnMessage(role: "system", content: systemPrompt + "\n\n" + ToolRegistry.textProtocolInstructions(loadedSkills: loadedSkills))
             let raw = try await ChatEngine.complete(config: config, messages: turns)
             let parsed = ToolRegistry.parseTextToolCalls(raw)
             let clean = ToolRegistry.stripToolTags(raw)
@@ -207,6 +215,11 @@ enum AgentLoop {
             for item in parsed.prefix(remaining) {
                 totalCalls += 1
                 let res = store.executeTool(name: item.name, argumentsJSON: item.arguments, sessionKey: sessionKey, sink: sink)
+                if item.name == "load_skill", res.ok, let argsData = item.arguments.data(using: .utf8),
+                   let argsObj = try? JSONSerialization.jsonObject(with: argsData) as? [String: Any] {
+                    let loadedName = JSONField.string(argsObj["name"]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !loadedName.isEmpty { loadedSkills.insert(loadedName) }
+                }
                 let line = "\(item.name)：\(res.ok ? "成功" : "失败")｜\(res.output.prefix(160))"
                 box.lines.append(line)
                 artifacts.append(line)

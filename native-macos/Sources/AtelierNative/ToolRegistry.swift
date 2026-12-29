@@ -155,6 +155,21 @@ enum ToolRegistry {
             readOnly: true
         ),
         ToolCallSpec(
+            name: "save_skill",
+            description: "仅在用户明确要求创建或修改用户 Skill 时使用：把结构化 Skill 保存到「Skill 库」。须先 load_skill 加载 skill-authoring 或 writing-skill-authoring 后才会出现在工具列表中；只能在改卡工作台使用，不能覆盖内置指南或世界书 Skill，修改同名用户 Skill 须传 overwrite=true。",
+            parameters: schema(properties: [
+                "name": str("Skill 名称（非空，不含换行；建议 kebab-case，如 scene-polish）"),
+                "description": str("一句话简介：说明做什么以及何时使用（用于目录自动发现）"),
+                "body": str("不含 YAML frontmatter 的完整 Markdown 指令正文"),
+                "purpose": ["type": "string", "enum": ["card", "writing", "background"], "description": "用途：卡片制作 / 前台写作 / 后台任务，默认 card"],
+                "references": ["type": "array", "description": "可选：参考文件数组 [{path, content}]，path 必须为 references/xxx.md；省略则保留旧文件，传入则整体替换", "items": ["type": "object", "properties": ["path": str("参考文件路径，例如 references/xxx.md"), "content": str("参考文件正文")], "required": ["path", "content"]]],
+                "modelInvocable": ["type": "boolean", "description": "是否允许模型自动发现/加载，默认 true"],
+                "userInvocable": ["type": "boolean", "description": "是否允许用户显式调用，默认 true"],
+                "overwrite": ["type": "boolean", "description": "同名用户 Skill 已存在且用户明确要求修改时设为 true，默认 false"]
+            ], required: ["name", "description", "body"]),
+            readOnly: false
+        ),
+        ToolCallSpec(
             name: "write_guide",
             description: "向当前会话的剧情指引队列追加一条指引，在接下来的 N 轮角色回复中生效。",
             parameters: schema(properties: [
@@ -236,13 +251,27 @@ enum ToolRegistry {
         allTools.first(where: { $0.name == name })
     }
 
-    static func openAITools() -> [[String: Any]] {
-        allTools.map { $0.openAIDefinition }
+    /// 按需出现的工具：只有会话已通过 load_skill 加载了所需 Skill 之一后，工具 schema 才会暴露给模型。
+    private static let gatedTools: [String: [String]] = [
+        "save_skill": ["skill-authoring", "writing-skill-authoring"]
+    ]
+
+    /// 当前已加载 Skill 集合下模型可见的工具列表（保持注册顺序）。
+    static func availableTools(loadedSkills: Set<String>) -> [ToolCallSpec] {
+        let loaded = Set(loadedSkills.map { $0.lowercased() })
+        return allTools.filter { spec in
+            guard let need = gatedTools[spec.name] else { return true }
+            return need.contains(where: { loaded.contains($0) })
+        }
     }
 
-    /// 文本协议提示词（非 OpenAI 协议或原生 function calling 不可用时使用）。
-    static var textProtocolInstructions: String {
-        let lines = allTools.map { spec -> String in
+    static func openAITools(loadedSkills: Set<String> = []) -> [[String: Any]] {
+        availableTools(loadedSkills: loadedSkills).map { $0.openAIDefinition }
+    }
+
+    /// 文本协议提示词（非 OpenAI 协议或原生 function calling 不可用时使用）；随已加载 Skill 动态更新工具清单。
+    static func textProtocolInstructions(loadedSkills: Set<String> = []) -> String {
+        let lines = availableTools(loadedSkills: loadedSkills).map { spec -> String in
             let props = (spec.parameters["properties"] as? [String: Any] ?? [:]).keys.sorted().joined(separator: ", ")
             return "- \(spec.name)(\(props))：\(spec.description)"
         }
@@ -465,7 +494,7 @@ extension Store {
         """,
         "skill-authoring": """
         Skill 编写指南（为灯下 Skill 库写自定义 Skill / 修改已有 Skill / 从素材导入 Skill）：
-        定位：读 Skill 的是另一个模型（改卡工作台、调试 Agent 可通过 load_skill 按名称加载；写作类还会注入主对话）。只写会改变它做法的内容。灯下自定义 Skill 在「右栏 → 工具 → Skill 库」保存：支持名称、简介（给模型选 Skill 时看的摘要）、用途（卡片 / 写作 / 后台）、模型可调用与用户可用开关、references/*.md 参考文件（最多 30 个、每个 ≤100000 字）；也可直接导入带 frontmatter 的 SKILL.md 或含 SKILL.md 的 zip 包。你无法直接写入 Skill 库时，把名称、简介、用途与完整正文交给用户粘贴或导入，不要声称已经保存。
+        定位：读 Skill 的是另一个模型（改卡工作台、调试 Agent 可通过 load_skill 按名称加载；写作类还会注入主对话）。只写会改变它做法的内容。灯下自定义 Skill 在「右栏 → 工具 → Skill 库」保存：支持名称、简介（给模型选 Skill 时看的摘要）、用途（卡片 / 写作 / 后台）、模型可调用与用户可用开关、references/*.md 参考文件（最多 30 个、每个 ≤100000 字）；也可直接导入带 frontmatter 的 SKILL.md 或含 SKILL.md 的 zip 包。在改卡工作台加载本指南后可使用 save_skill 直接创建或更新用户 Skill（需提供 name / description / body，修改同名用户 Skill 传 overwrite=true；不能覆盖内置指南或世界书 Skill；仅改卡工作台可用，保存后不会自动执行）。若当前环境没有 save_skill，再把名称、简介、用途与完整正文交给用户粘贴或导入，不要声称已经保存。
 
         写什么：
         - 目标和完成标准：交付什么、什么结果能证明做完了；不写「仔细思考」「记得检查」这类空话。
@@ -513,7 +542,7 @@ extension Store {
         - 自包含，不包含外部链接、私人内容或密钥。
 
         交付：
-        保存时填写名称、简介、用途（写作）与正文，按需附加参考文件；保存后简短告诉用户名称、适用边界、用途，并说明可在 Skill 库查看/修改/删除、按会话开关，以及主对话自动注入与 load_skill 按需读取两种生效方式。
+        保存时填写名称、简介、用途（写作）与正文，按需附加参考文件；在改卡工作台加载本指南后也可直接用 save_skill 保存（purpose=writing，references 数组，修改同名用户 Skill 传 overwrite=true，保存后不会自动执行）。保存后简短告诉用户名称、适用边界、用途，并说明可在 Skill 库查看/修改/删除、按会话开关，以及主对话自动注入与 load_skill 按需读取两种生效方式。
         """,
     ]
 
@@ -674,6 +703,9 @@ extension Store {
                 agent: agent,
                 sessionKey: sessionKey
             )
+
+        case "save_skill":
+            return saveSkillToolResult(args: args, sink: sink)
 
         case "write_guide":
             let text = JSONField.string(args["text"]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -880,5 +912,78 @@ enum BackgroundEngineStat {
         guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]),
               let s = String(data: data, encoding: .utf8) else { return "{}" }
         return s
+    }
+}
+
+extension Store {
+    /// save_skill 工具实现：只允许改卡工作台写入用户 Skill 库，不能覆盖内置指南或世界书 Skill。
+    @MainActor
+    func saveSkillToolResult(args: [String: Any], sink: WorkbenchSink) -> String {
+        guard sink == .card else { return "__ERROR__save_skill 只能在改卡工作台创建或修改 Skill" }
+        let name = JSONField.string(args["name"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let description = JSONField.string(args["description"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = JSONField.string(args["body"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.count <= 80, !name.contains("\n"), !name.contains("\r") else { return "__ERROR__Skill 名称不能为空、不能含换行且不超过 80 字" }
+        guard !description.isEmpty else { return "__ERROR__description 不能为空" }
+        guard !body.isEmpty else { return "__ERROR__body 不能为空" }
+        guard body.count <= 100000 else { return "__ERROR__Skill 正文不能超过 100000 字" }
+        if Store.builtinSkillGuides[name.lowercased()] != nil {
+            return "__ERROR__不能覆盖内置 Skill「\(name)」，请换一个名称"
+        }
+        let purposeRaw = JSONField.string(args["purpose"], default: "card").lowercased()
+        let purpose = ["card", "writing", "background"].contains(purposeRaw) ? purposeRaw : "card"
+        let modelInvocable = (args["modelInvocable"] as? Bool) ?? true
+        let userInvocable = (args["userInvocable"] as? Bool) ?? true
+        let overwrite = (args["overwrite"] as? Bool) ?? false
+
+        var references: [SkillReference]? = nil
+        if let rawRefs = args["references"] {
+            guard let arr = rawRefs as? [Any] else { return "__ERROR__references 必须是 {path, content} 数组" }
+            guard arr.count <= 30 else { return "__ERROR__每个 Skill 最多附带 30 个参考文件" }
+            var refs: [SkillReference] = []
+            var seen = Set<String>()
+            let validChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-")
+            for item in arr {
+                guard let dict = item as? [String: Any] else { return "__ERROR__references 的每一项必须是 {path, content} 对象" }
+                let rawPath = JSONField.string(dict["path"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "\\", with: "/")
+                    .replacingOccurrences(of: "^(\\./|/)", with: "", options: .regularExpression)
+                let content = JSONField.string(dict["content"])
+                let parts = rawPath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+                guard rawPath.hasPrefix("references/"), rawPath.hasSuffix(".md"), rawPath.count > "references/.md".count,
+                      parts.count >= 2, parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && $0.unicodeScalars.allSatisfy({ validChars.contains($0) }) }) else {
+                    return "__ERROR__参考文件路径必须形如 references/xxx.md（仅字母、数字、_ . / -）"
+                }
+                guard content.count <= 100000 else { return "__ERROR__参考文件「\(rawPath)」不能超过 100000 字" }
+                guard !seen.contains(rawPath) else { return "__ERROR__references 中存在重复路径：\(rawPath)" }
+                seen.insert(rawPath)
+                refs.append(SkillReference(path: rawPath, content: content))
+            }
+            references = refs
+        }
+
+        let existingIndex = customSkills.firstIndex(where: { $0.name.lowercased() == name.lowercased() && $0.source != "worldbook" })
+        if let idx = existingIndex {
+            guard overwrite else {
+                return "__ERROR__已有同名用户 Skill「\(customSkills[idx].name)」；如需修改请传 overwrite=true"
+            }
+            let oldName = customSkills[idx].name
+            updateCustomSkill(customSkills[idx].id) { skill in
+                skill.name = name
+                skill.content = body
+                skill.summary = description
+                skill.purpose = purpose
+                skill.modelInvocable = modelInvocable
+                skill.userInvocable = userInvocable
+                if let references { skill.references = references }
+            }
+            _ = oldName
+            return "Skill 已更新：\(name) · \(body.count) 字；已进入 Skill 库，不会自动执行。"
+        }
+        let refs = references ?? []
+        guard addCustomSkill(name: name, content: body, summary: description, purpose: purpose, references: refs, modelInvocable: modelInvocable, userInvocable: userInvocable) else {
+            return "__ERROR__保存 Skill 失败：\(statusBanner)"
+        }
+        return "Skill 已创建：\(name) · \(body.count) 字；已进入 Skill 库，不会自动执行。"
     }
 }

@@ -3337,7 +3337,7 @@ enum SelfTest {
                   && isUnknown(ToolRegistry.validate(rawArguments: "{\"foo\": 1}", spec: historySpec))
                   && isWrongType(ToolRegistry.validate(rawArguments: "{\"limit\": \"abc\"}", spec: historySpec))
                   && isMissing(ToolRegistry.validate(rawArguments: "{}", spec: guideSpec))
-                  && ToolRegistry.allTools.count >= 15 && ToolRegistry.readTools.count == 10 && ToolRegistry.openAITools().count == ToolRegistry.allTools.count,
+                  && ToolRegistry.allTools.count >= 16 && ToolRegistry.readTools.count == 11 && ToolRegistry.openAITools(loadedSkills: ["skill-authoring"]).count == ToolRegistry.allTools.count,
                   "P0-5 工具注册表：JSON Schema 校验必填/未知参数/类型/非法 JSON，注册 \(ToolRegistry.allTools.count) 个工具（只读 \(ToolRegistry.readTools.count)）")
 
             // P0-6 文本标签回退协议解析
@@ -4308,6 +4308,38 @@ enum SelfTest {
         } else {
             check(false, "0.8.34 角色卡 extensions.dsh_tavern 解析")
         }
+
+        // 0.8.35 save_skill 工具与 Skill 门控
+        let skillJsonArgs: ([String: Any]) -> String = { dict in
+            guard JSONSerialization.isValidJSONObject(dict), let data = try? JSONSerialization.data(withJSONObject: dict), let str = String(data: data, encoding: .utf8) else { return "{}" }
+            return str
+        }
+        let namesBare = ToolRegistry.availableTools(loadedSkills: []).map { $0.name }
+        let namesCard = ToolRegistry.availableTools(loadedSkills: ["card-authoring"]).map { $0.name }
+        let namesSkill = ToolRegistry.availableTools(loadedSkills: ["skill-authoring"]).map { $0.name }
+        let namesWriting = ToolRegistry.availableTools(loadedSkills: ["writing-skill-authoring"]).map { $0.name }
+        let bareText = ToolRegistry.textProtocolInstructions(loadedSkills: [])
+        let loadedText = ToolRegistry.textProtocolInstructions(loadedSkills: ["skill-authoring"])
+        check(!namesBare.contains("save_skill") && !namesCard.contains("save_skill") && namesSkill.contains("save_skill") && namesWriting.contains("save_skill")
+              && !bareText.contains("save_skill") && loadedText.contains("save_skill")
+              && ToolRegistry.openAITools(loadedSkills: []).count == ToolRegistry.allTools.count - 1,
+              "0.8.35 save_skill 工具门控：未加载 skill-authoring/writing-skill-authoring 时 schema 与文本协议均不暴露，加载后可见")
+        let saveOK = isoStore.executeTool(name: "save_skill", argumentsJSON: skillJsonArgs(["name": "save-tool-test", "description": "测试写入的自建 Skill", "body": "# 测试正文\n按步骤检查。", "purpose": "writing", "references": [["path": "references/guide.md", "content": "参考内容 A"]]]), sessionKey: nil, sink: .card)
+        let savedSkill = isoStore.customSkills.first(where: { $0.name == "save-tool-test" })
+        check(saveOK.ok && savedSkill?.purpose == "writing" && savedSkill?.summary == "测试写入的自建 Skill" && savedSkill?.content.contains("按步骤检查") == true && savedSkill?.references.first?.path == "references/guide.md" && savedSkill?.references.first?.content == "参考内容 A",
+              "0.8.35 save_skill 在改卡工作台创建用户 Skill，写入简介、用途、正文与参考文件")
+        let saveDup = isoStore.executeTool(name: "save_skill", argumentsJSON: skillJsonArgs(["name": "save-tool-test", "description": "尝试覆盖", "body": "新正文"]), sessionKey: nil, sink: .card)
+        let afterDup = isoStore.customSkills.first(where: { $0.name == "save-tool-test" })
+        let saveOver = isoStore.executeTool(name: "save_skill", argumentsJSON: skillJsonArgs(["name": "save-tool-test", "description": "已更新简介", "body": "更新后的正文", "overwrite": true, "modelInvocable": false, "purpose": "card"]), sessionKey: nil, sink: .card)
+        let afterOver = isoStore.customSkills.first(where: { $0.name == "save-tool-test" })
+        check(!saveDup.ok && afterDup?.content.contains("按步骤检查") == true && saveOver.ok && afterOver?.content == "更新后的正文" && afterOver?.summary == "已更新简介" && afterOver?.purpose == "card" && afterOver?.modelInvocable == false && afterOver?.references.first?.path == "references/guide.md",
+              "0.8.35 save_skill 同名默认拒绝覆盖，overwrite=true 时更新正文并保留未传入的旧参考文件")
+        let saveBadRef = isoStore.executeTool(name: "save_skill", argumentsJSON: skillJsonArgs(["name": "save-tool-bad-ref", "description": "坏参考路径", "body": "正文", "references": [["path": "../secret.md", "content": "x"]]]), sessionKey: nil, sink: .card)
+        let saveBadBuiltin = isoStore.executeTool(name: "save_skill", argumentsJSON: skillJsonArgs(["name": "card-authoring", "description": "覆盖内置", "body": "正文"]), sessionKey: nil, sink: .card)
+        let saveDebug = isoStore.executeTool(name: "save_skill", argumentsJSON: skillJsonArgs(["name": "save-tool-debug", "description": "调试入口", "body": "正文"]), sessionKey: nil, sink: .debug)
+        check(!saveBadRef.ok && !saveBadBuiltin.ok && !saveDebug.ok && isoStore.customSkills.first(where: { $0.name == "save-tool-bad-ref" }) == nil && isoStore.customSkills.first(where: { $0.name == "card-authoring" && $0.source == "user" }) == nil && isoStore.customSkills.first(where: { $0.name == "save-tool-debug" }) == nil,
+              "0.8.35 save_skill 拒绝非法参考路径、内置同名覆盖与调试 Agent 入口")
+        if let savedId = isoStore.customSkills.first(where: { $0.name == "save-tool-test" })?.id { isoStore.deleteCustomSkill(savedId) }
 
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1
