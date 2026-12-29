@@ -13,7 +13,8 @@ enum BuiltinToolsCatalog {
     }
 
     static let nativeEntries: [Entry] = [
-        Entry(id: "director", title: "侧边导演", icon: "movieclapper.fill", detail: "在正文之外与导演模型讨论剧情、人物与节奏；导演给出的建议可一键写入 Guide 队列。")
+        Entry(id: "director", title: "侧边导演", icon: "movieclapper.fill", detail: "在正文之外与导演模型讨论剧情、人物与节奏；导演给出的建议可一键写入 Guide 队列。"),
+        Entry(id: "phone", title: "小手机", icon: "iphone.gen3", detail: "把当前会话装进手机外框：气泡浏览最近消息、快捷表情与草稿发送。")
     ]
 
     static let jsDetailOverrides: [String: String] = [

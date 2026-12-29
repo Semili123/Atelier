@@ -97,6 +97,8 @@ final class Store: ObservableObject {
     @Published var ttsNotice: String? = nil
     @Published var isSpeaking: Bool = false
     @Published var promptDiagnostics: PromptDiagnostics? = nil
+    /// 最近一次组装出的完整送入消息（供诊断面板查看 / 复制完整提示词）
+    @Published var lastPromptMessages: [ChatTurnMessage] = []
     @Published var isMemoryBusy: Bool = false
     @Published var memoryNotice: String? = nil
     @Published var extensionRuntimeNotice: String? = nil
@@ -3986,17 +3988,16 @@ enum SelfTest {
             check(stRejectedAsNative && deadModelChipHidden && localRejected && rescanNonDestructive,
                   "0.8.27 扩展与插件分离：原生插件安装器识别 SillyTavern 清单并给出指引、未实现 modelCall 不再显示标签、本地导入拦截酒馆助手脚本、重扫扩展目录不破坏插件状态")
 
-            // 0.8.28 插件页整合：SillyTavern 扩展入口下线、原生插件更名「灯下插件」、内置插件纳入插件页
+            // 0.8.28 插件页整合 + 0.8.45 酒馆扩展分段恢复：原生插件更名「灯下插件」、内置插件纳入插件页、新增酒馆扩展分段与小手机面板
             let sectionTitles = ExtensionSettingsPane.Section.allCases.map(\.rawValue)
-            let pluginPageSectionsOK = sectionTitles == ["灯下插件", "快捷回复 / STScript"]
-                && !sectionTitles.contains(where: { $0.contains("SillyTavern") })
+            let pluginPageSectionsOK = sectionTitles == ["灯下插件", "酒馆扩展", "快捷回复 / STScript"]
             let builtinCatalogTitles = BuiltinToolsCatalog.allBuiltin(plugins: pStore.plugins).map(\.title)
-            let builtinInPluginPageOK = builtinCatalogTitles.count == 6
-                && ["侧边导演", "命运之骰", "叙事阻尼器", "剧情罗盘", "记忆簿", "成就"].allSatisfy { builtinCatalogTitles.contains($0) }
+            let builtinInPluginPageOK = builtinCatalogTitles.count == 7
+                && ["侧边导演", "命运之骰", "叙事阻尼器", "剧情罗盘", "记忆簿", "成就", "小手机"].allSatisfy { builtinCatalogTitles.contains($0) }
             let pluginPageTitleRenamedOK = ExtensionSettingsPane.Section.plugins.rawValue == "灯下插件"
                 && !builtinCatalogTitles.contains(where: { $0.contains("原生插件") })
             check(pluginPageSectionsOK && builtinInPluginPageOK && pluginPageTitleRenamedOK,
-                  "0.8.28 插件页整合：SillyTavern 扩展分段下线、原生插件更名「灯下插件」、内置插件（侧边导演 / 命运之骰 / 叙事阻尼器 / 剧情罗盘）纳入插件管理中心")
+                  "0.8.28 插件页整合：原生插件更名「灯下插件」、内置插件（侧边导演 / 命运之骰 / 叙事阻尼器 / 剧情罗盘 / 小手机）纳入管理中心，0.8.45 恢复「酒馆扩展」分段")
 
             // 改卡记忆：保存前快照 + 一键恢复
             let memBefore = isoStore.cardMemories["char-iso-test"]?.count ?? 0
@@ -4809,6 +4810,7 @@ enum SelfTest {
         FeatureSelfTests.run(check: check)
         STContextWorkbenchSelfTests.run(check: check)
         MediumSelfTests.run(check: check)
+        STCompatSelfTests.run(check: check)
 
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1

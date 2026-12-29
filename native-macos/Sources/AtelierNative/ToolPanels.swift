@@ -213,6 +213,7 @@ struct ToolPanelDetailView: View {
                 case "bookmarks": BookmarksPanel()
                 case "performance": PerformancePanel()
                 case "director": SideDirectorPanel()
+                case "phone": PhoneSimulatorPanel()
                 default:
                     if let id = store.activeToolPanel, id.hasPrefix("plugin:") {
                         PluginPanelView(pluginId: String(id.dropFirst("plugin:".count)))

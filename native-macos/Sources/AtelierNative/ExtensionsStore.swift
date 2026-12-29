@@ -25,6 +25,14 @@ extension Store {
         return list
     }
 
+    /// 在调度期间安装宿主桥回调，让酒馆扩展 JS 能同步读写变量/消息/世界书/斜杠/正则。
+    func withSTHost<T>(_ body: () -> T) -> T {
+        let previous = STExtensionRuntime.shared.hostHandler
+        STExtensionRuntime.shared.hostHandler = makeSTHostHandler()
+        defer { STExtensionRuntime.shared.hostHandler = previous }
+        return body()
+    }
+
     func applyExtensionBeforePrompt(_ result: PromptBuilder.Result, characterName: String, userName: String) -> PromptBuilder.Result {
         let scripts = extensions.filter { $0.enabled && $0.source != "sillytavern" && !$0.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         let stExts = extensions.filter { $0.enabled && $0.isSillyTavern && !$0.entryJS.isEmpty }
@@ -37,50 +45,87 @@ extension Store {
             if let err = hook.error { logs.append("\(ext.name)[beforePrompt]：\(err)") }
             else if let t = hook.text, !t.isEmpty { first = ChatTurnMessage(role: "system", content: t) }
         }
+        // 结构化注入：position=2（in-chat）按 depth 插入聊天轮次，position=0/1 追加到系统提示词。
+        var depthInjects: [(depth: Int, role: String, title: String, content: String)] = []
+        var seenInjections = Set<String>()
         if !stExts.isEmpty {
             let stChat = stChatEntries(appendAssistantText: nil, speakerName: characterName, userName: userName)
             let stChars = stCharactersPayload(characterName: characterName, userName: userName)
-            for ext in stExts {
-                var payload: [String: Any] = [
-                    "text": first.content,
-                    "chat": stChat,
-                    "characters": stChars,
-                    "characterName": characterName,
-                    "userName": userName,
-                    "characterId": 0,
-                    "chatId": currentSession?.id ?? "atelier",
-                    "maxContext": contextLength
-                ]
-                var prompts: [String] = []
-                var failed: String?
-                for ev in ["generation_started", "generate_before_combine_prompts", "chat_completion_prompt_ready"] {
-                    let r = STExtensionRuntime.shared.dispatch(ext, dataDirectory: dataDirectory, event: ev, payload: payload)
-                    if let err = r.error { failed = err; break }
-                    prompts.append(contentsOf: r.prompts)
-                    if let t = r.text, !t.isEmpty { payload["text"] = t }
-                }
-                if let failed {
-                    extensionErrors[ext.id] = failed
-                    logs.append("\(ext.name)[ST]：\(failed)")
-                    continue
-                }
-                extensionErrors.removeValue(forKey: ext.id)
-                let uniquePrompts = Array(NSOrderedSet(array: prompts)) as? [String] ?? prompts
-                let nonEmpty = uniquePrompts.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                if !nonEmpty.isEmpty {
-                    let injected = "【扩展：\(ext.name)】\n" + nonEmpty.joined(separator: "\n")
+            withSTHost {
+                for ext in stExts {
+                    var payload: [String: Any] = [
+                        "text": first.content,
+                        "chat": stChat,
+                        "characters": stChars,
+                        "characterName": characterName,
+                        "userName": userName,
+                        "characterId": 0,
+                        "chatId": currentSession?.id ?? "atelier",
+                        "maxContext": contextLength
+                    ]
+                    var prompts: [String] = []
+                    var structured: [[String: Any]] = []
+                    var failed: String?
+                    for ev in ["generation_started", "generate_before_combine_prompts", "chat_completion_prompt_ready"] {
+                        let r = STExtensionRuntime.shared.dispatch(ext, dataDirectory: dataDirectory, event: ev, payload: payload)
+                        if let err = r.error { failed = err; break }
+                        prompts.append(contentsOf: r.prompts)
+                        structured.append(contentsOf: r.injections)
+                        if let t = r.text, !t.isEmpty { payload["text"] = t }
+                    }
+                    if let failed {
+                        extensionErrors[ext.id] = failed
+                        logs.append("\(ext.name)[ST]：\(failed)")
+                        continue
+                    }
+                    extensionErrors.removeValue(forKey: ext.id)
                     let base = (payload["text"] as? String) ?? first.content
-                    first = ChatTurnMessage(role: "system", content: base + "\n\n" + injected)
-                } else if let t = payload["text"] as? String, t != first.content {
-                    first = ChatTurnMessage(role: "system", content: t)
+                    if base != first.content { first = ChatTurnMessage(role: "system", content: base) }
+                    // 结构化注入优先（保留深度/角色）；没有结构化信息的旧式 prompts 继续并入系统提示词。
+                    if structured.isEmpty {
+                        let uniquePrompts = Array(NSOrderedSet(array: prompts)) as? [String] ?? prompts
+                        let nonEmpty = uniquePrompts.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                        if !nonEmpty.isEmpty {
+                            let injected = "【扩展：\(ext.name)】\n" + nonEmpty.joined(separator: "\n")
+                            first = ChatTurnMessage(role: "system", content: first.content + "\n\n" + injected)
+                        }
+                    } else {
+                        for inj in structured {
+                            let key = (inj["key"] as? String) ?? "inject"
+                            let value = ((inj["value"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !value.isEmpty else { continue }
+                            let dedupe = "\(ext.id)|\(key)|\(value)"
+                            if seenInjections.contains(dedupe) { continue }
+                            seenInjections.insert(dedupe)
+                            let pos = (inj["position"] as? NSNumber)?.intValue ?? 0
+                            let depth = (inj["depth"] as? NSNumber)?.intValue ?? 4
+                            let roleNum = (inj["role"] as? NSNumber)?.intValue ?? 0
+                            let role = roleNum == 1 ? "user" : (roleNum == 2 ? "assistant" : "system")
+                            let title = "\(ext.name)·\(key)"
+                            if pos == 2 {
+                                depthInjects.append((depth: max(0, depth), role: role, title: title, content: value))
+                            } else {
+                                first = ChatTurnMessage(role: "system", content: first.content + "\n\n【扩展：\(title)】\n" + value)
+                            }
+                        }
+                    }
                 }
             }
         }
         extensionRuntimeNotice = logs.isEmpty ? nil : logs.joined(separator: "；")
-        guard first.content != result.messages.first?.content else { return result }
         var hookedMessages = result.messages
-        hookedMessages[0] = first
-        return PromptBuilder.Result(messages: hookedMessages, matchedLoreTitles: result.matchedLoreTitles, droppedHistoryCount: result.droppedHistoryCount, systemPromptChars: first.content.count, diagnostics: result.diagnostics)
+        let systemChanged = first.content != result.messages.first?.content
+        if systemChanged { hookedMessages[0] = first }
+        if !depthInjects.isEmpty {
+            // 深度大的先插入（更靠近历史前部）；相同深度按出现顺序追加在后。
+            for inj in depthInjects.sorted(by: { $0.depth > $1.depth }) {
+                let pos = max(1, min(hookedMessages.count, hookedMessages.count - inj.depth))
+                let msgRole = inj.role == "user" ? "user" : (inj.role == "assistant" ? "assistant" : "system")
+                hookedMessages.insert(ChatTurnMessage(role: msgRole, content: "【扩展：\(inj.title)】\n\(inj.content)"), at: pos)
+            }
+        }
+        guard systemChanged || !depthInjects.isEmpty else { return result }
+        return PromptBuilder.Result(messages: hookedMessages, matchedLoreTitles: result.matchedLoreTitles, droppedHistoryCount: result.droppedHistoryCount, systemPromptChars: max(first.content.count, result.systemPromptChars), diagnostics: result.diagnostics)
     }
 
     func applyExtensionAfterResponse(_ text: String, speakerName: String) -> String {
@@ -101,6 +146,7 @@ extension Store {
             let original = out
             let stChat = stChatEntries(appendAssistantText: out, speakerName: charName, userName: personaName)
             let stChars = stCharactersPayload(characterName: charName, userName: personaName)
+            withSTHost {
             for ext in stExts {
                 let payload: [String: Any] = [
                     "text": out,
@@ -127,6 +173,7 @@ extension Store {
                 }
                 extensionErrors.removeValue(forKey: ext.id)
                 if let updated, !updated.isEmpty { out = updated }
+            }
             }
         }
         if !logs.isEmpty { extensionRuntimeNotice = logs.joined(separator: "；") }
@@ -177,7 +224,7 @@ extension Store {
             extensions[i].enabled.toggle()
             if extensions[i].isSillyTavern {
                 if extensions[i].enabled {
-                    if let err = STExtensionRuntime.shared.reload(ext: extensions[i], dataDirectory: dataDirectory) {
+                    if let err = withSTHost({ STExtensionRuntime.shared.reload(ext: extensions[i], dataDirectory: dataDirectory) }) {
                         extensionErrors[id] = err
                         extensionRuntimeNotice = "已启用扩展「\(extensions[i].name)」，但脚本加载失败：\(err)"
                     } else {
@@ -268,12 +315,14 @@ extension Store {
         }
         let scanned = scanSillyTavernExtensionsOnDisk()
         var errors = 0
-        for ext in extensions where ext.isSillyTavern && ext.enabled && !ext.entryJS.isEmpty {
-            if let err = STExtensionRuntime.shared.reload(ext: ext, dataDirectory: dataDirectory) {
-                extensionErrors[ext.id] = err
-                errors += 1
-            } else {
-                extensionErrors.removeValue(forKey: ext.id)
+        withSTHost {
+            for ext in extensions where ext.isSillyTavern && ext.enabled && !ext.entryJS.isEmpty {
+                if let err = STExtensionRuntime.shared.reload(ext: ext, dataDirectory: dataDirectory) {
+                    extensionErrors[ext.id] = err
+                    errors += 1
+                } else {
+                    extensionErrors.removeValue(forKey: ext.id)
+                }
             }
         }
         _ = persistLibrary()

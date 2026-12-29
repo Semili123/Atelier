@@ -286,6 +286,7 @@ struct MainContentView: View {
                 if store.mainTab == .chat {
                     VStack(spacing: 0) {
                         chatPane
+                        StatusHUDView()
                         ComposerFooter()
                     }
                 } else {

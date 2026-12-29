@@ -471,6 +471,7 @@ extension Store {
 
         // STcontext 生成时同步主诊断与诊断面板，方便在「诊断」页核对实际发送内容。
         promptDiagnostics = built.diagnostics
+        lastPromptMessages = built.messages
         stContextDiagnostics = built.diagnostics
         stContextPreviewText = stContextPreviewText(for: built)
         beginGeneration(

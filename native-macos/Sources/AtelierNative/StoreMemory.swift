@@ -59,6 +59,7 @@ extension Store {
         ))
         let hooked = applyExtensionBeforePrompt(result, characterName: character.name, userName: persona?.name ?? personaName)
         promptDiagnostics = hooked.diagnostics
+        lastPromptMessages = hooked.messages
         return hooked
     }
 

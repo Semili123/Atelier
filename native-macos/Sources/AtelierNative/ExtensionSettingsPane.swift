@@ -9,6 +9,7 @@ struct ExtensionSettingsPane: View {
 
     enum Section: String, CaseIterable, Identifiable {
         case plugins = "灯下插件"
+        case stCompat = "酒馆扩展"
         case quickReply = "快捷回复 / STScript"
         var id: String { rawValue }
     }
@@ -32,6 +33,8 @@ struct ExtensionSettingsPane: View {
             case .plugins:
                 PluginManagementCards()
                 legacyExtensionsCard
+            case .stCompat:
+                STCompatCards()
             case .quickReply:
                 quickReplyCard
             }
@@ -46,7 +49,7 @@ struct ExtensionSettingsPane: View {
             get: { section },
             set: { newValue in
                 section = newValue
-                store.settingsTab = newValue == .plugins ? "plugins" : "extensions"
+                store.settingsTab = newValue == .plugins ? "plugins" : (newValue == .stCompat ? "stcompat" : "extensions")
             }
         )
     }
@@ -54,6 +57,8 @@ struct ExtensionSettingsPane: View {
     private func syncSectionFromStore() {
         if store.settingsTab == "plugins" {
             if section != .plugins { section = .plugins }
+        } else if store.settingsTab == "stcompat" {
+            if section != .stCompat { section = .stCompat }
         } else if store.settingsTab == "extensions" || store.settingsTab == "extras" {
             // 侧栏点击「插件」或深链进来时默认落在「灯下插件」主分段；
             // 已在本页快捷回复分段时不重置（快捷回复分段会把 settingsTab 记为 extensions）。
@@ -171,7 +176,7 @@ struct ExtensionSettingsPane: View {
     @ViewBuilder
     private var legacyExtensionsCard: some View {
         if !store.extensions.isEmpty {
-            SettingsCard("历史扩展（兼容入口已下线）", subtitle: "SillyTavern 扩展兼容与旧版 JSON 扩展导入已下线；这里仅保留此前安装过的扩展，可停用或删除，不再提供导入与重载。", icon: "archivebox.fill") {
+            SettingsCard("已安装的扩展（旧入口）", subtitle: "SillyTavern 扩展请切换到「酒馆扩展」分段导入与管理；这里保留旧版已安装扩展，可停用或删除。", icon: "archivebox.fill") {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(sortedExtensions) { ext in
                         legacyExtensionRow(ext)

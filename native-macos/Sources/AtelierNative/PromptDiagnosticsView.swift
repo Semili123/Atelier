@@ -2,6 +2,43 @@ import SwiftUI
 
 struct PromptDiagnosticsView: View {
     @EnvironmentObject var store: Store
+    @State private var copyNotice = ""
+    @State private var showFullPrompt = false
+
+    private var fullPromptText: String {
+        if !store.lastPromptMessages.isEmpty {
+            return store.lastPromptMessages.enumerated().map { idx, m in
+                let roleLabel: String
+                switch m.role {
+                case "system": roleLabel = "system"
+                case "user": roleLabel = "user"
+                case "assistant": roleLabel = "assistant"
+                default: roleLabel = m.role
+                }
+                return "===== [\(idx + 1)/\(store.lastPromptMessages.count)] \(roleLabel) · \(m.content.count) 字 =====\n\(m.content)"
+            }.joined(separator: "\n\n")
+        }
+        // 兜底：只有分段诊断时输出分段标题 + 字数
+        if let d = store.promptDiagnostics {
+            return d.sections.map { "## \($0.name)（\($0.chars) 字 · \($0.tokens) tok）\n\($0.detail)" }.joined(separator: "\n")
+        }
+        return ""
+    }
+
+    private var injectionSources: [PromptSectionDiag] {
+        guard let d = store.promptDiagnostics else { return [] }
+        return d.sections.filter { sec in
+            sec.id.hasPrefix("inject-") || sec.name.contains("注入") || sec.name.contains("扩展") || sec.name.contains("作者注") || sec.name.contains("世界书")
+        }
+    }
+
+    private func copyFullPrompt() {
+        let text = fullPromptText
+        guard !text.isEmpty else { copyNotice = "当前没有可复制的提示词。"; return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        copyNotice = "已复制完整提示词（\(store.lastPromptMessages.count) 条消息，\(text.count) 字）。"
+    }
 
     var body: some View {
         ScrollView {
@@ -10,9 +47,55 @@ struct PromptDiagnosticsView: View {
                     Label("本轮提示词诊断", systemImage: "stethoscope")
                         .font(.headline)
                     Spacer()
+                    Button("复制完整提示词") { copyFullPrompt() }
+                        .lmButton(.soft, size: .small)
+                        .help("把最近一次实际送入模型的所有消息（含角色标注与字数）复制到剪贴板")
                     Button("用调试 Agent 分析") { store.openDebugAgent() }
                         .lmButton(.soft, size: .small)
                     Button("刷新") { store.refreshPromptDiagnostics() }
+                }
+                if !copyNotice.isEmpty {
+                    Text(copyNotice).font(.caption).foregroundStyle(.secondary)
+                }
+                if !store.lastPromptMessages.isEmpty {
+                    SectionBlock(title: "实际送入消息（\(store.lastPromptMessages.count) 条）") {
+                        DisclosureGroup(isExpanded: $showFullPrompt) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(Array(store.lastPromptMessages.enumerated()), id: \.offset) { idx, m in
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text("#\(idx + 1)").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+                                            Text(m.role).font(.caption2.bold())
+                                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                                .background(Capsule().fill(roleColor(m.role).opacity(0.16)))
+                                                .foregroundStyle(roleColor(m.role))
+                                            Text("\(m.content.count) 字 · ≈\(TokenEstimator.estimate(m.content)) tok")
+                                                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                            Spacer(minLength: 0)
+                                            Button("复制") {
+                                                NSPasteboard.general.clearContents()
+                                                NSPasteboard.general.setString(m.content, forType: .string)
+                                                copyNotice = "已复制第 \(idx + 1) 条（\(m.role)）。"
+                                            }
+                                            .lmButton(.ghost, size: .mini)
+                                        }
+                                        Text(m.content)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(6)
+                                            .textSelection(.enabled)
+                                    }
+                                    .padding(6)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+                                }
+                            }
+                            .padding(.top, 4)
+                        } label: {
+                            Text(showFullPrompt ? "收起完整消息" : "展开查看全部送入消息（可逐条复制）")
+                                .font(.caption)
+                        }
+                    }
                 }
                 if let summary = store.promptSummary {
                     SectionBlock(title: "上一轮提示词（实际发送）") {
@@ -61,6 +144,26 @@ struct PromptDiagnosticsView: View {
                     }
                     .padding(10)
                     .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+
+                    if !injectionSources.isEmpty {
+                        SectionBlock(title: "注入来源（\(injectionSources.count)）") {
+                            ForEach(injectionSources) { sec in
+                                HStack(spacing: 6) {
+                                    Image(systemName: injectIcon(sec))
+                                        .font(.system(size: 10)).foregroundStyle(.secondary).frame(width: 14)
+                                    Text(sec.name).font(.caption.bold()).lineLimit(1)
+                                    if !sec.detail.isEmpty {
+                                        Text(sec.detail).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+                                    }
+                                    Spacer(minLength: 4)
+                                    Text("\(sec.chars) 字 · \(sec.tokens) tok")
+                                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                }
+                            }
+                            Text("包括预设注入 / 世界书 / 作者注 / 扩展与插件注入的提示词块；具体位置由分段详情中的深度与角色决定。")
+                                .font(.caption2).foregroundStyle(.tertiary)
+                        }
+                    }
 
                     SectionBlock(title: "提示词分段（\(d.sections.count)）") {
                         if d.sections.isEmpty {
@@ -119,6 +222,24 @@ struct PromptDiagnosticsView: View {
             DebugAgentSheet().environmentObject(store)
         }
     }
+}
+
+private func roleColor(_ role: String) -> Color {
+    switch role {
+    case "system": return .orange
+    case "user": return .blue
+    case "assistant": return .green
+    default: return .secondary
+    }
+}
+
+private func injectIcon(_ sec: PromptSectionDiag) -> String {
+    let n = sec.name
+    if n.contains("世界书") || n.contains("词条") { return "book.closed" }
+    if n.contains("扩展") || n.contains("插件") { return "puzzlepiece.extension" }
+    if n.contains("作者注") || n.contains("后置") || n.contains("前置") { return "text.below.photo" }
+    if n.contains("记忆") { return "brain" }
+    return "arrow.down.to.line"
 }
 
 private struct SectionBlock<Content: View>: View {

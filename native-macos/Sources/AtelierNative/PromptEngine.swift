@@ -825,7 +825,7 @@ enum PromptEngine {
         )
         func expand(_ text: String) -> String {
             guard !text.isEmpty else { return text }
-            var body = CardTemplateEngine.render(text, statData: input.mvuStatData, variables: ctx.variables)
+            var body = PromptTemplateEngine.renderWithFallback(text, statData: input.mvuStatData, variables: ctx.variables, charName: cardName, userName: input.userName.isEmpty ? "玩家" : input.userName)
             body = CardTemplateEngine.replaceMessageVariableMacros(body, statData: input.mvuStatData)
             body = MacroEngine.applyVariableDirectives(body, context: &ctx)
             body = MacroEngine.resolve(body, context: &ctx)
@@ -872,7 +872,7 @@ enum PromptEngine {
         let pool: [LoreEntry] = rawPool.map { entry in
             guard entry.content.contains("<%") else { return entry }
             var rendered = entry
-            rendered.content = CardTemplateEngine.render(entry.content, statData: input.mvuStatData, variables: ctx.variables)
+            rendered.content = PromptTemplateEngine.renderWithFallback(entry.content, statData: input.mvuStatData, variables: ctx.variables, charName: cardName, userName: input.userName.isEmpty ? "玩家" : input.userName)
             return rendered
         }
         func lowerContent(_ e: LoreEntry) -> String { e.content.lowercased() }

@@ -302,11 +302,33 @@ struct LoreSettingsPane: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
+                    Menu {
+                        Button("全部启用") { setEnabled(nil, enabled: true) }
+                        Button("全部停用") { setEnabled(nil, enabled: false) }
+                        Divider()
+                        Button("对当前筛选结果启用") { setEnabled(filteredEntries.map(\.id), enabled: true) }
+                        Button("对当前筛选结果停用") { setEnabled(filteredEntries.map(\.id), enabled: false) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checklist")
+                            Text("批量")
+                            Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.06)))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("批量启用 / 停用词条")
                     if !searchText.isEmpty || filterMode != "all" {
                         Button("清除筛选") { searchText = ""; filterMode = "all" }
                             .lmButton(.ghost, size: .mini)
                     }
                 }
+                loreStatsRow
 
                 if filteredEntries.isEmpty {
                     VStack(spacing: 7) {
@@ -371,6 +393,9 @@ struct LoreSettingsPane: View {
                             SettingsTag(text: "深度 \(entry.depth)", color: .orange)
                         }
                         if entry.probability < 100 { SettingsTag(text: "\(entry.probability)%", color: .purple) }
+                        Text("≈\(TokenEstimator.estimate(entry.content)) t")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(.tertiary)
                         if !entry.group.isEmpty { SettingsTag(text: "组 \(entry.group)", color: .teal) }
                         if entry.preventRecursion || entry.excludeRecursion { SettingsTag(text: "递归保护", color: .indigo) }
                         Spacer(minLength: 0)
@@ -556,6 +581,81 @@ struct LoreSettingsPane: View {
             notice = on ? "已将世界书绑定到当前会话。" : "已解除当前会话的世界书绑定。"
             noticeIsError = false
         }
+    }
+
+    private var loreStatsRow: some View {
+        let all = currentEntries
+        let enabled = all.filter { $0.enabled }
+        let constTokens = enabled.filter { $0.constant }.reduce(0) { $0 + TokenEstimator.estimate($1.content) }
+        let keyTokens = enabled.filter { !$0.constant }.reduce(0) { $0 + TokenEstimator.estimate($1.content) }
+        let totalTokens = constTokens + keyTokens
+        let allTokens = all.reduce(0) { $0 + TokenEstimator.estimate($1.content) }
+        let longest = all.max { TokenEstimator.estimate($0.content) < TokenEstimator.estimate($1.content) }
+        let avg = all.isEmpty ? 0 : allTokens / all.count
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                loreStatChip(title: "启用词条", value: "\(enabled.count) / \(all.count)")
+                loreStatChip(title: "常驻消耗", value: "≈\(constTokens) t", tint: .blue)
+                loreStatChip(title: "关键词上限", value: "≈\(keyTokens) t", tint: Brand.accent)
+                loreStatChip(title: "启用合计", value: "≈\(totalTokens) t", tint: .orange)
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 10) {
+                loreStatChip(title: "全部词条估算", value: "≈\(allTokens) t")
+                loreStatChip(title: "平均每条", value: "≈\(avg) t")
+                loreStatChip(title: "预算占比", value: "\(Int((store.loreBudgetRatio * 100).rounded()))% 上下文 · 单轮 ≤\(store.loreMaxEntries) 条")
+                if let l = longest, !l.title.isEmpty {
+                    loreStatChip(title: "最长词条", value: "\(l.title)（≈\(TokenEstimator.estimate(l.content)) t）", tint: .purple)
+                }
+                Spacer(minLength: 0)
+            }
+            if totalTokens > 0 {
+                GeometryReader { geo in
+                    let constFrac = CGFloat(constTokens) / CGFloat(max(1, totalTokens))
+                    HStack(spacing: 1) {
+                        RoundedRectangle(cornerRadius: 2).fill(Color.blue.opacity(0.55)).frame(width: geo.size.width * constFrac)
+                        RoundedRectangle(cornerRadius: 2).fill(Brand.accent.opacity(0.65))
+                    }
+                }
+                .frame(height: 5)
+                Text("蓝色为常驻词条、主题色为关键词词条（启用状态下的估算 Token 占比，单轮实际由预算与上限裁剪）")
+                    .font(.caption2).foregroundStyle(.tertiary)
+            }
+        }
+        .padding(9)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.03)))
+    }
+
+    private func loreStatChip(title: String, value: String, tint: Color = .secondary) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title).font(.system(size: 9.5)).foregroundStyle(.tertiary)
+            Text(value).font(.system(size: 11.5, weight: .semibold, design: .rounded)).foregroundStyle(tint == .secondary ? Color.primary : tint).lineLimit(1)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func setEnabled(_ ids: [String]?, enabled: Bool) {
+        let target = ids.map(Set.init)
+        var changed = 0
+        let updated = currentEntries.map { e -> LoreEntry in
+            guard (target == nil || target!.contains(e.id)), e.enabled != enabled else { return e }
+            changed += 1
+            return LoreEntry(
+                id: e.id, title: e.title, keys: e.keys, content: e.content,
+                enabled: enabled, constant: e.constant,
+                secondaryKeys: e.secondaryKeys, selectiveLogic: e.selectiveLogic,
+                position: e.position, depth: e.depth, role: e.role,
+                order: e.order, probability: e.probability,
+                group: e.group, groupWeight: e.groupWeight,
+                sticky: e.sticky, cooldown: e.cooldown, delay: e.delay,
+                caseSensitive: e.caseSensitive, wholeWord: e.wholeWord,
+                excludeRecursion: e.excludeRecursion, preventRecursion: e.preventRecursion,
+                triggers: e.triggers, vectorized: e.vectorized
+            )
+        }
+        guard changed > 0 else { notice = "没有需要变更的词条。"; noticeIsError = false; return }
+        setEntries(updated)
+        notice = "已\(enabled ? "启用" : "停用") \(changed) 条词条。"; noticeIsError = false
     }
 
     private func deleteEntry(_ e: LoreEntry) {

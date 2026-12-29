@@ -234,6 +234,8 @@ enum STExtensionInstaller {
 struct STExtensionDispatchResult {
     var text: String?
     var prompts: [String] = []
+    /// 结构化的 setExtensionPrompt 注入：key / value / position / depth / role / scan
+    var injections: [[String: Any]] = []
     var logs: [String] = []
     var error: String?
 }
@@ -286,6 +288,11 @@ final class STExtensionInstance {
             let eventsLiteral = jsLiteral(eventsJSON)
             _ = js.evaluateScript("__stSetEvents(\(eventsLiteral));")
         }
+        // 宿主桥：JS 端 `__atelierHost(op, argsJSON)` 同步调用 Swift，用于 TavernHelper / 变量 / 消息 / 世界书 / 斜杠 / 正则。
+        let hostBlock: @convention(block) (String, String) -> String = { op, args in
+            STExtensionRuntime.shared.hostHandler?(op, args) ?? "{}"
+        }
+        js.setObject(unsafeBitCast(hostBlock, to: AnyObject.self), forKeyedSubscript: "__stNativeHost" as NSString)
         return js
     }
 
@@ -355,6 +362,7 @@ final class STExtensionInstance {
         var out = STExtensionDispatchResult()
         out.text = obj["text"] as? String
         out.prompts = (obj["prompts"] as? [String]) ?? []
+        out.injections = (obj["injections"] as? [[String: Any]]) ?? []
         out.logs = (obj["logs"] as? [String]) ?? []
         return out
     }
@@ -363,6 +371,8 @@ final class STExtensionInstance {
 final class STExtensionRuntime {
     static let shared = STExtensionRuntime()
     private var instances: [String: STExtensionInstance] = [:]
+    /// 由 Store 在调度前后设置，供 JS 同步调用宿主能力（变量、消息、世界书、斜杠、正则）。
+    var hostHandler: ((String, String) -> String)?
 
     func instance(for ext: ExtensionInfo, dataDirectory: URL) -> STExtensionInstance {
         if let existing = instances[ext.id] { return existing }
@@ -633,6 +643,7 @@ enum STExtensionJSRuntime {
       global.__stEnvReady = true;
       const logs = [];
       const listeners = {};
+      const helperEmitter = {};
       const injected = {};
       const extensionSettings = {};
       const settings = { power_user: {}, world_info: {}, extension_settings: extensionSettings, user_avatar: 'user' };
@@ -870,6 +881,131 @@ enum STExtensionJSRuntime {
           return JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) });
         }
       };
+      // ---- Atelier 宿主桥 + 酒馆助手（TavernHelper）兼容 API ----
+      function stHost(op, args) {
+        try {
+          if (typeof __stNativeHost !== 'function') return null;
+          const raw = __stNativeHost(String(op), JSON.stringify(args == null ? {} : args));
+          if (typeof raw !== 'string' || !raw) return null;
+          return JSON.parse(raw);
+        } catch (e) { logs.push('host ' + op + ': ' + String(e)); return null; }
+      }
+      function helperOn(event, fn) {
+        if (typeof fn === 'function') { (helperEmitter[event] = helperEmitter[event] || []).push(fn); }
+        return { stop: function() { helperOff(event, fn); } };
+      }
+      function helperOnce(event, fn) {
+        const wrapped = function() { helperOff(event, wrapped); return fn.apply(null, arguments); };
+        return helperOn(event, wrapped);
+      }
+      function helperOff(event, fn) {
+        if (!helperEmitter[event]) return;
+        helperEmitter[event] = helperEmitter[event].filter(function(h) { return h !== fn; });
+      }
+      function helperEmit(event) {
+        const args = Array.prototype.slice.call(arguments, 1);
+        (helperEmitter[event] || []).slice().forEach(function(fn) {
+          try {
+            const ret = fn.apply(null, args);
+            if (ret && typeof ret.then === 'function') ret.catch(function(e) { logs.push(String(e)); });
+          } catch (e) { logs.push(String(e && e.message ? e.message : e)); }
+        });
+      }
+      const TavernHelper = {
+        getVariables: function(option) {
+          const r = stHost('vars.get', {});
+          return (r && r.variables) || {};
+        },
+        replaceVariables: function(vars) {
+          const r = stHost('vars.set', { variables: vars || {} });
+          return !!(r && r.ok !== false);
+        },
+        updateVariablesWith: function(updater) {
+          const cur = TavernHelper.getVariables();
+          let next = cur;
+          try { next = typeof updater === 'function' ? updater(cur) : cur; } catch (e) { logs.push(String(e)); }
+          if (next && typeof next === 'object') TavernHelper.replaceVariables(next);
+          return next;
+        },
+        getChatMessages: function(range) {
+          const r = stHost('chat.getMessages', {});
+          let list = (r && r.messages) || [];
+          if (typeof range === 'number') { list = list.slice(-Math.max(0, range)); }
+          else if (typeof range === 'string' && /^\d+-\d+$/.test(range)) {
+            const parts = range.split('-').map(function(x) { return parseInt(x, 10); });
+            list = list.filter(function(m) { return m.message_id >= parts[0] && m.message_id <= parts[1]; });
+          }
+          return list;
+        },
+        setChatMessages: function(msgs) { return stHost('chat.setMessages', { messages: msgs || [] }); },
+        createChatMessages: function(msgs) { return stHost('chat.createMessages', { messages: msgs || [] }); },
+        deleteChatMessages: function(ids) { return stHost('chat.deleteMessages', { ids: ids || [] }); },
+        getWorldbook: function(name) {
+          const r = stHost('worldbook.get', { name: name == null ? '' : String(name) });
+          let list = (r && r.entries) || [];
+          if (name && typeof name === 'string') list = list.filter(function(e) { return e.book === name; });
+          return list;
+        },
+        replaceWorldbook: function(entries) { return stHost('worldbook.replace', { entries: entries || [] }); },
+        getLorebookEntries: function(name) { return TavernHelper.getWorldbook(name); },
+        replaceLorebookEntries: function(entries) { return stHost('worldbook.replace', { entries: entries || [] }); },
+        triggerSlash: function(cmd) {
+          const r = stHost('slash.run', { command: String(cmd == null ? '' : cmd) });
+          if (!r) return '';
+          if (r.error) logs.push('slash: ' + r.error);
+          return r.output || r.error || '';
+        },
+        formatAsTavernRegexedString: function(text, placement, options) {
+          const r = stHost('regex.format', {
+            text: String(text == null ? '' : text),
+            placement: placement == null ? 2 : placement,
+            depth: (options && options.depth) || 0,
+            isMarkdown: (options && options.isMarkdown) !== false
+          });
+          return (r && r.text !== undefined) ? r.text : String(text == null ? '' : text);
+        },
+        substitudeMacros: function(text) {
+          const r = stHost('macros.resolve', { text: String(text == null ? '' : text) });
+          return (r && r.text !== undefined) ? r.text : String(text == null ? '' : text);
+        },
+        getCharData: function() {
+          const r = stHost('char.data', {});
+          return (r && r.char) || {};
+        },
+        getCurrentCharName: function() { return contextObj.characterName || contextObj.name2; },
+        getUserName: function() { return contextObj.userName || contextObj.name1; },
+        getCharacterNames: function() {
+          return (contextObj.characters || []).map(function(c) { return c && c.name; }).filter(Boolean);
+        },
+        eventOn: helperOn, eventOnce: helperOnce, eventOff: helperOff,
+        eventRemoveListener: helperOff, eventEmit: helperEmit,
+        getVariablesLegacy: function() { return TavernHelper.getVariables(); },
+        getButtonEvent: function() { return {}; }
+      };
+      TavernHelper.substituteMacros = TavernHelper.substitudeMacros;
+      global.TavernHelper = TavernHelper;
+      global.getVariables = TavernHelper.getVariables;
+      global.replaceVariables = TavernHelper.replaceVariables;
+      global.updateVariablesWith = TavernHelper.updateVariablesWith;
+      global.getChatMessages = TavernHelper.getChatMessages;
+      global.setChatMessages = TavernHelper.setChatMessages;
+      global.createChatMessages = TavernHelper.createChatMessages;
+      global.deleteChatMessages = TavernHelper.deleteChatMessages;
+      global.getWorldbook = TavernHelper.getWorldbook;
+      global.triggerSlash = TavernHelper.triggerSlash;
+      global.formatAsTavernRegexedString = TavernHelper.formatAsTavernRegexedString;
+      global.substitudeMacros = TavernHelper.substitudeMacros;
+      global.substituteMacros = TavernHelper.substitudeMacros;
+      global.getCharData = TavernHelper.getCharData;
+      global.getCurrentCharName = TavernHelper.getCurrentCharName;
+      global.getUserName = TavernHelper.getUserName;
+      global.getCharacterNames = TavernHelper.getCharacterNames;
+      global.eventOn = helperOn;
+      global.eventOnce = helperOnce;
+      global.eventOff = helperOff;
+      global.eventEmit = helperEmit;
+      global.__stHost = stHost;
+
       global.__stDispatch = function(event, payloadJSON) {
         const payload = JSON.parse(payloadJSON || '{}');
         if (payload.chat) contextObj.chat = payload.chat;
@@ -881,6 +1017,7 @@ enum STExtensionJSRuntime {
         if (payload.chatId) contextObj.chatId = payload.chatId;
         if (event === 'generation_started' || event === 'generate_before_combine_prompts') {
           for (const k in injected) delete injected[k];
+          for (const k in contextObj.extension_prompts) delete contextObj.extension_prompts[k];
         }
         let resultText = payload.text;
         let args = Array.isArray(payload.args) ? payload.args : [];
@@ -902,13 +1039,28 @@ enum STExtensionJSRuntime {
             if (ret && typeof ret.then === 'function') ret.catch(function(e) { logs.push(String(e)); });
           } catch (e) { logs.push(String(e && e.message ? e.message : e)); }
         });
+        if (helperEmitter[event]) helperEmit(event, args);
         if ((event === 'message_received' || event === 'message_sent' || event === 'generation_ended') && Array.isArray(contextObj.chat) && contextObj.chat.length) {
           const last = contextObj.chat[contextObj.chat.length - 1];
           if (last && typeof last.mes === 'string' && last.mes !== payload.originalLastMessage) resultText = last.mes;
         }
+        const injectionList = [];
+        Object.keys(contextObj.extension_prompts || {}).forEach(function(k) {
+          const ep = contextObj.extension_prompts[k];
+          if (ep && ep.value !== undefined && ep.value !== null && String(ep.value).trim()) {
+            injectionList.push({
+              key: k, value: String(ep.value),
+              position: ep.position == null ? 0 : ep.position,
+              depth: ep.depth == null ? 4 : ep.depth,
+              role: ep.role == null ? 0 : ep.role,
+              scan: ep.scan !== false
+            });
+          }
+        });
         return JSON.stringify({
           text: resultText === undefined ? null : resultText,
           prompts: Object.keys(injected).map(function(k) { return injected[k]; }),
+          injections: injectionList,
           logs: logs.slice(-10)
         });
       };
@@ -927,7 +1079,7 @@ extension Store {
     func importSillyTavernExtension(from url: URL) -> Bool {
         do {
             let info = try STExtensionInstaller.install(from: url, dataDirectory: dataDirectory)
-            let err = STExtensionRuntime.shared.reload(ext: info, dataDirectory: dataDirectory)
+            let err = withSTHost { STExtensionRuntime.shared.reload(ext: info, dataDirectory: dataDirectory) }
             if let idx = extensions.firstIndex(where: { $0.id == info.id }) { extensions[idx] = info } else { extensions.append(info) }
             if let err {
                 extensionErrors[info.id] = err
@@ -954,7 +1106,7 @@ extension Store {
     func reloadExtensionRuntime(_ id: String) {
         guard let ext = extensions.first(where: { $0.id == id }) else { return }
         if ext.isSillyTavern {
-            if let err = STExtensionRuntime.shared.reload(ext: ext, dataDirectory: dataDirectory) {
+            if let err = withSTHost({ STExtensionRuntime.shared.reload(ext: ext, dataDirectory: dataDirectory) }) {
                 extensionErrors[id] = err
                 extensionRuntimeNotice = "扩展「\(ext.name)」脚本加载失败：\(err)"
             } else {
