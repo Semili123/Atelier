@@ -240,6 +240,43 @@ enum RegexTextEngine {
         var text: String
         var applied: [AppliedRecord]
         var warnings: [String]
+        /// 未执行的规则按原因计数，键与 dsh-tavern 预览跳过原因一致：
+        /// disabled / placement / layer / edit / depth / empty / identity
+        var skipped: [String: Int] = [:]
+    }
+
+    /// 规则被过滤时返回首个命中的跳过原因；空 pattern 单独由调用方计入 empty。
+    static func skipReason(_ rule: TextRule, placement: Int, depth: Int, isMarkdown: Bool, isEdit: Bool) -> String {
+        if !rule.enabled { return "disabled" }
+        if !effectivePlacements(rule).contains(placement) { return "placement" }
+        if isMarkdown && !rule.runOnDisplay { return "layer" }
+        if !isMarkdown && !rule.runOnPrompt { return "layer" }
+        if isEdit && !rule.runOnEdit { return "edit" }
+        if let minD = rule.minDepth, depth < minD { return "depth" }
+        if let maxD = rule.maxDepth, depth > maxD { return "depth" }
+        return ""
+    }
+
+    static func usesIdentityToken(_ rule: TextRule) -> Bool {
+        let tokens = ["{{char}}", "{{user}}", "<char>", "<user>"]
+        for t in tokens {
+            if rule.pattern.range(of: t, options: .caseInsensitive) != nil { return true }
+            if rule.replacement.range(of: t, options: .caseInsensitive) != nil { return true }
+        }
+        return false
+    }
+
+    /// 把跳过原因计数格式化为“禁用×1、挂载点不符×2”这类中文摘要。
+    static func describeSkipped(_ skipped: [String: Int]) -> String {
+        let labels: [(String, String)] = [
+            ("disabled", "禁用"), ("placement", "挂载点不符"), ("layer", "投影不符"),
+            ("edit", "编辑不运行"), ("depth", "深度不符"), ("empty", "空表达式"), ("identity", "身份缺失")
+        ]
+        var parts: [String] = []
+        for (key, label) in labels {
+            if let n = skipped[key], n > 0 { parts.append("\(label)×\(n)") }
+        }
+        return parts.joined(separator: "、")
     }
 
     static func effectivePlacements(_ rule: TextRule) -> [Int] {
@@ -406,24 +443,32 @@ enum RegexTextEngine {
         isMarkdown: Bool,
         isEdit: Bool = false,
         identity: RegexIdentity = RegexIdentity(charName: "", userName: ""),
-        ignorePlacement: Bool = false
+        ignorePlacement: Bool = false,
+        skipOnMissingIdentity: Bool = false
     ) -> Result {
         guard !text.isEmpty, !rules.isEmpty else { return Result(text: text, applied: [], warnings: []) }
         var out = text
         var applied: [AppliedRecord] = []
         var warnings: [String] = []
+        var skipped: [String: Int] = [:]
+        func bump(_ key: String) { skipped[key, default: 0] += 1 }
         for rule in rules {
             if ignorePlacement {
-                guard rule.enabled else { continue }
-                if isMarkdown && !rule.runOnDisplay { continue }
-                if !isMarkdown && !rule.runOnPrompt { continue }
-                if isEdit && !rule.runOnEdit { continue }
-                if let minD = rule.minDepth, depth < minD { continue }
-                if let maxD = rule.maxDepth, depth > maxD { continue }
-            } else if !shouldRun(rule, placement: placement, depth: depth, isMarkdown: isMarkdown, isEdit: isEdit) {
-                continue
+                // 旧入口不检查 placement，但仍按同一顺序统计其余跳过原因。
+                if !rule.enabled { bump("disabled"); continue }
+                if isMarkdown && !rule.runOnDisplay { bump("layer"); continue }
+                if !isMarkdown && !rule.runOnPrompt { bump("layer"); continue }
+                if isEdit && !rule.runOnEdit { bump("edit"); continue }
+                if let minD = rule.minDepth, depth < minD { bump("depth"); continue }
+                if let maxD = rule.maxDepth, depth > maxD { bump("depth"); continue }
+            } else {
+                let reason = skipReason(rule, placement: placement, depth: depth, isMarkdown: isMarkdown, isEdit: isEdit)
+                if !reason.isEmpty { bump(reason); continue }
             }
-            guard !rule.pattern.isEmpty else { continue }
+            guard !rule.pattern.isEmpty else { bump("empty"); continue }
+            if skipOnMissingIdentity && usesIdentityToken(rule) && identity.charName.isEmpty && identity.userName.isEmpty {
+                bump("identity"); continue
+            }
             do {
                 let (next, count) = try runRule(out, rule: rule, identity: identity)
                 if count > 0 {
@@ -434,7 +479,7 @@ enum RegexTextEngine {
                 warnings.append((rule.name.isEmpty ? rule.id : rule.name) + "：" + error.localizedDescription)
             }
         }
-        return Result(text: out, applied: applied, warnings: warnings)
+        return Result(text: out, applied: applied, warnings: warnings, skipped: skipped)
     }
 
     static func apply(
@@ -541,5 +586,46 @@ extension Store {
         let presetCount = presets.first(where: { $0.id == presetId })?.regexScripts.count ?? 0
         let cardCount = characters.first(where: { $0.id == session?.characterId })?.regexScripts.count ?? 0
         return "全局 \(textRules.count) 条 · 预设 \(presetCount) 条 · 卡片 \(cardCount) 条"
+    }
+}
+
+// MARK: - 全局正则修订与冲突检测（v0.8.33）
+
+extension Store {
+    /// 当前全局正则规则集的稳定修订号（规则顺序或任一字段变化都会改变修订号）。
+    func regexRevision() -> String {
+        var snapshot = ""
+        for r in textRules {
+            var parts: [String] = []
+            parts.append(r.id); parts.append(r.name); parts.append(r.pattern); parts.append(r.flags); parts.append(r.replacement)
+            parts.append(r.enabled ? "1" : "0"); parts.append(r.scope)
+            parts.append(r.runOnPrompt ? "1" : "0"); parts.append(r.runOnDisplay ? "1" : "0")
+            parts.append(r.minDepth.map(String.init) ?? "-"); parts.append(r.maxDepth.map(String.init) ?? "-")
+            parts.append(r.placements.map(String.init).joined(separator: ","))
+            parts.append(r.trimStrings.joined(separator: "\u{1F}"))
+            parts.append(String(r.substituteRegex)); parts.append(r.runOnEdit ? "1" : "0")
+            snapshot += parts.joined(separator: "\u{1E}") + "\u{1D}"
+        }
+        var hash: UInt64 = 1469598103934665603
+        for b in snapshot.utf8 {
+            hash ^= UInt64(b)
+            hash = hash &* 1099511628211
+        }
+        return String(format: "%016llx", hash)
+    }
+
+    /// 带修订校验的全局正则写入：expectedRevision 与当前修订不一致时拒绝写入并返回 false。
+    @discardableResult
+    func applyGlobalRegexEdits(expectedRevision: String, _ body: (inout [TextRule]) -> Void) -> Bool {
+        guard expectedRevision == regexRevision() else { return false }
+        body(&textRules)
+        _ = persistLibrary()
+        return true
+    }
+
+    /// 带修订校验的全局正则导入；冲突时不改动现有规则。
+    @discardableResult
+    func importGlobalRegexRules(_ rules: [TextRule], expectedRevision: String) -> Bool {
+        applyGlobalRegexEdits(expectedRevision: expectedRevision) { $0.append(contentsOf: rules) }
     }
 }

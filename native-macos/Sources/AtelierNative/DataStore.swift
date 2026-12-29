@@ -4191,6 +4191,39 @@ enum SelfTest {
         check(skillGuide.contains("references/*.md") && skillGuide.contains("[skill-ref:") && skillGuide.contains("按会话逐项关闭") && !skillGuide.contains("没有参考文件") && !skillGuide.contains("灯下不支持参考文件") && !skillGuide.contains("只有「名称 + 正文」") && writingGuide.contains("自动注入主对话") && writingGuide.contains("references/xxx.md") && !writingGuide.contains("不会在主对话生成时自动加载") && !writingGuide.contains("只需「名称 + 正文」") && mvuGuide.contains("[mvu_update]") && mvuGuide.contains("$meta.limits") && regexGuide.contains("三层规则") && regexGuide.contains("试跑预览"),
               "0.8.32 内置指南文案与当前 Skill/MVU/正则能力一致（参考文件、写作 Skill 自动注入、[skill-ref]、$meta 规则、三层正则）")
 
+        // 0.8.33 正则修订冲突与预览跳过原因
+        func mkRegexRule(id: String, pattern: String, placements: [Int], enabled: Bool = true, runOnPrompt: Bool = true, runOnEdit: Bool = true, minDepth: Int? = nil) -> TextRule {
+            TextRule(id: id, name: id, pattern: pattern, flags: "g", replacement: "X", enabled: enabled, scope: "both", runOnPrompt: runOnPrompt, runOnDisplay: true, minDepth: minDepth, maxDepth: nil, placements: placements, trimStrings: [], substituteRegex: 0, runOnEdit: runOnEdit)
+        }
+        let skipRules: [TextRule] = [
+            mkRegexRule(id: "r-disabled", pattern: "a", placements: [2], enabled: false),
+            mkRegexRule(id: "r-placement", pattern: "a", placements: [1]),
+            mkRegexRule(id: "r-layer", pattern: "a", placements: [2], runOnPrompt: false),
+            mkRegexRule(id: "r-edit", pattern: "a", placements: [2], runOnEdit: false),
+            mkRegexRule(id: "r-depth", pattern: "a", placements: [2], minDepth: 5),
+            mkRegexRule(id: "r-empty", pattern: "", placements: [2]),
+            mkRegexRule(id: "r-identity", pattern: "{{char}}", placements: [2]),
+            TextRule(id: "r-good", name: "r-good", pattern: "秘密", flags: "g", replacement: "公开", enabled: true, scope: "both", runOnPrompt: true, runOnDisplay: true, minDepth: nil, maxDepth: nil, placements: [2], trimStrings: [], substituteRegex: 0, runOnEdit: true)
+        ]
+        let skipRes = RegexTextEngine.applyDetailed("秘密计划", rules: skipRules, placement: 2, depth: 0, isMarkdown: false, isEdit: true, identity: RegexIdentity(charName: "", userName: ""), skipOnMissingIdentity: true)
+        let skipSummary = RegexTextEngine.describeSkipped(skipRes.skipped)
+        check(skipRes.text == "公开计划" && skipRes.applied.count == 1
+              && skipRes.skipped["disabled"] == 1 && skipRes.skipped["placement"] == 1 && skipRes.skipped["layer"] == 1
+              && skipRes.skipped["edit"] == 1 && skipRes.skipped["depth"] == 1 && skipRes.skipped["empty"] == 1 && skipRes.skipped["identity"] == 1
+              && skipSummary.contains("禁用×1") && skipSummary.contains("身份缺失×1"),
+              "0.8.33 正则预览跳过原因按 disabled/placement/layer/edit/depth/empty/identity 逐类统计且不误伤命中规则")
+        let revBefore = isoStore.regexRevision()
+        let countBefore = isoStore.textRules.count
+        let staleWrote = isoStore.applyGlobalRegexEdits(expectedRevision: "stale-revision") { $0.append(mkRegexRule(id: "r-stale", pattern: "z", placements: [2])) }
+        check(!staleWrote && isoStore.regexRevision() == revBefore && isoStore.textRules.count == countBefore,
+              "0.8.33 正则 revision 冲突时拒绝写入，规则数量与修订号都不变")
+        let freshWrote = isoStore.applyGlobalRegexEdits(expectedRevision: revBefore) { $0.append(mkRegexRule(id: "r-fresh", pattern: "z", placements: [2])) }
+        let revAfter = isoStore.regexRevision()
+        let secondStale = isoStore.applyGlobalRegexEdits(expectedRevision: revBefore) { $0.removeAll() }
+        check(freshWrote && revAfter != revBefore && isoStore.textRules.count == countBefore + 1 && !secondStale && isoStore.textRules.count == countBefore + 1,
+              "0.8.33 正则 revision 匹配时写入成功并推进修订号，旧修订随后写入被拒绝")
+        isoStore.applyGlobalRegexEdits(expectedRevision: revAfter) { $0.removeAll { $0.id == "r-fresh" } }
+
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1
     }

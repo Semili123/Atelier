@@ -22,6 +22,7 @@ struct RegexSettingsPane: View {
     @State private var ruleTrim = ""
     @State private var ruleSubstitute = 0
     @State private var regexNotice: String = ""
+    @State private var regexRevision: String = ""
     @State private var previewText = "{{char}} 说：<tag>秘密计划</tag>"
     @State private var previewPlacement = 2
     @State private var previewIsDisplay = false
@@ -44,6 +45,7 @@ struct RegexSettingsPane: View {
             layerCard
             previewCard
         }
+        .onAppear { regexRevision = store.regexRevision() }
         .onDisappear { _ = store.persistLibrary() }
     }
 
@@ -88,7 +90,7 @@ struct RegexSettingsPane: View {
                 Text(rule.name.isEmpty ? "未命名规则" : rule.name)
                     .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
-                Button("删除", role: .destructive) { store.deleteTextRule(rule.id) }
+                Button("删除", role: .destructive) { deleteRule(rule.id) }
                     .lmButton(.ghost, size: .mini)
             }
             if !rule.pattern.isEmpty {
@@ -165,24 +167,44 @@ struct RegexSettingsPane: View {
         if rulePlacementReasoning { placements.append(6) }
         let scope = RegexRuleCodec.scope(fromPlacements: placements)
         let trims = ruleTrim.split(whereSeparator: { $0 == "," || $0 == "，" }).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        store.addTextRule(
+        let newRule = TextRule(
+            id: "rule-\(UUID().uuidString.lowercased())",
             name: ruleName.isEmpty ? "正则规则" : ruleName,
             pattern: rulePattern,
             flags: ruleFlags,
             replacement: ruleReplacement,
+            enabled: true,
             scope: scope,
             runOnPrompt: ruleRunPrompt,
             runOnDisplay: ruleRunDisplay,
-            placements: placements,
             minDepth: Int(ruleMinDepth.trimmingCharacters(in: .whitespaces)),
             maxDepth: Int(ruleMaxDepth.trimmingCharacters(in: .whitespaces)),
+            placements: placements,
             trimStrings: trims,
             substituteRegex: ruleSubstitute,
             runOnEdit: ruleRunOnEdit
         )
+        let ok = store.applyGlobalRegexEdits(expectedRevision: regexRevision) { $0.append(newRule) }
+        if !ok {
+            regexNotice = "保存失败：全局正则已被其他窗口或导入操作修改，已取消本次添加，请关闭并重新打开面板后再试。"
+            return
+        }
+        regexRevision = store.regexRevision()
         regexNotice = "已添加全局规则「\(ruleName.isEmpty ? "正则规则" : ruleName)」并保存。"
         ruleName = ""; rulePattern = ""; ruleReplacement = ""
         ruleMinDepth = ""; ruleMaxDepth = ""; ruleTrim = ""
+    }
+
+    private func deleteRule(_ id: String) {
+        let ok = store.applyGlobalRegexEdits(expectedRevision: regexRevision) { rules in
+            rules.removeAll { $0.id == id }
+        }
+        if !ok {
+            regexNotice = "删除失败：全局正则已被其他窗口或导入操作修改，已取消本次删除，请关闭并重新打开面板后再试。"
+            return
+        }
+        regexRevision = store.regexRevision()
+        regexNotice = "已删除一条全局正则规则。"
     }
 
     // MARK: 预设 / 卡片层
@@ -310,13 +332,16 @@ struct RegexSettingsPane: View {
             placement: previewPlacement,
             depth: 0,
             isMarkdown: previewIsDisplay,
-            identity: RegexIdentity(charName: charName, userName: userName)
+            identity: RegexIdentity(charName: charName, userName: userName),
+            skipOnMissingIdentity: true
         )
         previewOutput = result.text
         var parts: [String] = []
         if result.applied.isEmpty { parts.append("没有规则命中") }
         else { parts.append("命中：" + result.applied.map { "\($0.name)×\($0.count)" }.joined(separator: "、")) }
         if !result.warnings.isEmpty { parts.append("警告：" + result.warnings.joined(separator: "；")) }
+        let skippedText = RegexTextEngine.describeSkipped(result.skipped)
+        if !skippedText.isEmpty { parts.append("跳过：" + skippedText) }
         previewSummary = parts.joined(separator: " · ")
     }
 
@@ -329,8 +354,11 @@ struct RegexSettingsPane: View {
         guard panel.runModal() == .OK, let url = panel.url, let data = try? Data(contentsOf: url) else { return }
         let rules = RegexTextEngine.importSTRegexJSON(data)
         guard !rules.isEmpty else { regexNotice = "没有从文件中解析到有效正则脚本。"; return }
-        store.textRules.append(contentsOf: rules)
-        _ = store.persistLibrary()
+        guard store.importGlobalRegexRules(rules, expectedRevision: regexRevision) else {
+            regexNotice = "导入失败：全局正则已在导入前被其他窗口修改（revision 冲突），现有规则未改动，请关闭并重新打开面板后再试。"
+            return
+        }
+        regexRevision = store.regexRevision()
         regexNotice = "已导入 \(rules.count) 条全局正则规则（placement / 深度 / trimStrings / substituteRegex 等字段完整保留）。"
     }
 
