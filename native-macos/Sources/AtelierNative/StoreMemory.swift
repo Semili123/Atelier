@@ -46,7 +46,7 @@ extension Store {
             loreBudgetRatio: loreBudgetRatio,
             loreMaxEntries: loreMaxEntries,
             generationType: generationType,
-            mvuSnapshot: MvuEngine.buildContextPrompt(statData: session?.mvuStatData ?? [:]),
+            mvuSnapshot: MvuEngine.buildContextPrompt(statData: session?.mvuStatData ?? [:], external: character.parsedDshTavernExtension()),
             mvuStatData: session?.mvuStatData ?? [:],
             worldEmbeddings: embCtx.world,
             ragEmbeddings: embCtx.rag,

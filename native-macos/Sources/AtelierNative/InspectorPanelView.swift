@@ -332,7 +332,8 @@ struct StatusContextForm: View {
             }
 
             let rawMvuReceipts = store.currentSession?.mvuReceipts ?? []
-            let mvuVM = MvuEngine.buildStatusViewModel(statData: MvuRules.maskForDisplay(effectiveMvu), receipts: MvuRules.maskReceipts(rawMvuReceipts, statData: effectiveMvu))
+            let mvuDshExt = store.currentCharacter?.parsedDshTavernExtension()
+            let mvuVM = MvuEngine.buildStatusViewModel(statData: MvuRules.maskForDisplay(effectiveMvu, external: mvuDshExt), receipts: MvuRules.maskReceipts(rawMvuReceipts, statData: effectiveMvu, external: mvuDshExt))
             let mvuCardDetected = store.cardUsesMvu(store.currentCharacter)
             Section {
                 if effectiveMvu.isEmpty {

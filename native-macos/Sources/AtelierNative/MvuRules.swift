@@ -33,12 +33,26 @@ struct MvuClassificationRule: Equatable {
     var hint: String?
 }
 
+struct MvuRevealCondition: Equatable {
+    var path: String
+    var equals: MvuValue?
+    var atLeast: Double?
+    var atMost: Double?
+}
+
+/// revealWhen：非空条件对象/数组（全部成立即揭示）；字符串保留为预留语法，永不揭示。
+struct MvuRevealWhen: Equatable {
+    var reservedString: Bool
+    var conditions: [MvuRevealCondition]
+}
+
 struct MvuVisibilityRule: Equatable {
     var mode: String // masked / trend / tiered / unlisted
     var trend: Bool
     var placeholder: String
     var largeDelta: Double
     var tiers: [MvuTier]
+    var revealWhen: MvuRevealWhen? = nil
 }
 
 struct MvuTier: Equatable {
@@ -155,7 +169,7 @@ enum MvuRules {
     }
 
     /// 从当前变量树（含 $meta.classification）解析分类规则表；路径为去掉 stat_data 的相对路径。
-    static func classification(from statData: [String: Any]) -> [String: MvuClassificationRule] {
+    static func classification(from statData: [String: Any], external: [String: Any]? = nil) -> [String: MvuClassificationRule] {
         var out: [String: MvuClassificationRule] = [:]
         func walk(_ node: [String: Any], _ prefix: [String]) {
             if let meta = node["$meta"] as? [String: Any], let raw = meta["classification"] as? [String: Any] {
@@ -175,6 +189,43 @@ enum MvuRules {
             }
         }
         walk(statData, [])
+        // 外部扩展 extensions.dsh_tavern.mvuClassification 优先于内联 $meta.classification（同路径覆盖）。
+        for (key, rule) in externalClassification(from: external) { out[key] = rule }
+        return out
+    }
+
+    /// 解析角色卡外部扩展 mvuClassification：支持「路径 → 规则」映射与 {llmOnly, coManaged, deltaOnly, codeOnly} 双列表形式。
+    static func externalClassification(from dsh: [String: Any]?) -> [String: MvuClassificationRule] {
+        guard let raw = dsh?["mvuClassification"] as? [String: Any], !raw.isEmpty else { return [:] }
+        var out: [String: MvuClassificationRule] = [:]
+        func put(_ key: String, _ rule: MvuClassificationRule) {
+            let segs = pointerSegments(key)
+            guard !segs.isEmpty, !segs.contains("$meta") else { return }
+            out[pointerString(segs)] = rule
+        }
+        let listKeys: Set<String> = ["llmOnly", "coManaged", "deltaOnly", "codeOnly"]
+        let hasList = listKeys.contains { raw[$0] is [Any] }
+        if hasList && raw.keys.allSatisfy({ listKeys.contains($0) }) {
+            for item in (raw["llmOnly"] as? [Any]) ?? [] {
+                if let k = item as? String { put(k, MvuClassificationRule(llm: true, code: false, deltaOnly: false, mode: nil, hint: nil)) }
+            }
+            for item in (raw["coManaged"] as? [Any]) ?? [] {
+                if let k = item as? String { put(k, MvuClassificationRule(llm: true, code: true, deltaOnly: false, mode: nil, hint: nil)) }
+            }
+            for item in (raw["deltaOnly"] as? [Any]) ?? [] {
+                if let k = item as? String { put(k, MvuClassificationRule(llm: true, code: true, deltaOnly: true, mode: "additive", hint: nil)) }
+            }
+            for item in (raw["codeOnly"] as? [Any]) ?? [] {
+                if let k = item as? String { put(k, MvuClassificationRule(llm: false, code: true, deltaOnly: false, mode: nil, hint: nil)) }
+            }
+            return out
+        }
+        for (key, value) in raw {
+            if value is NSNull { continue }
+            if let b = value as? Bool, b == false { continue }
+            guard let rule = parseClassificationRule(value) else { continue }
+            put(key, rule)
+        }
         return out
     }
 
@@ -219,8 +270,8 @@ enum MvuRules {
     }
 
     /// 清洗 LLM 提交的补丁：丢弃对 code-only 路径的写入；deltaOnly 只允许 delta；禁止整对象覆盖受保护混合容器。
-    static func sanitizeLLMPatches(_ operations: [MvuPatchOperation], statData: [String: Any]) -> Result<[MvuPatchOperation], MvuError> {
-        let rules = classification(from: statData)
+    static func sanitizeLLMPatches(_ operations: [MvuPatchOperation], statData: [String: Any], external: [String: Any]? = nil) -> Result<[MvuPatchOperation], MvuError> {
+        let rules = classification(from: statData, external: external)
         guard !rules.isEmpty else { return .success(operations) }
         var out: [MvuPatchOperation] = []
         for op in operations {
@@ -240,8 +291,8 @@ enum MvuRules {
     }
 
     /// 给后台结算的变量树投影：移除 $meta 与 code-only 字段，返回 (可给 LLM 看的 stat_data, 协同管理提示)。
-    static func pruneForBackground(_ statData: [String: Any]) -> (pruned: [String: Any], hints: [String]) {
-        let rules = classification(from: statData)
+    static func pruneForBackground(_ statData: [String: Any], external: [String: Any]? = nil) -> (pruned: [String: Any], hints: [String]) {
+        let rules = classification(from: statData, external: external)
         var hints: [String] = []
         for (pattern, rule) in rules where rule.llm && rule.code {
             let full = "/stat_data" + pointerSegments(pattern).map { "/" + $0 }.joined()
@@ -321,14 +372,101 @@ enum MvuRules {
             guard !byMin.isEmpty else { return nil }
             tiers = byMin.keys.sorted().map { MvuTier(min: $0, label: byMin[$0]!) }
         }
-        return MvuVisibilityRule(mode: mode, trend: trend, placeholder: placeholder, largeDelta: largeDelta, tiers: tiers)
+        var revealWhen: MvuRevealWhen? = nil
+        if let rawRW = dict["revealWhen"], !(rawRW is NSNull) {
+            guard let parsed = parseRevealWhen(rawRW) else { return nil }
+            revealWhen = parsed
+        }
+        return MvuVisibilityRule(mode: mode, trend: trend, placeholder: placeholder, largeDelta: largeDelta, tiers: tiers, revealWhen: revealWhen)
     }
 
-    static func visibility(from statData: [String: Any]) -> [String: MvuVisibilityRule] {
-        guard let meta = statData["$meta"] as? [String: Any] else { return [:] }
-        guard let raw = (meta["visibility"] as? [String: Any]) ?? (meta["hidden"] as? [String: Any]) else { return [:] }
+    // MARK: revealWhen 解析与求值
+
+    private static func parseRevealCondition(_ raw: Any) -> MvuRevealCondition? {
+        guard let dict = raw as? [String: Any], let path = dict["path"] as? String, !path.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+        var equals: MvuValue? = nil
+        if let eq = dict["equals"], !(eq is NSNull) { equals = MvuValue(any: eq) }
+        let atLeast = (dict["atLeast"] as? NSNumber)?.doubleValue
+        let atMost = (dict["atMost"] as? NSNumber)?.doubleValue
+        if equals == nil && atLeast == nil && atMost == nil { return nil }
+        return MvuRevealCondition(path: path, equals: equals, atLeast: atLeast, atMost: atMost)
+    }
+
+    private static func parseRevealWhen(_ raw: Any) -> MvuRevealWhen? {
+        if let str = raw as? String {
+            return str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : MvuRevealWhen(reservedString: true, conditions: [])
+        }
+        if let dict = raw as? [String: Any] {
+            guard !dict.isEmpty, let cond = parseRevealCondition(dict) else { return nil }
+            return MvuRevealWhen(reservedString: false, conditions: [cond])
+        }
+        if let arr = raw as? [Any] {
+            guard !arr.isEmpty else { return nil }
+            var conds: [MvuRevealCondition] = []
+            for item in arr {
+                guard let c = parseRevealCondition(item) else { return nil }
+                conds.append(c)
+            }
+            return MvuRevealWhen(reservedString: false, conditions: conds)
+        }
+        return nil
+    }
+
+    private static func valueAtStatPath(_ statData: [String: Any], path: String) -> MvuValue? {
+        let segs = pointerSegments(path)
+        guard !segs.isEmpty else { return nil }
+        var node: Any = statData
+        for seg in segs {
+            if let dict = node as? [String: Any] {
+                guard let next = dict[seg] else { return nil }
+                node = next
+            } else if let arr = node as? [Any], let idx = Int(seg), idx >= 0, idx < arr.count {
+                node = arr[idx]
+            } else { return nil }
+        }
+        if node is NSNull { return nil }
+        return unwrapScalar(MvuValue(any: node))
+    }
+
+    private static func conditionHolds(_ cond: MvuRevealCondition, statData: [String: Any]) -> Bool {
+        guard let value = valueAtStatPath(statData, path: cond.path) else { return false }
+        if let eq = cond.equals {
+            switch (value, unwrapScalar(eq)) {
+            case (.number(let a), .number(let b)): return a == b
+            case (.string(let a), .string(let b)): return a == b
+            case (.bool(let a), .bool(let b)): return a == b
+            case (.null, .null): return true
+            default: return false
+            }
+        }
+        guard let num = finiteNumber(value) else { return false }
+        if let a = cond.atLeast { return num >= a }
+        if let b = cond.atMost { return num <= b }
+        return false
+    }
+
+    static func visibility(from statData: [String: Any], external: [String: Any]? = nil) -> [String: MvuVisibilityRule] {
+        var out: [String: MvuVisibilityRule] = [:]
+        if let meta = statData["$meta"] as? [String: Any],
+           let raw = (meta["visibility"] as? [String: Any]) ?? (meta["hidden"] as? [String: Any]) {
+            for (key, value) in raw {
+                let segs = pointerSegments(key)
+                guard !segs.isEmpty, let rule = parseVisibilityRule(value) else { continue }
+                out[pointerString(segs)] = rule
+            }
+        }
+        // 外部扩展 extensions.dsh_tavern.mvuVisibility 覆盖同名内联 $meta.visibility 规则。
+        for (key, rule) in externalVisibility(from: external) { out[key] = rule }
+        return out
+    }
+
+    /// 解析角色卡外部扩展 mvuVisibility（路径 → 规则映射，支持字符串简写与完整对象）。
+    static func externalVisibility(from dsh: [String: Any]?) -> [String: MvuVisibilityRule] {
+        guard let raw = dsh?["mvuVisibility"] as? [String: Any], !raw.isEmpty else { return [:] }
         var out: [String: MvuVisibilityRule] = [:]
         for (key, value) in raw {
+            if value is NSNull { continue }
+            if let b = value as? Bool, b == false { continue }
             let segs = pointerSegments(key)
             guard !segs.isEmpty, let rule = parseVisibilityRule(value) else { continue }
             out[pointerString(segs)] = rule
@@ -378,9 +516,8 @@ enum MvuRules {
     }
 
     private static func isRevealed(_ rule: MvuVisibilityRule, statData: [String: Any]) -> Bool {
-        // 预留 revealWhen 条件在规则解析阶段未保存；保持 false 简化处理。
-        _ = statData
-        return false
+        guard let rw = rule.revealWhen, !rw.reservedString, !rw.conditions.isEmpty else { return false }
+        return rw.conditions.allSatisfy { conditionHolds($0, statData: statData) }
     }
 
     private static func tierLabel(_ num: Double?, _ rule: MvuVisibilityRule) -> String {
@@ -399,8 +536,8 @@ enum MvuRules {
     }
 
     /// 展示用遮罩后的 stat_data：masked/trend → 占位符；tiered → 档位词；unlisted → 整个键不列出。
-    static func maskForDisplay(_ statData: [String: Any]) -> [String: Any] {
-        let rules = visibility(from: statData)
+    static func maskForDisplay(_ statData: [String: Any], external: [String: Any]? = nil) -> [String: Any] {
+        let rules = visibility(from: statData, external: external)
         guard !rules.isEmpty else { return statData }
         guard case .object(let root) = MvuValue(any: statData) else { return statData }
         func mask(_ node: MvuValue, _ segs: [String]) -> MvuValue? {
@@ -436,8 +573,8 @@ enum MvuRules {
     }
 
     /// 回执遮罩：隐藏字段的数值不泄露，trend 给出方向/幅度提示，unlisted 整条移除。
-    static func maskReceipts(_ receipts: [MvuReceipt], statData: [String: Any]) -> [MvuReceipt] {
-        let rules = visibility(from: statData)
+    static func maskReceipts(_ receipts: [MvuReceipt], statData: [String: Any], external: [String: Any]? = nil) -> [MvuReceipt] {
+        let rules = visibility(from: statData, external: external)
         guard !rules.isEmpty else { return receipts }
         return receipts.compactMap { receipt in
             var kept: [MvuChange] = []
@@ -672,9 +809,9 @@ enum MvuRules {
     }
 
     /// 统一的 LLM 补丁入口：分类清洗（code-only 丢弃 / deltaOnly 约束 / 混合容器保护）→ 原子应用 → limits 校验与 clamp。
-    static func applyLLMPatches(state: [String: Any], operations: [MvuPatchOperation]) -> Result<(next: [String: Any], changes: [MvuChange]), MvuError> {
+    static func applyLLMPatches(state: [String: Any], operations: [MvuPatchOperation], external: [String: Any]? = nil) -> Result<(next: [String: Any], changes: [MvuChange]), MvuError> {
         let sanitized: [MvuPatchOperation]
-        switch sanitizeLLMPatches(operations, statData: state) {
+        switch sanitizeLLMPatches(operations, statData: state, external: external) {
         case .failure(let e): return .failure(e)
         case .success(let ops): sanitized = ops
         }
@@ -691,10 +828,10 @@ enum MvuRules {
     }
 
     /// 手动编辑器是否禁止写入（隐藏字段、$meta、_ 开头只读字段）。
-    static func isLockedForManualEdit(statData: [String: Any], path: String) -> Bool {
+    static func isLockedForManualEdit(statData: [String: Any], path: String, external: [String: Any]? = nil) -> Bool {
         let segs = pointerSegments(path)
         if segs.isEmpty || segs.contains("$meta") || segs.contains(where: { $0.hasPrefix("_") }) { return true }
-        if matchVisibility(visibility(from: statData), segments: segs, statData: statData) != nil { return true }
+        if matchVisibility(visibility(from: statData, external: external), segments: segs, statData: statData) != nil { return true }
         return false
     }
 
@@ -707,5 +844,14 @@ enum MvuRules {
         if session.mvuReceipts.count > maxReceiptSnapshots {
             session.mvuReceipts.removeFirst(session.mvuReceipts.count - maxReceiptSnapshots)
         }
+    }
+}
+
+extension CharacterCard {
+    /// 解析已保存的外部扩展 extensions.dsh_tavern JSON；无内容或非法时返回 nil。
+    func parsedDshTavernExtension() -> [String: Any]? {
+        guard !externalDshTavernJSON.isEmpty, let data = externalDshTavernJSON.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], !obj.isEmpty else { return nil }
+        return obj
     }
 }

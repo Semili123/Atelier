@@ -20,7 +20,8 @@ struct MvuVariableEditorSheet: View {
     private var rows: [Row] {
         guard let session = store.sessions.first(where: { $0.key == sessionKey }) else { return [] }
         let stat = session.mvuStatData
-        let masked = MvuRules.maskForDisplay(stat)
+        let mvuExt = store.characters.first(where: { $0.id == session.characterId })?.parsedDshTavernExtension()
+        let masked = MvuRules.maskForDisplay(stat, external: mvuExt)
         var out: [Row] = []
         func walk(_ value: MvuValue, _ segs: [String]) {
             switch value {
@@ -31,7 +32,7 @@ struct MvuVariableEditorSheet: View {
             default:
                 guard !segs.isEmpty else { return }
                 let pointer = MvuRules.pointerString(segs, rooted: true)
-                let locked = MvuRules.isLockedForManualEdit(statData: stat, path: pointer)
+                let locked = MvuRules.isLockedForManualEdit(statData: stat, path: pointer, external: mvuExt)
                 if locked {
                     let shown = MvuRules.lookupInDisplay(masked, segments: segs)
                     out.append(Row(id: pointer, path: pointer, editable: false, display: shown ?? "（已隐藏）"))

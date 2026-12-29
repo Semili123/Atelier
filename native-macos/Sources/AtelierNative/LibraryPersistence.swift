@@ -191,8 +191,14 @@ extension Store {
         } else {
             ext.removeValue(forKey: "depth_prompt")
         }
+        if let dshData = card.externalDshTavernJSON.data(using: .utf8), let dshObj = try? JSONSerialization.jsonObject(with: dshData) as? [String: Any], !dshObj.isEmpty {
+            ext["dsh_tavern"] = dshObj
+        } else {
+            ext.removeValue(forKey: "dsh_tavern")
+        }
         src["extensions"] = ext
         d["sourceData"] = src
+        if !card.externalDshTavernJSON.isEmpty { d["externalDshTavernJSON"] = card.externalDshTavernJSON } else { d.removeValue(forKey: "externalDshTavernJSON") }
         if !card.regexScripts.isEmpty { d["regexScripts"] = RegexRuleCodec.storedArray(card.regexScripts) } else { d.removeValue(forKey: "regexScripts") }
         if let v = card.avatarURL?.absoluteString, !v.isEmpty { d["avatarUrl"] = v }
         if let v = card.portraitURL?.absoluteString, !v.isEmpty { d["portraitUrl"] = v }

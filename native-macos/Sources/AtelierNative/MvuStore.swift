@@ -40,6 +40,7 @@ extension Store {
         guard sessions[idx].mvuStatData.isEmpty else { return }
         let session = sessions[idx]
         let card = characters.first(where: { $0.id == session.characterId })
+        let dshExt = card?.parsedDshTavernExtension()
         let linkedIds = session.contextBinding?.worldBookIds ?? []
         let linkedEntries = worldBooks.filter { linkedIds.contains($0.id) }.flatMap { $0.entries }
         let cardEntries = card?.loreEntries ?? []
@@ -112,10 +113,10 @@ extension Store {
                 continue
             case .success(let analysis, let operations):
                 guard !operations.isEmpty else { continue }
-                var result = MvuRules.applyLLMPatches(state: state, operations: operations)
+                var result = MvuRules.applyLLMPatches(state: state, operations: operations, external: dshExt)
                 // 底稿与开场白补丁结构冲突时，回退为空状态应用一次，保证新开一局仍可运行。
                 if case .failure = result, !state.isEmpty,
-                   case .success(let retry) = MvuRules.applyLLMPatches(state: [:], operations: operations) {
+                   case .success(let retry) = MvuRules.applyLLMPatches(state: [:], operations: operations, external: dshExt) {
                     result = .success(retry)
                 }
                 switch result {
@@ -177,6 +178,7 @@ extension Store {
             return sessions[idx].messages.last(where: { $0.role == "assistant" && !$0.excludeFromContext })
         }()
         guard let msg else { return false }
+        let dshExt = characters.first(where: { $0.id == sessions[idx].characterId })?.parsedDshTavernExtension()
 
         // 没有变量时先尝试从开场白 / [InitVar] / 历史 Patch 初始化；初始化会同时应用本条消息的 Patch。
         if sessions[idx].mvuStatData.isEmpty {
@@ -198,7 +200,7 @@ extension Store {
                 if sessions[idx].mvuStatData.isEmpty { mvuNotice = nil }
                 break
             }
-            let result = MvuRules.applyLLMPatches(state: sessions[idx].mvuStatData, operations: operations)
+            let result = MvuRules.applyLLMPatches(state: sessions[idx].mvuStatData, operations: operations, external: dshExt)
             switch result {
             case .failure(let error):
                 mvuNotice = "状态变量结算失败：\(error.localizedDescription)"
@@ -246,11 +248,12 @@ extension Store {
             return .failure(.message("会话已归档或不存在"))
         }
         let state = sessions[idx].mvuStatData
+        let dshExt = characters.first(where: { $0.id == sessions[idx].characterId })?.parsedDshTavernExtension()
         var ops: [MvuPatchOperation] = []
         for (path, value) in edits.sorted(by: { $0.key < $1.key }) {
             let segs = MvuRules.pointerSegments(path)
             guard !segs.isEmpty else { continue }
-            if MvuRules.isLockedForManualEdit(statData: state, path: path) { continue }
+            if MvuRules.isLockedForManualEdit(statData: state, path: path, external: dshExt) { continue }
             ops.append(MvuPatchOperation(op: "replace", path: MvuRules.pointerString(segs, rooted: true), value: value))
         }
         guard !ops.isEmpty else { return .success(0) }

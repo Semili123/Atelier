@@ -592,7 +592,12 @@ final class Store: ObservableObject {
                     depthPromptRole: JSONField.int(depthDict["role"], default: JSONField.int(dict["depthPromptRole"], default: 0)),
                     characterVersion: JSONField.string(src["character_version"]),
                     sourceCharacterBookName: JSONField.string(cb["name"]),
-                    regexScripts: cardRegex
+                    regexScripts: cardRegex,
+                    externalDshTavernJSON: {
+                        let stored = JSONField.string(dict["externalDshTavernJSON"])
+                        if !stored.isEmpty { return stored }
+                        return CardTools.dshTavernJSONString(JSONField.dict(JSONField.dict(dict["sourceData"])["extensions"])["dsh_tavern"])
+                    }()
                 ))
             }
             characters = loadedChars.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -4223,6 +4228,86 @@ enum SelfTest {
         check(freshWrote && revAfter != revBefore && isoStore.textRules.count == countBefore + 1 && !secondStale && isoStore.textRules.count == countBefore + 1,
               "0.8.33 正则 revision 匹配时写入成功并推进修订号，旧修订随后写入被拒绝")
         isoStore.applyGlobalRegexEdits(expectedRevision: revAfter) { $0.removeAll { $0.id == "r-fresh" } }
+
+        // 0.8.34 MVU revealWhen 条件揭示与外部 extensions.dsh_tavern 规则
+        var rwState: [String: Any] = [
+            "标记": false, "好感": 80, "阶段": "少年", "秘密": 42, "锁定值": 7,
+            "$meta": ["visibility": [
+                "秘密": ["mode": "masked", "revealWhen": ["path": "/标记", "equals": true]],
+                "锁定值": ["mode": "masked", "placeholder": "未解锁", "revealWhen": [["path": "/好感", "atLeast": 50], ["path": "/阶段", "equals": "成年"]]]
+            ]]
+        ]
+        let rwMaskedBefore = MvuRules.maskForDisplay(rwState)
+        let rwBeforeHidden = (rwMaskedBefore["秘密"] as? String) == "？？？" && (rwMaskedBefore["锁定值"] as? String) == "未解锁"
+        rwState["标记"] = true
+        let rwMaskedFlag = MvuRules.maskForDisplay(rwState)
+        let rwFlagRevealed = (rwMaskedFlag["秘密"] as? NSNumber)?.intValue == 42
+        let rwStillArrayLocked = (rwMaskedFlag["锁定值"] as? String) == "未解锁"
+        rwState["阶段"] = "成年"
+        let rwMaskedAll = MvuRules.maskForDisplay(rwState)
+        let rwAllRevealed = (rwMaskedAll["秘密"] as? NSNumber)?.intValue == 42 && (rwMaskedAll["锁定值"] as? NSNumber)?.intValue == 7
+        var rwReceiptState = rwState
+        rwReceiptState["标记"] = false
+        let rwReceipt = MvuReceipt(id: "rw-r", at: "", messageId: "", analysis: "", changes: [MvuChange(path: "/stat_data/秘密", op: "replace", before: .null, after: .number(42))])
+        let rwHiddenReceipt = MvuRules.maskReceipts([rwReceipt], statData: rwReceiptState)
+        let rwReceiptMasked = rwHiddenReceipt.first?.changes.first?.after == .string("？？？")
+        rwReceiptState["标记"] = true
+        let rwShownReceipt = MvuRules.maskReceipts([rwReceipt], statData: rwReceiptState)
+        let rwReceiptRevealed = rwShownReceipt.first?.changes.first?.after == .number(42)
+        check(rwBeforeHidden && rwFlagRevealed && rwStillArrayLocked && rwAllRevealed && rwReceiptMasked && rwReceiptRevealed,
+              "0.8.34 变量 revealWhen：equals/atLeast 数组条件全部成立后展示与回执解遮罩，未成立时保持遮罩")
+        var rwReservedState: [String: Any] = ["标记": true, "秘密": 9, "$meta": ["visibility": ["秘密": ["mode": "masked", "revealWhen": "保留语法"]]]]
+        let rwReservedMasked = (MvuRules.maskForDisplay(rwReservedState)["秘密"] as? String) == "？？？"
+        check(rwReservedMasked, "0.8.34 变量 revealWhen 字符串保留语法不触发揭示")
+
+        let extDsh: [String: Any] = [
+            "mvuClassification": ["/生命": ["llm": false, "code": true], "/好感": "delta-only"],
+            "mvuVisibility": ["/秘密": ["mode": "masked", "revealWhen": ["path": "/解锁", "equals": true]]]
+        ]
+        let extState: [String: Any] = [
+            "生命": 100, "好感": 10, "秘密": 99, "解锁": false,
+            "$meta": [
+                "classification": ["好感": "llm", "生命": "llm"],
+                "visibility": ["秘密": "masked"]
+            ]
+        ]
+        let extPruned = MvuRules.pruneForBackground(extState, external: extDsh).pruned
+        let extRules = MvuRules.classification(from: extState, external: extDsh)
+        let extCodeOnly = extPruned["生命"] == nil && extPruned["好感"] != nil && extRules["/好感"]?.deltaOnly == true && extRules["/生命"]?.code == true
+        let extStripped = MvuRules.applyLLMPatches(state: extState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/生命", value: .number(1))], external: extDsh)
+        var extStripOK = false
+        if case .success(let payload) = extStripped, payload.changes.isEmpty { extStripOK = true }
+        var extDeltaReject = false
+        if case .failure = MvuRules.applyLLMPatches(state: extState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/好感", value: .number(1))], external: extDsh) { extDeltaReject = true }
+        let extMaskBefore = MvuRules.maskForDisplay(extState, external: extDsh)
+        let extMasked = (extMaskBefore["秘密"] as? String) == "？？？"
+        let extLocked = MvuRules.isLockedForManualEdit(statData: extState, path: "/stat_data/秘密", external: extDsh)
+        let extUnlockPatch = MvuRules.applyLLMPatches(state: extState, operations: [MvuPatchOperation(op: "replace", path: "/stat_data/解锁", value: .bool(true))], external: extDsh)
+        var extRevealedAfterUnlock = false
+        if case .success(let payload) = extUnlockPatch {
+            let masked = MvuRules.maskForDisplay(payload.next, external: extDsh)
+            extRevealedAfterUnlock = (masked["秘密"] as? NSNumber)?.intValue == 99 && !MvuRules.isLockedForManualEdit(statData: payload.next, path: "/stat_data/秘密", external: extDsh)
+        }
+        check(extCodeOnly && extStripOK && extDeltaReject && extMasked && extLocked && extRevealedAfterUnlock,
+              "0.8.34 外部 extensions.dsh_tavern：mvuClassification 覆盖内联分类并进入清洗/投影，mvuVisibility 覆盖内联可见性并支持解锁揭示")
+
+        let dshCardRaw: [String: Any] = ["data": [
+            "name": "外部扩展测试卡", "description": "d", "first_mes": "你好",
+            "extensions": ["dsh_tavern": [
+                "mvuClassification": ["/生命": "code-only"],
+                "mvuVisibility": ["/秘密": ["mode": "masked", "revealWhen": ["path": "/解锁", "equals": true]]]
+            ]]
+        ]]
+        if let parsedCard = CardTools.parseCardDict(dshCardRaw, fallbackId: "ext-card-1") {
+            let exported = CardTools.exportDict(for: parsedCard)
+            let exportedExt = JSONField.dict(JSONField.dict(JSONField.dict(exported["data"])["extensions"])["dsh_tavern"])
+            let exportedVis = JSONField.dict(exportedExt["mvuVisibility"])
+            let roundParsed = CardTools.parseCardDict(exported, fallbackId: "ext-card-2")
+            check(parsedCard.parsedDshTavernExtension()?["mvuClassification"] != nil && !exportedVis.isEmpty && roundParsed?.externalDshTavernJSON == parsedCard.externalDshTavernJSON,
+                  "0.8.34 角色卡 extensions.dsh_tavern 导入后保留，并在导出 JSON 时原样往返")
+        } else {
+            check(false, "0.8.34 角色卡 extensions.dsh_tavern 解析")
+        }
 
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1

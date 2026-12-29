@@ -62,6 +62,7 @@ enum CardTools {
         let name = pick(["name"])
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let ext = JSONField.dict(inner["extensions"])
+        let dshTavernJSON = CardTools.dshTavernJSONString(ext["dsh_tavern"])
         let depth = JSONField.dict(ext["depth_prompt"])
         let book = JSONField.dict(inner["character_book"])
         let entriesRaw = book["entries"]
@@ -91,8 +92,17 @@ enum CardTools {
             depthPromptRole: JSONField.int(depth["role"], default: 0),
             characterVersion: pick(["character_version", "characterVersion"]),
             sourceCharacterBookName: JSONField.string(book["name"]),
-            regexScripts: RegexRuleCodec.parseRules(ext["regex_scripts"], idPrefix: "card-\(id)-regex")
+            regexScripts: RegexRuleCodec.parseRules(ext["regex_scripts"], idPrefix: "card-\(id)-regex"),
+            externalDshTavernJSON: dshTavernJSON
         )
+    }
+
+    /// 把 extensions.dsh_tavern 对象稳定序列化为 JSON 字符串；为空或非法时返回空串。
+    static func dshTavernJSONString(_ raw: Any?) -> String {
+        guard let d = raw as? [String: Any], !d.isEmpty, JSONSerialization.isValidJSONObject(d),
+              let data = try? JSONSerialization.data(withJSONObject: d, options: [.sortedKeys]),
+              let s = String(data: data, encoding: .utf8) else { return "" }
+        return s
     }
 
     // MARK: - PNG tEXt/iTXt 读取
@@ -195,6 +205,9 @@ enum CardTools {
             "extensions": {
                 var ext: [String: Any] = ["depth_prompt": ["prompt": card.depthPrompt, "depth": card.depthPromptDepth, "role": card.depthPromptRole]]
                 if !card.regexScripts.isEmpty { ext["regex_scripts"] = RegexRuleCodec.exportSTArray(card.regexScripts) }
+                if let d = card.externalDshTavernJSON.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any], !obj.isEmpty {
+                    ext["dsh_tavern"] = obj
+                }
                 return ext
             }()
         ]

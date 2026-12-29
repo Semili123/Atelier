@@ -105,6 +105,8 @@ struct CharacterCard: Identifiable, Hashable {
     var sourceCharacterBookName: String
     /// 角色卡自带的正则脚本（SillyTavern extensions.regex_scripts）
     var regexScripts: [TextRule] = []
+    /// 外部扩展 extensions.dsh_tavern 的原始 JSON（mvuClassification / mvuVisibility 等），保留以便导入导出往返。
+    var externalDshTavernJSON: String = ""
 
     init(
         id: String,
@@ -127,7 +129,8 @@ struct CharacterCard: Identifiable, Hashable {
         depthPromptRole: Int = 0,
         characterVersion: String = "",
         sourceCharacterBookName: String = "",
-        regexScripts: [TextRule] = []
+        regexScripts: [TextRule] = [],
+        externalDshTavernJSON: String = ""
     ) {
         self.id = id
         self.name = name
@@ -150,6 +153,7 @@ struct CharacterCard: Identifiable, Hashable {
         self.characterVersion = characterVersion
         self.sourceCharacterBookName = sourceCharacterBookName
         self.regexScripts = regexScripts
+        self.externalDshTavernJSON = externalDshTavernJSON
     }
 
     var allGreetings: [String] {

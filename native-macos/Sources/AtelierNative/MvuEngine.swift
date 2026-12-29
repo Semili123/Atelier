@@ -860,9 +860,9 @@ enum MvuEngine {
     }
 
     /// 注入前台叙事模型的精简变量快照。
-    static func buildContextPrompt(statData: [String: Any]) -> String {
+    static func buildContextPrompt(statData: [String: Any], external: [String: Any]? = nil) -> String {
         guard !statData.isEmpty else { return "" }
-        let projected = MvuRules.pruneForBackground(statData).pruned
+        let projected = MvuRules.pruneForBackground(statData, external: external).pruned
         guard !projected.isEmpty else { return "" }
         let value = MvuValue(any: projected).anyValue
         guard let data = try? JSONSerialization.data(withJSONObject: ["stat_data": value], options: [.sortedKeys]),

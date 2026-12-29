@@ -744,7 +744,8 @@ extension Store {
         }
         let card = characters.first(where: { $0.id == session.characterId })
         let ruleText = mvuUpdateRuleText(for: session, card: card)
-        let projected = MvuRules.pruneForBackground(session.mvuStatData)
+        let dshExt = card?.parsedDshTavernExtension()
+        let projected = MvuRules.pruneForBackground(session.mvuStatData, external: dshExt)
         let statJSON = Self.jsonString(projected.pruned)
         let prose = MessageTextSanitizer.displayText(msg.content)
         let sys = "你是 SillyTavern MVU 变量结算器。根据本轮正文与当前变量树，判断哪些状态需要变化，只输出 <UpdateVariable> 标签，不要解释别的内容。标签格式：<UpdateVariable><Analysis>简要分析</Analysis><JSONPatch>[{\"op\":\"replace\"或\"add\"或\"remove\",\"path\":\"/stat_data/键\",\"value\":新值}]</JSONPatch></UpdateVariable>。没有变化时输出 <UpdateVariable><JSONPatch>[]</JSONPatch></UpdateVariable>。只修改有必要更新的变量，不要编造未出现的重大变化。"
@@ -766,7 +767,7 @@ extension Store {
             if !msg.id.isEmpty, sessions[idx].mvuReceipts.contains(where: { $0.messageId == msg.id }) {
                 return "本条回复已结算，跳过重复写入"
             }
-            let result = MvuRules.applyLLMPatches(state: sessions[idx].mvuStatData, operations: operations)
+            let result = MvuRules.applyLLMPatches(state: sessions[idx].mvuStatData, operations: operations, external: dshExt)
             switch result {
             case .failure(let error):
                 throw BackgroundEngineError.failed("变量补丁应用失败：\(error.localizedDescription)")
@@ -883,7 +884,7 @@ extension Store {
         }
         let card = characters.first(where: { $0.id == session.characterId })
         let worldCtx = ((card?.loreEntries ?? []).filter { $0.enabled }.map { "【\($0.title)】\($0.content)" }.joined(separator: "\n"))
-        let mvu = MvuEngine.buildContextPrompt(statData: session.mvuStatData)
+        let mvu = MvuEngine.buildContextPrompt(statData: session.mvuStatData, external: card?.parsedDshTavernExtension())
         let prose = MessageTextSanitizer.displayText(msg.content)
         let config = backgroundModelConfig(maxTokens: 360, temperature: 0.2)
         var results: [AutoCheckResult] = []
