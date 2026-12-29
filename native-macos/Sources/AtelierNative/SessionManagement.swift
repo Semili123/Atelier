@@ -165,6 +165,7 @@ extension Store {
             statusBanner = "当前会话没有可分支的消息。"
             return nil
         }
+        emitTimelineEvent(.fork, sessionKey: session.key)
         let prefix = Array(session.messages.prefix(end + 1))
         let branchTitle = title ?? "分支：\(session.displayTitle)"
         // 先把源会话（若为 current）落盘，避免后续移动 current 丢失未写内容。
@@ -182,6 +183,7 @@ extension Store {
     @discardableResult
     func createEditedBranch(from session: SessionItem, messageId: String, newContent: String) -> String? {
         guard let idx = session.messages.firstIndex(where: { $0.id == messageId }) else { return nil }
+        emitTimelineEvent(.fork, sessionKey: session.key)
         var prefix = Array(session.messages.prefix(idx + 1))
         if !prefix.isEmpty {
             let old = prefix[idx]
@@ -362,9 +364,12 @@ extension Store {
             s.messages[idx].content = newContent
             s.messages[idx].alternatives = []
             s.messages[idx].alternativeIndex = 0
+            s.autoCheckResults.removeAll { $0.messageId == messageId }
             s.updatedAt = now
         }
+        emitTimelineEvent(.edit, sessionKey: session.key)
         guard persistSession(key: session.key) else { return false }
+        if session.messages[idx].role == "assistant" { settleMvu(sessionKey: session.key, messageId: messageId, persist: true) }
         statusBanner = "已保存消息编辑并创建回滚检查点。"
         return true
     }
@@ -377,14 +382,40 @@ extension Store {
         let now = isoNowString()
         mutateSession(key: session.key) { s in
             s.messages.removeAll { $0.id == messageId }
+            s.autoCheckResults.removeAll { $0.messageId == messageId }
             s.updatedAt = now
         }
-        guard persistSession(key: session.key) else { return false }
+        emitTimelineEvent(.delete, sessionKey: session.key)
+        rebuildMvuState(sessionKey: session.key, excludingMessageId: nil)
         statusBanner = "已删除消息，可从时间线检查点回滚。"
         return true
     }
 
     // MARK: - 时间线检查点
+
+    /// 把当前 MVU 变量与回执打包成 JSON 字符串，供检查点保存与回滚恢复（MvuReceipt 非 Hashable，用 JSON 快照）。
+    private func mvuSnapshotJSON(of session: SessionItem) -> String? {
+        if session.mvuStatData.isEmpty && session.mvuReceipts.isEmpty { return nil }
+        let payload: [String: Any] = [
+            "statData": session.mvuStatData,
+            "receipts": session.mvuReceipts.map { $0.toDict() }
+        ]
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+              let str = String(data: data, encoding: .utf8) else { return nil }
+        return str
+    }
+
+    func restoreMvuSnapshotJSON(_ json: String, into session: inout SessionItem) -> Bool {
+        guard !json.isEmpty,
+              let data = json.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        let stat = (obj["statData"] as? [String: Any]) ?? [:]
+        let receipts = MvuEngine.parseReceipts(obj["receipts"])
+        session.mvuStatData = stat
+        session.mvuReceipts = receipts
+        return !stat.isEmpty || !receipts.isEmpty
+    }
 
     private func snapshot(of session: SessionItem, label: String) -> TimelineCheckpoint {
         TimelineCheckpoint(
@@ -396,7 +427,11 @@ extension Store {
             messages: session.messages,
             memorySummary: session.memorySummary,
             memoryBook: session.memoryBook,
-            greetingIndex: nil
+            greetingIndex: nil,
+            mvuSnapshotJSON: mvuSnapshotJSON(of: session),
+            guideQueue: session.guideQueue,
+            compactedThroughMessageId: session.compactedThroughMessageId,
+            autoCheckResults: session.autoCheckResults
         )
     }
 
@@ -463,6 +498,17 @@ extension Store {
         s.messages = target.messages
         s.memorySummary = target.memorySummary
         s.memoryBook = target.memoryBook
+        s.guideQueue = target.guideQueue
+        s.compactedThroughMessageId = target.compactedThroughMessageId
+        s.autoCheckResults = target.autoCheckResults
+        if let mvuJSON = target.mvuSnapshotJSON {
+            _ = restoreMvuSnapshotJSON(mvuJSON, into: &s)
+        } else {
+            s.mvuStatData = [:]
+            s.mvuReceipts = []
+            hydrateMvuIfNeeded(for: s.key, persist: false)
+        }
+        emitTimelineEvent(.rollback, sessionKey: s.key)
         timeline.checkpoints.removeSubrange(cpIndex...)
         timeline.branchId = newBranchId()
         timeline.revision += 1
@@ -487,6 +533,17 @@ extension Store {
         s.messages = undo.messages
         s.memorySummary = undo.memorySummary
         s.memoryBook = undo.memoryBook
+        s.guideQueue = undo.guideQueue
+        s.compactedThroughMessageId = undo.compactedThroughMessageId
+        s.autoCheckResults = undo.autoCheckResults
+        if let mvuJSON = undo.mvuSnapshotJSON {
+            _ = restoreMvuSnapshotJSON(mvuJSON, into: &s)
+        } else {
+            s.mvuStatData = [:]
+            s.mvuReceipts = []
+            hydrateMvuIfNeeded(for: s.key, persist: false)
+        }
+        emitTimelineEvent(.undoRollback, sessionKey: s.key)
         timeline.undo = nil
         timeline.branchId = newBranchId()
         timeline.revision += 1

@@ -10,6 +10,8 @@ struct PromptDiagnosticsView: View {
                     Label("本轮提示词诊断", systemImage: "stethoscope")
                         .font(.headline)
                     Spacer()
+                    Button("用调试 Agent 分析") { store.openDebugAgent() }
+                        .lmButton(.soft, size: .small)
                     Button("刷新") { store.refreshPromptDiagnostics() }
                 }
                 if let d = store.promptDiagnostics {
@@ -81,6 +83,9 @@ struct PromptDiagnosticsView: View {
                 }
             }
             .padding(12)
+        }
+        .sheet(isPresented: $store.showDebugAgent) {
+            DebugAgentSheet().environmentObject(store)
         }
     }
 }

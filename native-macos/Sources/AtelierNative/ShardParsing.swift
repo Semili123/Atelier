@@ -185,7 +185,11 @@ enum ShardParsing {
                 messages: parseMessages(d["messages"], defaultCreated: defaultCreated, resolveMedia: resolveMedia),
                 memorySummary: JSONField.string(d["memorySummary"]),
                 memoryBook: parseMemoryBook(d["memoryBook"]),
-                greetingIndex: d["greetingIndex"] == nil ? nil : JSONField.int(d["greetingIndex"])
+                greetingIndex: d["greetingIndex"] == nil ? nil : JSONField.int(d["greetingIndex"]),
+                mvuSnapshotJSON: { let m = JSONField.string(d["mvuSnapshotJSON"]); return m.isEmpty ? nil : m }(),
+                guideQueue: GuideItem.parseList(d["guideQueue"]),
+                compactedThroughMessageId: JSONField.string(d["compactedThroughMessageId"]),
+                autoCheckResults: AutoCheckResult.parseList(d["autoCheckResults"])
             )
         }
         let cps = JSONField.list(t["checkpoints"]).compactMap { checkpoint($0) }
@@ -207,6 +211,10 @@ enum ShardParsing {
                 "memoryBook": memoryBookDicts(c.memoryBook)
             ]
             if let g = c.greetingIndex { d["greetingIndex"] = g }
+            if let m = c.mvuSnapshotJSON, !m.isEmpty { d["mvuSnapshotJSON"] = m }
+            if !c.guideQueue.isEmpty { d["guideQueue"] = c.guideQueue.map { $0.toDict() } }
+            if !c.compactedThroughMessageId.isEmpty { d["compactedThroughMessageId"] = c.compactedThroughMessageId }
+            if !c.autoCheckResults.isEmpty { d["autoCheckResults"] = c.autoCheckResults.map { $0.toDict() } }
             return d
         }
         var d: [String: Any] = ["branchId": t.branchId, "revision": t.revision, "lastStoryChangeRevision": t.lastStoryChangeRevision, "checkpoints": t.checkpoints.map(cp)]

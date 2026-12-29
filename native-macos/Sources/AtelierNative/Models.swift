@@ -226,6 +226,11 @@ struct TimelineCheckpoint: Identifiable, Hashable {
     let memorySummary: String
     let memoryBook: [MemoryFact]
     let greetingIndex: Int?
+    /// MVU 状态快照（JSON：{statData, receipts}）；nil 表示旧检查点未记录，回滚时保持当前变量。
+    var mvuSnapshotJSON: String? = nil
+    var guideQueue: [GuideItem] = []
+    var compactedThroughMessageId: String = ""
+    var autoCheckResults: [AutoCheckResult] = []
 }
 
 struct SessionTimeline: Hashable {
@@ -253,6 +258,14 @@ struct SessionItem: Identifiable, Hashable {
     var memoryBook: [MemoryFact]
     var macroVariables: [String: String]
     var contextBinding: SessionContextBinding?
+    /// 故事导演 Guide 队列（按轮消耗）
+    var guideQueue: [GuideItem] = []
+    /// 后台任务回执（最近 40 条）
+    var backgroundTasks: [BackgroundTaskRecord] = []
+    /// 自动检定结果
+    var autoCheckResults: [AutoCheckResult] = []
+    /// 上下文压缩生效截止消息：只把此消息之后的历史原文送入前台提示词
+    var compactedThroughMessageId: String = ""
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
@@ -716,6 +729,7 @@ enum InspectorTab: String, CaseIterable {
     case status = "状态星盘"
     case session = "本局设置"
     case diagnostics = "提示词诊断"
+    case background = "后台"
 }
 
 /// 对话框内的思考等级：关闭 / 低 / 中 / 高。

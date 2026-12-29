@@ -570,6 +570,8 @@ enum PromptEngine {
         /// 世界书条目 / RAG 文档的预计算向量（key 为条目或文档 id）
         var worldEmbeddings: [String: [Double]] = [:]
         var ragEmbeddings: [String: [Double]] = [:]
+        /// 扩展注入的提示词段落（Guide 队列、权威检定结果等），按优先级分配预算并按 position 注入 system / depth。
+        var injections: [PromptInjection] = []
     }
 
     static func assemble(_ input: Input) -> PromptBuilder.Result {
@@ -772,6 +774,31 @@ enum PromptEngine {
         let mvuBlock = input.mvuSnapshot.trimmingCharacters(in: .whitespacesAndNewlines)
         addSection("mvu", "当前状态变量", mvuBlock)
 
+        // 8.5) 扩展注入段落：按优先级排序分配 token 预算，position=system 进入系统提示词，position=depth 进入聊天历史深度注入
+        var injectionBudget = max(120, min(2000, totalBudget / 100 * 3))
+        var injectionSystemParts: [String] = []
+        var injectionDepthBlocks: [InjectionBlock] = []
+        for inj in input.injections.sorted(by: { $0.priority > $1.priority }).prefix(24) {
+            let body = expand(inj.content).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { continue }
+            let maxChars = max(60, min(inj.maxTokens, 1200) * 2)
+            let capped = body.count > maxChars ? String(body.prefix(maxChars)) + "…" : body
+            let secText = "[\(inj.title)]\n" + capped
+            let cost = TokenEstimator.estimate(secText)
+            if cost > injectionBudget {
+                addSection("injection-\(inj.id)", "注入 · \(inj.title)", secText, included: false, detail: "超出注入预算")
+                continue
+            }
+            injectionBudget -= cost
+            if inj.position == "depth" {
+                let role = inj.role.lowercased()
+                injectionDepthBlocks.append(InjectionBlock(content: secText, depth: max(0, inj.depth), role: (role == "user" || role == "assistant") ? role : "system", name: "注入 · \(inj.title)"))
+            } else {
+                injectionSystemParts.append(secText)
+                addSection("injection-\(inj.id)", "注入 · \(inj.title)", secText, detail: "system · 优先级 \(inj.priority)")
+            }
+        }
+
         // 9) 历史窗口与长程召回：先按预算估算固定内容，再挑近聊，最后从被舍弃的旧消息里召回相关片段
         var presetTokenSource = legacyPresetParts.map { $0.text }.joined(separator: "\n")
         if hasCustomPromptFlow {
@@ -824,6 +851,7 @@ enum PromptEngine {
             if !extText.isEmpty { systemParts.append(extText) }
             if !extraSystemBlock.isEmpty { systemParts.append(extraSystemBlock) }
             if !mvuBlock.isEmpty { systemParts.append(mvuBlock) }
+            systemParts.append(contentsOf: injectionSystemParts)
             for (idx, p) in legacyPresetParts.enumerated() {
                 sections.append(PromptSectionDiag(id: "preset-\(idx)", name: p.name, chars: p.text.count, tokens: TokenEstimator.estimate(p.text), included: true, detail: ""))
             }
@@ -927,6 +955,7 @@ enum PromptEngine {
             if !extText.isEmpty { pushText(extText) }
             if !extraSystemBlock.isEmpty { pushText(extraSystemBlock) }
             if !mvuBlock.isEmpty { pushText(mvuBlock) }
+            for p in injectionSystemParts { pushText(p) }
         }
 
         addSection("lore", "世界书设定", loreBefore, detail: matchedTitles.isEmpty ? "无命中" : "命中 \(matchedTitles.count) 条：\(matchedTitles.joined(separator: "、"))")
@@ -945,7 +974,7 @@ enum PromptEngine {
         chatTurns.append(contentsOf: postHistoryTurns)
 
         // 深度注入：世界书 position=4、预设 injection_position=1、角色卡 depth prompt、postHistoryInstructions
-        var injections: [InjectionBlock] = depthBlocks
+        var injections: [InjectionBlock] = depthBlocks + injectionDepthBlocks
         let cardDepth = card?.depthPrompt.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !cardDepth.isEmpty {
             injections.append(InjectionBlock(content: expand(cardDepth), depth: max(0, card?.depthPromptDepth ?? 4), role: WorldEngine.roleName(card?.depthPromptRole ?? 0), name: "角色卡深度提示"))

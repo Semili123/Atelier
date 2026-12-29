@@ -223,6 +223,24 @@ extension Store {
         return changed
     }
 
+    /// 回滚/删除/重新生成后从头重放变量：临时移除被排除的消息，再从开场白 / [InitVar] / 其余历史补丁重建状态。
+    func rebuildMvuState(sessionKey: String, excludingMessageId: String?) {
+        guard let idx = sessions.firstIndex(where: { $0.key == sessionKey }), !sessions[idx].isArchived else { return }
+        let excluded = excludingMessageId ?? ""
+        var removed: (Int, ChatMessage)?
+        if !excluded.isEmpty, let midx = sessions[idx].messages.firstIndex(where: { $0.id == excluded }) {
+            removed = (midx, sessions[idx].messages.remove(at: midx))
+        }
+        sessions[idx].mvuStatData = [:]
+        sessions[idx].mvuReceipts = []
+        hydrateMvuIfNeeded(for: sessionKey, persist: false)
+        if let (midx, msg) = removed {
+            let at = min(midx, sessions[idx].messages.count)
+            sessions[idx].messages.insert(msg, at: at)
+        }
+        _ = persistSession(key: sessionKey)
+    }
+
     /// 手动清空当前会话的已结算变量与回执，并立刻从开场白 / [InitVar] 重新读取。
     func resetMvuState(sessionKey: String) {
         guard let idx = sessions.firstIndex(where: { $0.key == sessionKey }), !sessions[idx].isArchived else { return }

@@ -23,6 +23,7 @@ struct InspectorPanelView: View {
                     case .status: StatusContextForm()
                     case .session: SessionSettingsForm()
                     case .diagnostics: PromptDiagnosticsView()
+                    case .background: BackgroundTasksView()
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -34,7 +35,7 @@ struct InspectorPanelView: View {
 
     private var tabHeader: some View {
         HStack(spacing: 4) {
-            ForEach([InspectorTab.status, InspectorTab.session, InspectorTab.diagnostics], id: \.self) { tab in
+            ForEach([InspectorTab.status, InspectorTab.session, InspectorTab.diagnostics, InspectorTab.background], id: \.self) { tab in
                 let selected = store.inspectorTab == tab
                 let hovered = hoveredTab == tab
                 Button {
@@ -665,6 +666,10 @@ struct SessionSettingsForm: View {
                 }
 
                 Section("模型与预设入口") {
+                    Button("打开后台任务中心（MVU 结算 / 压缩 / 检定 / 剧情指引）") {
+                        store.inspectorTab = .background
+                    }
+                    .lmButton(.soft, size: .mini)
                     Button("编辑 API 通道与模型显示…") {
                         store.settingsTab = "model"
                         openNativeSettingsWindow()

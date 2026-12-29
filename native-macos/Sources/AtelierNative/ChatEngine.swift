@@ -604,3 +604,71 @@ enum ChatEngine {
         return try parseAnthropicCompletion(data)
     }
 }
+
+// MARK: - 工具调用（OpenAI function calling）
+
+struct ToolCallRequest: Equatable {
+    var id: String
+    var name: String
+    var arguments: String
+}
+
+struct ToolModelReply: Equatable {
+    var content: String
+    var toolCalls: [ToolCallRequest]
+}
+
+extension ChatEngine {
+    /// OpenAI 兼容协议的原生 function calling 非流式调用；其他协议由调用方回退到文本协议。
+    static func completeWithTools(config: ChatStreamConfig, messages: [[String: Any]], tools: [[String: Any]]) async throws -> ToolModelReply {
+        let base = try normalizedBase(config.provider.baseURL)
+        guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
+        guard let url = URL(string: base + "/chat/completions") else { throw ChatEngineError.invalidURL(base) }
+        var body: [String: Any] = [
+            "model": config.model.trimmingCharacters(in: .whitespaces),
+            "messages": messages,
+            "stream": false
+        ]
+        if let maxTokens = config.maxTokens { body["max_tokens"] = maxTokens }
+        body["temperature"] = min(max(config.temperature, 0.0), 2.0)
+        if !tools.isEmpty {
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let key = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let data = try await completionData(for: req)
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw ChatEngineError.server("上游返回了无法解析的 JSON")
+        }
+        if let message = errorText(from: obj) { throw ChatEngineError.server(message) }
+        guard let choices = obj["choices"] as? [[String: Any]], let first = choices.first,
+              let message = first["message"] as? [String: Any] else {
+            throw ChatEngineError.server("上游响应缺少 choices[0].message")
+        }
+        let finishReason = (first["finish_reason"] as? String)?.lowercased() ?? ""
+        if finishReason == "content_filter" || finishReason == "sensitive" {
+            throw ChatEngineError.server("上游内容审核拦截了这次请求。")
+        }
+        let content = (message["content"] as? String) ?? ""
+        var calls: [ToolCallRequest] = []
+        if let rawCalls = message["tool_calls"] as? [[String: Any]] {
+            for (i, c) in rawCalls.enumerated() {
+                guard let fn = c["function"] as? [String: Any] else { continue }
+                let name = JSONField.string(fn["name"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { continue }
+                var args = fn["arguments"] as? String ?? ""
+                if args.isEmpty, let dict = fn["arguments"] as? [String: Any],
+                   let d = try? JSONSerialization.data(withJSONObject: dict), let s = String(data: d, encoding: .utf8) { args = s }
+                let cid = JSONField.string(c["id"], default: "call_\(i)_\(UUID().uuidString.prefix(6))")
+                calls.append(ToolCallRequest(id: cid, name: name, arguments: args))
+            }
+        }
+        return ToolModelReply(content: content, toolCalls: calls)
+    }
+}

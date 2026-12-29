@@ -13,13 +13,19 @@ extension Store {
         let persona = userPersonas.first(where: { $0.id == (session?.contextBinding?.personaId ?? defaultPersonaId) }) ?? userPersonas.first
         let bindingWorldIds = session?.contextBinding?.worldBookIds ?? []
         let effectiveBudgetRatio = (currentPreset?.usePresetSampling == true) ? currentPreset!.contextBudgetRatio : contextBudgetRatio
-        let embCtx = embeddingPromptContext(for: history)
+        // 上下文压缩：丢弃 compactedThroughMessageId 及之前的较早原文（摘要已写入 memorySummary）
+        var effectiveHistory = history
+        if let cutoff = session?.compactedThroughMessageId, !cutoff.isEmpty,
+           let ci = effectiveHistory.firstIndex(where: { $0.id == cutoff }) {
+            effectiveHistory = Array(effectiveHistory.suffix(from: ci + 1))
+        }
+        let embCtx = embeddingPromptContext(for: effectiveHistory)
         let result = PromptEngine.assemble(PromptEngine.Input(
             card: character,
             preset: currentPreset,
             userName: persona?.name ?? personaName,
             userDescription: persona?.description ?? "",
-            history: history,
+            history: effectiveHistory,
             contextLength: contextLength,
             extraInstruction: extraInstruction,
             worldBooks: worldBooks,
@@ -35,7 +41,7 @@ extension Store {
             contextBudgetRatio: effectiveBudgetRatio,
             ragTopK: ragTopK,
             vectorEnabled: vectorSearchEnabled,
-            sessionMessages: history,
+            sessionMessages: effectiveHistory,
             loreScanDepth: loreScanDepth,
             loreBudgetRatio: loreBudgetRatio,
             loreMaxEntries: loreMaxEntries,
@@ -43,7 +49,8 @@ extension Store {
             mvuSnapshot: MvuEngine.buildContextPrompt(statData: session?.mvuStatData ?? [:]),
             mvuStatData: session?.mvuStatData ?? [:],
             worldEmbeddings: embCtx.world,
-            ragEmbeddings: embCtx.rag
+            ragEmbeddings: embCtx.rag,
+            injections: activePromptInjections(for: session)
         ))
         let hooked = applyExtensionBeforePrompt(result, characterName: character.name, userName: persona?.name ?? personaName)
         promptDiagnostics = hooked.diagnostics

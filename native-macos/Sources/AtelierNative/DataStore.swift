@@ -157,6 +157,20 @@ final class Store: ObservableObject {
     var rawLibraryDict: [String: Any] = [:]
     var lastAutoBackupAt: Date? = nil
     var pendingSpeakerName: String? = nil
+    // 后台任务中心（P0）：独立后台模型偏好、在途任务、时间线版本号、自动检定续写深度
+    @Published var backgroundPreferences = BackgroundPreferences()
+    var activeBackgroundRuns: [String: Task<Void, Never>] = [:]
+    var backgroundSessionEpoch: [String: Int] = [:]
+    var autoCheckContinuationDepth: Int = 0
+    // 对话式改卡工作台 / 调试 Agent
+    @Published var showCardWorkbench: Bool = false
+    @Published var cardWorkbenchMessages: [WorkbenchMessage] = []
+    @Published var cardWorkbenchProposals: [WorkbenchAction] = []
+    @Published var isCardWorkbenchRunning: Bool = false
+    @Published var showDebugAgent: Bool = false
+    @Published var debugAgentMessages: [WorkbenchMessage] = []
+    @Published var debugAgentProposals: [WorkbenchAction] = []
+    @Published var isDebugAgentRunning: Bool = false
     private var generationTask: Task<Void, Never>?
     private var streamBuffer: String = ""
     private var lastStreamPublish: Date = .distantPast
@@ -250,6 +264,7 @@ final class Store: ObservableObject {
             embeddingModel = JSONField.string(settings["embeddingModel"])
             quickReplies = QuickReplyItem.parseList(settings["quickReplies"])
             quickReplyBarVisible = JSONField.bool(settings["quickReplyBarVisible"], default: true)
+            backgroundPreferences = BackgroundPreferences.parse(settings["backgroundEngine"])
             ttsAutoRead = JSONField.bool(settings["ttsAutoRead"])
             ttsSpeed = max(0.5, min(2.0, JSONField.double(settings["ttsSpeed"], default: 1.0)))
             ttsSystemVoice = JSONField.string(settings["ttsSystemVoice"])
@@ -615,7 +630,11 @@ final class Store: ObservableObject {
             memorySummary: JSONField.string(s["memorySummary"]),
             memoryBook: ShardParsing.parseMemoryBook(s["memoryBook"]),
             macroVariables: macroVars,
-            contextBinding: binding
+            contextBinding: binding,
+            guideQueue: GuideItem.parseList(s["guideQueue"]),
+            backgroundTasks: BackgroundTaskRecord.parseList(s["backgroundTasks"]),
+            autoCheckResults: AutoCheckResult.parseList(s["autoCheckResults"]),
+            compactedThroughMessageId: JSONField.string(s["compactedThroughMessageId"])
         )
     }
 
@@ -1041,6 +1060,7 @@ final class Store: ObservableObject {
             return
         }
         guard let (provider, model, key) = validateProviderAndKey() else { return }
+        autoCheckContinuationDepth = 0
 
         captureAutoCheckpoint("发送前 · \(session.messages.count) 条消息")
         let now = FormattingHelpers.nowISO()
@@ -1086,8 +1106,16 @@ final class Store: ObservableObject {
         guard let (provider, model, key) = validateProviderAndKey() else { return }
 
         captureAutoCheckpoint("重新生成前")
-        let history = session.messages.enumerated().filter { $0.offset != assistantIndex }.map { $0.element }
-        let built = buildPromptForCurrent(character: character, session: session, history: history, extraInstruction: extraInstruction, generationType: "regenerate")
+        autoCheckContinuationDepth = 0
+        let targetMessageId = session.messages[assistantIndex].id
+        mutateSession(key: session.key) { s in
+            s.autoCheckResults.removeAll { $0.messageId == targetMessageId }
+        }
+        rebuildMvuState(sessionKey: session.key, excludingMessageId: targetMessageId)
+        emitTimelineEvent(.regenerate, sessionKey: session.key)
+        guard let refreshed = sessions.first(where: { $0.key == session.key }) else { return }
+        let history = refreshed.messages.enumerated().filter { $0.offset != assistantIndex }.map { $0.element }
+        let built = buildPromptForCurrent(character: character, session: refreshed, history: history, extraInstruction: extraInstruction, generationType: "regenerate")
         beginGeneration(
             sessionKey: session.key,
             target: .regenerate(messageIndex: assistantIndex),
@@ -1546,7 +1574,17 @@ final class Store: ObservableObject {
         }
         guard didApply else { return }
         settleMvu(sessionKey: sessionKey, messageId: generatedMessageId, persist: false)
+        consumeGuidesAfterReply(sessionKey: sessionKey)
         _ = persistSession(key: sessionKey)
+        if !stopped, let mid = generatedMessageId {
+            let allowContinue: Bool = {
+                if case .append = target { return true }
+                if case .regenerate = target { return true }
+                return false
+            }()
+            let isGroup = sessions.first(where: { $0.key == sessionKey })?.characterId.hasPrefix("group:") ?? false
+            maybeEnqueuePostReplyTasks(sessionKey: sessionKey, messageId: mid, allowAutoCheckContinue: allowContinue && !isGroup && !self.isGenerating)
+        }
         if stopped {
             statusBanner = "已停止生成，已保留已生成内容。"
         } else {
@@ -1724,6 +1762,10 @@ final class Store: ObservableObject {
             current["mvu"] = mvu
         }
         if !session.macroVariables.isEmpty { current["macroVariables"] = session.macroVariables } else { current.removeValue(forKey: "macroVariables") }
+        if !session.guideQueue.isEmpty { current["guideQueue"] = session.guideQueue.map { $0.toDict() } } else { current.removeValue(forKey: "guideQueue") }
+        if !session.backgroundTasks.isEmpty { current["backgroundTasks"] = session.backgroundTasks.map { $0.toDict() } } else { current.removeValue(forKey: "backgroundTasks") }
+        if !session.autoCheckResults.isEmpty { current["autoCheckResults"] = session.autoCheckResults.map { $0.toDict() } } else { current.removeValue(forKey: "autoCheckResults") }
+        if !session.compactedThroughMessageId.isEmpty { current["compactedThroughMessageId"] = session.compactedThroughMessageId } else { current.removeValue(forKey: "compactedThroughMessageId") }
         if let binding = session.contextBinding {
             var bd: [String: Any] = ["personaId": binding.personaId, "worldBookIds": binding.worldBookIds, "promptOverrides": binding.promptOverrides]
             if binding.personaId.isEmpty && binding.worldBookIds.isEmpty && binding.promptOverrides.isEmpty { bd = [:] }
@@ -3041,6 +3083,280 @@ enum SelfTest {
                   "玩家身份：删除默认身份后回退到剩余身份并清理绑定")
         } else {
             check(false, "玩家身份：可把名字改成任意文本，并可切换默认身份")
+        }
+        // 0.8.21：后台任务中心 / 工具注册表 / Agent 循环 / Guide / 上下文压缩 / 自动检定 / 时间线钩子 / 改卡工作台 / 调试 Agent
+        let bgKey = isoStore.currentSession?.key ?? ""
+        if !bgKey.isEmpty, let bgSess = isoStore.sessions.first(where: { $0.key == bgKey }) {
+            isoStore.selectSession(bgSess)
+            if !isoStore.characters.contains(where: { $0.id == isoCard.id }) {
+                isoStore.characters = [isoCard]
+                _ = isoStore.saveCharacterCard(isoCard)
+            }
+            let nowISO = isoNowString()
+            let jsonArgs: ([String: Any]) -> String = { dict in
+                guard let d = try? JSONSerialization.data(withJSONObject: dict), let str = String(data: d, encoding: .utf8) else { return "{}" }
+                return str
+            }
+            isoStore.mutateSession(key: bgKey) { ss in
+                ss.messages = [
+                    ChatMessage(id: "m-u1", role: "user", content: "我们来到旧宅门口。", createdAt: nowISO),
+                    ChatMessage(id: "m-a1", role: "assistant", content: "风很大。<Check ability=\"侦查\" difficulty=\"困难\" target=\"60\">看看门锁</Check>", createdAt: nowISO),
+                    ChatMessage(id: "m-u2", role: "user", content: "检查门锁。", createdAt: nowISO),
+                    ChatMessage(id: "m-a2", role: "assistant", content: "门锁已经锈住。", createdAt: nowISO)
+                ]
+            }
+            _ = isoStore.persistSession(key: bgKey)
+
+            // P0-8 提示词段落注入 API：system + depth 注入与诊断段落
+            let injInput = PromptEngine.Input(
+                card: nil, preset: nil, userName: "测试", userDescription: "", history: [], contextLength: 4096, extraInstruction: "",
+                worldBooks: [], sessionWorldBookIds: [], memorySummary: "", memoryBook: [], ragDocuments: [],
+                sessionMacroVariables: [:], globalMacroVariables: [:], extensions: [], textRules: [], model: "m",
+                contextBudgetRatio: 0.5, ragTopK: 4, vectorEnabled: false, sessionMessages: [],
+                injections: [
+                    PromptInjection(id: "i1", title: "剧情指引", content: "让角色提起旧钥匙", priority: 90, position: "system"),
+                    PromptInjection(id: "i2", title: "深度注入", content: "保持紧张氛围", priority: 80, position: "depth", depth: 1, role: "system")
+                ]
+            )
+            let injTurns = PromptEngine.assemble(injInput).messages
+            let injDiag = PromptEngine.assemble(injInput).diagnostics
+            check(injTurns.first?.content.contains("让角色提起旧钥匙") == true
+                  && injTurns.contains(where: { $0.content.contains("保持紧张氛围") })
+                  && injDiag?.sections.contains(where: { $0.name.contains("注入 · 剧情指引") && $0.included }) == true,
+                  "P0-8 提示词段落注入 API：system 段落进入系统提示词，depth 段落进入历史深度注入并记入诊断分段")
+
+            // 注入优先级预算：超出预算的低优先级注入被跳过并标记未纳入
+            let budgetInput = PromptEngine.Input(
+                card: nil, preset: nil, userName: "测试", userDescription: "", history: [], contextLength: 65536, extraInstruction: "",
+                worldBooks: [], sessionWorldBookIds: [], memorySummary: "", memoryBook: [], ragDocuments: [],
+                sessionMacroVariables: [:], globalMacroVariables: [:], extensions: [], textRules: [], model: "m",
+                contextBudgetRatio: 0.5, ragTopK: 4, vectorEnabled: false, sessionMessages: [],
+                injections: [
+                    PromptInjection(id: "big", title: "高优先级大段", content: String(repeating: "甲", count: 3000), priority: 99, position: "system", maxTokens: 1200),
+                    PromptInjection(id: "low", title: "低优先级", content: String(repeating: "乙", count: 2600), priority: 1, position: "system", maxTokens: 1200)
+                ]
+            )
+            let budgetDiag = PromptEngine.assemble(budgetInput).diagnostics
+            check(PromptEngine.assemble(budgetInput).messages.first?.content.contains(String(repeating: "乙", count: 20)) == false
+                  && budgetDiag?.sections.contains(where: { $0.id == "injection-low" && !$0.included }) == true,
+                  "P0-8 注入预算：预算不足时低优先级段落被跳过并记录在诊断中")
+
+            // P1-22 上下文压缩：activeHistoryMessages 遵守截止点，buildPromptForCurrent 过滤更早原文
+            isoStore.mutateSession(key: bgKey) { ss in ss.compactedThroughMessageId = "m-a1" }
+            let actAfterCompact = isoStore.activeHistoryMessages(for: isoStore.currentSession!).map { $0.id }
+            let promptAfterCompact = isoStore.buildPromptForCurrent(character: isoCard, session: isoStore.currentSession, history: isoStore.currentSession?.messages ?? [])
+            let compactedChatCount = promptAfterCompact.messages.filter { $0.role == "user" || $0.role == "assistant" }.count
+            check(actAfterCompact == ["m-u2", "m-a2"] && compactedChatCount == 2
+                  && promptAfterCompact.messages.first?.content.contains("我们来到旧宅门口") != true,
+                  "P1-22 上下文压缩：截止点之前的较早原文不再进入提示词（剩余 \(actAfterCompact.count) 条 / 提示词含 \(compactedChatCount) 条对话轮次）")
+            isoStore.mutateSession(key: bgKey) { ss in ss.compactedThroughMessageId = "" }
+
+            // P1-11 Guide 队列：注入 + 每轮消耗 + 到期移除
+            let guideAdded = isoStore.addGuide("让角色主动提起旧钥匙", turns: 2)
+            let guideInPrompt = isoStore.buildPromptForCurrent(character: isoCard, session: isoStore.currentSession, history: isoStore.currentSession?.messages ?? [])
+            let guideActive = isoStore.activePromptInjections(for: isoStore.currentSession)
+            isoStore.consumeGuidesAfterReply(sessionKey: bgKey)
+            let midRemain = isoStore.currentSession?.guideQueue.first?.remainingTurns ?? -1
+            isoStore.consumeGuidesAfterReply(sessionKey: bgKey)
+            check(guideAdded && isoStore.currentSession?.guideQueue.count == 0 && midRemain == 1
+                  && guideActive.contains(where: { $0.id.hasPrefix("guide-") && $0.content.contains("旧钥匙") })
+                  && guideInPrompt.messages.first?.content.contains("让角色主动提起旧钥匙") == true,
+                  "P1-11 剧情指引：进入提示词注入，完成 2 轮回复后自动消耗并移除")
+
+            // P1-8 自动检定：<Check> 解析、真骰范围、确定性判定、推演结果解析、权威指令
+            let checks = AutoCheckEngine.extractChecks(from: "前文<Check ability=\"侦查\" difficulty=\"困难\" target=\"60\">看看门锁</Check>后文")
+            let dice = AutoCheckEngine.rollDice(spec: "2d6+2")
+            let diceValid = dice.sides == 6 && dice.rolls.count == 2 && dice.rolls.allSatisfy { $0 >= 1 && $0 <= 6 } && dice.total == dice.rolls.reduce(0, +) + 2
+            var checkDeterministic = true
+            for _ in 0..<60 {
+                let r = AutoCheckEngine.resolve(
+                    request: AutoCheckRequest(ability: "侦查", target: 60, difficulty: "困难", dice: "1d100", modifier: 0, note: ""),
+                    profile: AutoCheckProfile(ability: "侦查", target: 60, difficulty: "困难", reason: "环境线索"),
+                    messageId: "m-a1", source: "tag"
+                )
+                let expected = r.roll == 1 ? "大成功" : (r.roll >= 96 ? "大失败" : (r.roll <= 60 ? "成功" : "失败"))
+                if r.roll < 1 || r.roll > 100 || r.outcome != expected || r.target != 60 || !r.displayLine.contains("目标 60") { checkDeterministic = false; break }
+            }
+            let parsedProfile = AutoCheckEngine.parseProfile("```json\n{\"ability\":\"力量\",\"target\":45,\"difficulty\":\"困难\",\"reason\":\"推门\"}\n```", fallback: AutoCheckRequest(ability: "力量", target: nil, difficulty: "普通", dice: "1d100", modifier: 0, note: ""))
+            let authLine = AutoCheckEngine.authoritativeInstruction(results: [AutoCheckResult(id: "c1", at: nowISO, messageId: "m-a1", ability: "侦查", target: 60, roll: 12, modifier: 0, total: 12, success: true, outcome: "成功", difficulty: "困难", detail: "", source: "tag")])
+            check(checks.count == 1 && checks.first?.ability == "侦查" && checks.first?.target == 60 && checks.first?.difficulty == "困难" && checks.first?.note == "看看门锁",
+                  "P1-8 自动检定：解析 <Check> 标签（能力/难度/目标值/说明）")
+            check(diceValid, "P1-8 自动检定：系统 CSPRNG 按骰式掷真骰（2d6+2 落在合法范围）")
+            check(checkDeterministic, "P1-8 自动检定：d100 判定结果确定（大成功 1 / 大失败 96-100 / 其余按 roll≤目标）")
+            check(parsedProfile.ability == "力量" && parsedProfile.target == 45 && parsedProfile.difficulty == "困难"
+                  && authLine.contains("权威检定结果") && authLine.contains("不得重掷"),
+                  "P1-8 自动检定：四源推演 JSON 解析与权威结果注入指令")
+
+            // P0-5 工具注册表：JSON Schema 校验（必填/未知参数/类型/非法 JSON）
+            let historySpec = ToolRegistry.spec(named: "read_history")!
+            let guideSpec = ToolRegistry.spec(named: "write_guide")!
+            func isOK(_ r: Result<[String: Any], ToolRegistry.ValidationError>) -> Bool { if case .success = r { return true }; return false }
+            func isMissing(_ r: Result<[String: Any], ToolRegistry.ValidationError>) -> Bool { if case .failure(.missingRequired) = r { return true }; return false }
+            func isUnknown(_ r: Result<[String: Any], ToolRegistry.ValidationError>) -> Bool { if case .failure(.unknownArgument) = r { return true }; return false }
+            func isWrongType(_ r: Result<[String: Any], ToolRegistry.ValidationError>) -> Bool { if case .failure(.wrongType) = r { return true }; return false }
+            check(isOK(ToolRegistry.validate(rawArguments: "{\"limit\": 12}", spec: historySpec))
+                  && !isOK(ToolRegistry.validate(rawArguments: "{bad", spec: historySpec))
+                  && isUnknown(ToolRegistry.validate(rawArguments: "{\"foo\": 1}", spec: historySpec))
+                  && isWrongType(ToolRegistry.validate(rawArguments: "{\"limit\": \"abc\"}", spec: historySpec))
+                  && isMissing(ToolRegistry.validate(rawArguments: "{}", spec: guideSpec))
+                  && ToolRegistry.allTools.count >= 15 && ToolRegistry.readTools.count == 10 && ToolRegistry.openAITools().count == ToolRegistry.allTools.count,
+                  "P0-5 工具注册表：JSON Schema 校验必填/未知参数/类型/非法 JSON，注册 \(ToolRegistry.allTools.count) 个工具（只读 \(ToolRegistry.readTools.count)）")
+
+            // P0-6 文本标签回退协议解析
+            let textCalls = ToolRegistry.parseTextToolCalls("先看看。<tool name=\"read_card\">{}</tool> 再搜 <tool name='search_history'>{\"query\":\"钥匙\"}</tool>")
+            let stripped = ToolRegistry.stripToolTags("先看看。<tool name=\"read_card\">{}</tool> 再搜 <tool name='search_history'>{\"query\":\"钥匙\"}</tool>")
+            check(textCalls.count == 2 && textCalls[0].name == "read_card" && textCalls[1].name == "search_history"
+                  && textCalls[1].arguments.contains("钥匙") && stripped == "先看看。 再搜",
+                  "P0-6 Agent 文本协议回退：解析 <tool name=\"…\"> JSON 标签并剥离得到正文")
+            check(AgentLoop.maxIterations == 4 && ToolRegistry.maxCallsPerRun == 8 && AgentLoop.timeoutSeconds == 90
+                  && ChatEngine.buildOpenAIBody(config: ChatStreamConfig(provider: ProviderConfig(id: "p-o", name: "o", protocolName: "openai", baseURL: "http://127.0.0.1:1/v1", models: ["m"]), apiKey: "", model: "m", temperature: 0.2, topP: 0.9, maxTokens: 100, stream: false, reasoningMode: nil, reasoningEffort: nil, thinkingBudget: nil), messages: []).isEmpty == false,
+                  "P0-6 Agent 循环：最大轮数 4 / 最多工具调用 8 / 超时 90 秒")
+
+            // P0-7 只读工具执行 + P1-15 / P2-4 提案工具（不直接写入）
+            isoStore.cardWorkbenchProposals = []
+            isoStore.cardWorkbenchMessages = []
+            isoStore.debugAgentProposals = []
+            isoStore.debugAgentMessages = []
+            let execHist = isoStore.executeTool(name: "read_history", argumentsJSON: "{\"limit\": 5}", sessionKey: bgKey)
+            let execGuide = isoStore.executeTool(name: "write_guide", argumentsJSON: "{\"text\":\"工具写入的指引\",\"turns\":1}", sessionKey: bgKey)
+            let execVars = isoStore.executeTool(name: "get_vars", argumentsJSON: "{}", sessionKey: bgKey)
+            let execDiag = isoStore.executeTool(name: "read_diagnostics", argumentsJSON: "{}", sessionKey: bgKey)
+            let execSkill = isoStore.executeTool(name: "load_skill", argumentsJSON: "{\"name\":\"card-authoring\"}", sessionKey: bgKey)
+            let execUnknown = isoStore.executeTool(name: "no_such_tool", argumentsJSON: "{}", sessionKey: bgKey)
+            check(execHist.ok && execHist.output.contains("旧宅") && execGuide.ok && execVars.ok && execDiag.ok && execDiag.output.contains("正在生成")
+                  && execSkill.ok && execSkill.output.contains("角色卡写作指南") && !execUnknown.ok,
+                  "P0-7 只读工具：read_history / write_guide / get_vars / read_diagnostics / load_skill 可执行，未知工具被拒绝")
+            let propCard = isoStore.executeTool(name: "propose_card_patch", argumentsJSON: "{\"field\":\"name\",\"op\":\"replace\",\"value\":\"改名后的角色\",\"reason\":\"测试提案\"}", sessionKey: bgKey, sink: .card)
+            let nameBeforeConfirm = isoStore.characters.first(where: { $0.id == isoCard.id })?.name ?? ""
+            let propRegexBad = isoStore.executeTool(name: "propose_regex_rule", argumentsJSON: "{\"name\":\"坏正则\",\"pattern\":\"(\"}", sessionKey: bgKey, sink: .card)
+            let propRegex = isoStore.executeTool(name: "propose_regex_rule", argumentsJSON: jsonArgs(["name": "去掉方括号", "pattern": "\\[(.*?)\\]", "replacement": "$1", "scope": "display", "reason": "显示美化"]), sessionKey: bgKey, sink: .debug)
+            let propLore = isoStore.executeTool(name: "propose_lore_entry", argumentsJSON: "{\"title\":\"旧宅\",\"content\":\"门锁生锈\",\"keys\":\"旧宅,门锁\",\"reason\":\"补设定\"}", sessionKey: bgKey, sink: .card)
+            check(propCard.ok && nameBeforeConfirm == "测试角色" && !propRegexBad.ok
+                  && propRegex.ok && isoStore.debugAgentProposals.count == 1 && propLore.ok && isoStore.cardWorkbenchProposals.count == 2,
+                  "P2-1/P2-4 提案工具：只生成待确认提案不直接写入，非法正则被拒绝，改卡与调试 Agent 提案分槽存放")
+            let firstProposal = isoStore.cardWorkbenchProposals.first
+            let loreProposal = isoStore.cardWorkbenchProposals.count > 1 ? isoStore.cardWorkbenchProposals[1] : nil
+            let confirmCard = firstProposal.map { isoStore.confirmCardWorkbenchAction($0) } ?? false
+            let confirmLore = loreProposal.map { isoStore.confirmCardWorkbenchAction($0) } ?? false
+            let regexApplied = isoStore.debugAgentProposals.first.map { isoStore.confirmDebugAgentAction($0) } ?? false
+            let cardAfter = isoStore.characters.first(where: { $0.id == isoCard.id })
+            check(confirmCard && confirmLore && regexApplied && isoStore.cardWorkbenchProposals.isEmpty && isoStore.debugAgentProposals.isEmpty
+                  && cardAfter?.name == "改名后的角色" && cardAfter?.loreEntries.contains(where: { $0.title == "旧宅" && $0.keys == ["旧宅", "门锁"] && $0.content == "门锁生锈" }) == true
+                  && isoStore.textRules.contains(where: { $0.name == "去掉方括号" && $0.runOnDisplay && !$0.runOnPrompt }),
+                  "P2-1/P2-4 确认应用：改卡字段 / 角色卡世界书条目 / 正则规则在用户确认后写入并持久化")
+
+            // P0-1 后台任务中心：入队 / 去重 / 取消 / 重试；P0-4 epoch 与时间线钩子
+            isoStore.backgroundPreferences = BackgroundPreferences()
+            let q1 = isoStore.enqueueBackgroundTask(kind: .mvuSettlement, sessionKey: bgKey, title: "后台变量结算", detail: "测试", messageId: "m-a2")
+            let q1dup = isoStore.enqueueBackgroundTask(kind: .mvuSettlement, sessionKey: bgKey, title: "后台变量结算", detail: "测试", messageId: "m-a2")
+            let recRunning = isoStore.currentSession?.backgroundTasks.first(where: { $0.id == q1 })
+            isoStore.cancelBackgroundTasks(for: bgKey, reason: "测试取消")
+            let recCancelled = isoStore.currentSession?.backgroundTasks.first(where: { $0.id == q1 })
+            check(q1 != nil && q1dup == nil && recRunning?.status == .running && recRunning?.attempts == 1 && recCancelled?.status == .cancelled,
+                  "P0-1 后台任务中心：入队后进入执行中，同类型同消息去重，时间线/取消可终止任务")
+            isoStore.mutateSession(key: bgKey) { ss in
+                ss.backgroundTasks.append(BackgroundTaskRecord(id: "bg-fail-test", kind: .autoCheck, sessionKey: bgKey, title: "自动检定", status: .failed, attempts: 1, error: "模拟超时"))
+            }
+            isoStore.retryBackgroundTask("bg-fail-test")
+            let recRetry = isoStore.currentSession?.backgroundTasks.first(where: { $0.id == "bg-fail-test" })
+            check(recRetry?.status == .running && recRetry?.attempts == 2 && (recRetry?.error ?? "").isEmpty,
+                  "P0-4 单任务重试：失败任务可重新进入执行中并累计尝试次数、清空旧错误")
+            isoStore.cancelBackgroundTasks(for: bgKey, reason: "测试结束清理")
+
+            // P0-10 时间线事件钩子：epoch 递增 + 在途任务失效
+            let epochBefore = isoStore.backgroundSessionEpoch[bgKey] ?? 0
+            isoStore.emitTimelineEvent(.rollback, sessionKey: bgKey)
+            let epochAfterRollback = isoStore.backgroundSessionEpoch[bgKey] ?? 0
+            isoStore.emitTimelineEvent(.regenerate, sessionKey: bgKey)
+            let epochAfterRegen = isoStore.backgroundSessionEpoch[bgKey] ?? 0
+            check(epochAfterRollback == epochBefore + 1 && epochAfterRegen == epochBefore + 2,
+                  "P0-10 时间线事件钩子：rollback / regenerate 等事件递增会话 epoch，使在途后台结果失效")
+
+            // P0-2 独立后台模型配置
+            let savedProviders = isoStore.providers
+            let savedPrefs = isoStore.backgroundPreferences
+            isoStore.providers = [ProviderConfig(id: "p-bg", name: "后台通道", protocolName: "ollama", baseURL: "http://127.0.0.1:11434", models: ["bg-model"])]
+            isoStore.backgroundPreferences.modelMode = "custom"
+            isoStore.backgroundPreferences.providerId = "p-bg"
+            isoStore.backgroundPreferences.model = "bg-model"
+            let customCfg = isoStore.backgroundModelConfig(maxTokens: 300)
+            isoStore.backgroundPreferences = savedPrefs
+            isoStore.providers = savedProviders
+            isoStore.saveBackgroundPreferences()
+            isoStore.reloadFromDisk()
+            let prefsReloaded = isoStore.backgroundPreferences
+            check(customCfg?.model == "bg-model" && customCfg?.maxTokens == 300 && customCfg?.provider.id == "p-bg",
+                  "P0-2 独立后台模型配置：custom 模式解析后台通道与模型（不受当前会话模型影响）")
+            isoStore.backgroundPreferences = savedPrefs
+            _ = isoStore.persistMetaSettings()
+
+            // P1-3 变量随回滚/分叉恢复 + P1-11/P1-22/P1-8 状态随检查点保存与恢复
+            let checkResult = AutoCheckResult(id: "chk-iso", at: nowISO, messageId: "m-a2", ability: "侦查", target: 60, roll: 20, modifier: 0, total: 20, success: true, outcome: "成功", difficulty: "困难", detail: "测试", source: "tag")
+            isoStore.mutateSession(key: bgKey) { ss in
+                ss.mvuStatData = ["hp": 10]
+                ss.guideQueue = [GuideItem(id: "guide-iso", text: "检查点中的指引", remainingTurns: 3)]
+                ss.autoCheckResults = [checkResult]
+                ss.compactedThroughMessageId = "m-a1"
+            }
+            let cpAdded = isoStore.addManualCheckpoint(label: "后台测试检查点")
+            let savedCheckpointTimeline = isoStore.currentSession?.timeline.map { ShardParsing.timelineDict($0) }
+            isoStore.mutateSession(key: bgKey) { ss in
+                ss.mvuStatData = ["hp": 1]
+                ss.guideQueue = []
+                ss.autoCheckResults = []
+                ss.compactedThroughMessageId = ""
+            }
+            let rolledBack = isoStore.rollbackToCheckpoint(nil)
+            let rbSession = isoStore.currentSession
+            let rbHP = (rbSession?.mvuStatData["hp"] as? NSNumber)?.intValue
+            let rbGuide = rbSession?.guideQueue.first?.id
+            let rbCheck = rbSession?.autoCheckResults.first?.id
+            let rbCutoff = rbSession?.compactedThroughMessageId
+            let undone = isoStore.undoLastRollback()
+            let undoSession = isoStore.currentSession
+            let undoHP = (undoSession?.mvuStatData["hp"] as? NSNumber)?.intValue
+            check(cpAdded && rolledBack && rbHP == 10 && rbGuide == "guide-iso" && rbCheck == "chk-iso" && rbCutoff == "m-a1",
+                  "P1-3 回滚恢复：检查点保存并恢复 MVU 变量快照、剧情指引、自动检定结果与压缩截止点")
+            check(undone && undoHP == 1 && (undoSession?.guideQueue.isEmpty ?? false) && (undoSession?.compactedThroughMessageId ?? "x").isEmpty,
+                  "P1-3 撤销回滚：MVU 变量与 Guide / 压缩截止点一并回到回滚前状态")
+
+            // P0-3 落盘：后台任务 / Guide / 检定结果 / 压缩截止点写入会话分片，重载后保留
+            isoStore.mutateSession(key: bgKey) { ss in
+                ss.guideQueue = [GuideItem(id: "guide-persist", text: "持久化指引", remainingTurns: 2)]
+                ss.autoCheckResults = [checkResult]
+                ss.compactedThroughMessageId = "m-a2"
+                ss.backgroundTasks = [BackgroundTaskRecord(id: "bg-persist", kind: .autoCheck, sessionKey: bgKey, title: "持久化任务", status: .succeeded, attempts: 1, summary: "完成")]
+            }
+            let persistedOK = isoStore.persistSession(key: bgKey)
+            isoStore.reloadFromDisk()
+            let reloadedSess = isoStore.sessions.first(where: { $0.key == bgKey })
+            check(persistedOK && reloadedSess?.guideQueue.first?.id == "guide-persist" && reloadedSess?.guideQueue.first?.remainingTurns == 2
+                  && reloadedSess?.autoCheckResults.first?.id == "chk-iso" && reloadedSess?.autoCheckResults.first?.outcome == "成功"
+                  && reloadedSess?.compactedThroughMessageId == "m-a2"
+                  && reloadedSess?.backgroundTasks.contains(where: { $0.id == "bg-persist" && $0.status == .succeeded && $0.summary == "完成" }) == true,
+                  "P0-3 任务回执落盘：后台任务、Guide 队列、自动检定结果与压缩截止点写入会话分片并在重载后保留")
+            // 分片检查点新字段序列化往返
+            if let dict = savedCheckpointTimeline,
+               let rawData = try? JSONSerialization.data(withJSONObject: dict),
+               let parsedObj = try? JSONSerialization.jsonObject(with: rawData) {
+                let parsedTL = ShardParsing.parseTimeline(parsedObj, defaultCreated: nowISO, resolveMedia: { _ in nil })
+                let cp = parsedTL?.checkpoints.last
+                check(cp?.mvuSnapshotJSON?.isEmpty == false && cp?.guideQueue.first?.id == "guide-iso" && cp?.compactedThroughMessageId == "m-a1" && cp?.autoCheckResults.first?.id == "chk-iso",
+                      "P1-3 检查点序列化：MVU 快照 / Guide / 压缩截止点 / 检定结果写入时间线分片并正确回读")
+            } else {
+                check(false, "P1-3 检查点序列化：MVU 快照 / Guide / 压缩截止点 / 检定结果写入时间线分片并正确回读")
+            }
+
+            // P2-4 调试 Agent 与 P2-1 改卡工作台状态入口
+            isoStore.openDebugAgent()
+            let debugOpen = isoStore.showDebugAgent && isoStore.debugAgentMessages.isEmpty && isoStore.debugAgentProposals.isEmpty
+            isoStore.showDebugAgent = false
+            isoStore.openCardWorkbench()
+            let wbOpen = isoStore.showCardWorkbench && isoStore.cardWorkbenchMessages.isEmpty && isoStore.cardWorkbenchProposals.isEmpty
+            isoStore.showCardWorkbench = false
+            check(debugOpen && wbOpen, "P2-1/P2-4 工作台入口：改卡工作台与调试 Agent 打开时重置会话状态")
+        } else {
+            check(false, "0.8.21 后台任务中心自检：无法定位测试会话")
         }
         try? FileManager.default.removeItem(at: isoDir)
 
