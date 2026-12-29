@@ -517,6 +517,28 @@ struct LamplitTabUnderline: View {
     }
 }
 
+/// 运行态呼吸图标：用 SF Symbols 自带的重复脉冲表达进行中状态；开启「减弱动态效果」时保持静态。
+struct LamplitBreathingGlyph: View {
+    let icon: String
+    var tint: Color = Brand.accent
+    var size: CGFloat = 11.5
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Group {
+            if reduceMotion {
+                Image(systemName: icon)
+            } else {
+                Image(systemName: icon)
+                    .symbolEffect(.pulse, options: .repeating)
+            }
+        }
+        .font(.system(size: size, weight: .semibold))
+        .foregroundStyle(tint)
+    }
+}
+
 /// 轻量状态胶囊（用于「生成中」「归档」等小提示）。
 struct LamplitStatusChip: View {
     let text: String

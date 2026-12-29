@@ -49,7 +49,20 @@ final class Store: ObservableObject {
     @Published var showDiceSheet: Bool = false
     @Published var settingsTab: String = "model"
     @Published var focusMode: Bool = false
-    @Published var statusBanner: String? = nil
+    /// Toast 队列与当前展示项；`statusBanner` 保留原有无感赋值接口。
+    var statusToastQueue = StatusToastQueue()
+    @Published private(set) var statusToast: StatusToastItem? = nil
+    private var statusToastDismissTask: Task<Void, Never>?
+    /// 保留“最近一次写入的提示文案”，让同步读取 `statusBanner` 的调用方拿到最新操作结果，
+    /// 不受队列中前一条 Toast 尚未消失的影响。
+    private var latestStatusBannerText: String? = nil
+    /// 回复完成后的短暂操作栏轻提示（淡出由界面层处理）。
+    @Published private(set) var completionPulse: CompletionPulse? = nil
+    private var completionPulseTask: Task<Void, Never>?
+    var statusBanner: String? {
+        get { latestStatusBannerText }
+        set { applyStatusBanner(newValue) }
+    }
     @Published var showSessionManager: Bool = false
     @Published var showCardEditor: Bool = false
     @Published var cardEditorId: String? = nil
@@ -240,6 +253,62 @@ final class Store: ObservableObject {
         if isGenerating { stopGenerating() }
         loadFromDisk()
         statusBanner = "已重新读取磁盘分片"
+    }
+
+    // MARK: - 无感状态提示队列
+
+    private func applyStatusBanner(_ value: String?) {
+        let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let trimmed, !trimmed.isEmpty else {
+            statusToastDismissTask?.cancel()
+            statusToastDismissTask = nil
+            latestStatusBannerText = nil
+            statusToastQueue.removeAll()
+            if statusToast != nil { statusToast = nil }
+            return
+        }
+        latestStatusBannerText = trimmed
+        let changed = statusToastQueue.enqueue(trimmed)
+        if changed { publishCurrentStatusToast() }
+    }
+
+    private func publishCurrentStatusToast() {
+        statusToastDismissTask?.cancel()
+        statusToastDismissTask = nil
+        let next = statusToastQueue.current
+        statusToast = next
+        if next == nil { latestStatusBannerText = nil }
+        guard let toast = next, let delay = toast.autoDismissNanoseconds else { return }
+        let expectedId = toast.id
+        statusToastDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled, let self, self.statusToast?.id == expectedId else { return }
+            self.dismissCurrentStatusToast()
+        }
+    }
+
+    /// 关闭当前提示并顺延显示队列中的下一条。
+    func dismissCurrentStatusToast() {
+        guard statusToastQueue.dismissCurrent() else { return }
+        publishCurrentStatusToast()
+    }
+
+    /// 回复完成时在操作栏短暂显示「回复完成」，1.4 秒后淡出。
+    func flashCompletion(_ text: String = "回复完成") {
+        completionPulseTask?.cancel()
+        let pulse = CompletionPulse(text: text)
+        completionPulse = pulse
+        completionPulseTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_400_000_000)
+            guard !Task.isCancelled, let self, self.completionPulse?.id == pulse.id else { return }
+            Motion.animate(Motion.fade) { self.completionPulse = nil }
+        }
+    }
+
+    func clearCompletionPulse() {
+        completionPulseTask?.cancel()
+        completionPulseTask = nil
+        if completionPulse != nil { completionPulse = nil }
     }
 
     func loadFromDisk() {
@@ -1423,6 +1492,7 @@ final class Store: ObservableObject {
         streamingText = ""
         streamBuffer = ""
         lastStreamPublish = .distantPast
+        clearCompletionPulse()
         statusBanner = nil
         promptSummary = PromptSummary(
             messageCount: prompt.messages.count,
@@ -1617,6 +1687,7 @@ final class Store: ObservableObject {
                 }
             }
             autoSpeakLastAssistantIfNeeded()
+            flashCompletion("回复完成")
         }
     }
 
@@ -3711,6 +3782,60 @@ enum SelfTest {
         if let oldSessionKey, let old = store.sessions.first(where: { $0.key == oldSessionKey }) {
             store.selectSession(old)
         } else if let oldCharId { store.selectedCharacterId = oldCharId }
+
+        // 0.8.25：Toast 队列/去重/优先级、回复完成脉冲与侧栏折叠状态持久化
+        var toastQueue = StatusToastQueue()
+        let toastFirst = toastQueue.enqueue("已保存设置。")
+        let toastDupActive = toastQueue.enqueue("已保存设置。")
+        let toastQueued = toastQueue.enqueue("已复制最后一条回复。")
+        let toastDupPending = toastQueue.enqueue("已复制最后一条回复。")
+        let toastProgress = toastQueue.enqueue("正在生成候选发言…")
+        let toastDone = toastQueue.enqueue("已生成 3 条候选发言，点击候选项可填入输入框。")
+        let toastFailure = toastQueue.enqueue("生成失败：测试错误")
+        let pendingAfterFailure = toastQueue.pending.map(\.text)
+        let toastDismissed = toastQueue.dismissCurrent()
+        check(toastFirst && toastDupActive && !toastQueued && !toastDupPending
+              && toastProgress && toastDone && toastFailure
+              && pendingAfterFailure == ["已生成 3 条候选发言，点击候选项可填入输入框。", "已复制最后一条回复。"]
+              && toastDismissed && toastQueue.current?.text == "已生成 3 条候选发言，点击候选项可填入输入框。"
+              && toastQueue.pending.map(\.text) == ["已复制最后一条回复。"],
+              "0.8.25 Toast 队列：重复文案去重、进行中与完成即时替换、失败提示插队并保留未读提示")
+        check(StatusToastItem(text: "生成失败：测试").autoDismissNanoseconds == nil
+              && StatusToastItem(text: "正在生成候选发言…").autoDismissNanoseconds == nil
+              && StatusToastItem(text: "已保存设置。").autoDismissNanoseconds != nil
+              && StatusToastItem(text: "生成失败：测试").kind == .failure,
+              "0.8.25 Toast 类型：失败与进行中常驻，成功/普通提示自动消失")
+
+        store.statusBanner = nil
+        store.statusBanner = "正在生成候选发言…"
+        let storeProgressToast = store.statusToast?.text
+        store.statusBanner = "已生成 3 条候选发言。"
+        let storeDoneToast = store.statusToast?.text
+        store.statusBanner = nil
+        check(storeProgressToast == "正在生成候选发言…" && storeDoneToast == "已生成 3 条候选发言。"
+              && store.statusToast == nil && store.statusBanner == nil && store.statusToastQueue.current == nil,
+              "0.8.25 Store 无感提示：原有 statusBanner 赋值走 Toast 队列并可一次清空")
+
+        store.flashCompletion("回复完成")
+        let completionShown = store.completionPulse?.text == "回复完成"
+        store.clearCompletionPulse()
+        check(completionShown && store.completionPulse == nil,
+              "0.8.25 回复完成脉冲：成功后触发操作栏轻提示并可立即清理")
+
+        let collapseSuite = "atelier.selftest.sidebar.\(UUID().uuidString)"
+        if let collapseDefaults = UserDefaults(suiteName: collapseSuite) {
+            collapseDefaults.removePersistentDomain(forName: collapseSuite)
+            SidebarCollapseStore.save(["card-b", "card-a"], key: SidebarCollapseStore.collapsedCardsKey, defaults: collapseDefaults)
+            SidebarCollapseStore.save(["card-c"], key: SidebarCollapseStore.expandedArchivedCardsKey, defaults: collapseDefaults)
+            let rawCollapsed = collapseDefaults.stringArray(forKey: SidebarCollapseStore.collapsedCardsKey) ?? []
+            let loadedCollapsed = SidebarCollapseStore.load(key: SidebarCollapseStore.collapsedCardsKey, defaults: collapseDefaults)
+            let loadedArchived = SidebarCollapseStore.load(key: SidebarCollapseStore.expandedArchivedCardsKey, defaults: collapseDefaults)
+            collapseDefaults.removePersistentDomain(forName: collapseSuite)
+            check(rawCollapsed == ["card-a", "card-b"] && loadedCollapsed == ["card-a", "card-b"] && loadedArchived == ["card-c"],
+                  "0.8.25 侧栏折叠状态持久化：卡片收起与归档展开集合稳定排序写入并可读回")
+        } else {
+            check(false, "0.8.25 侧栏折叠状态持久化：无法创建隔离的 UserDefaults 测试域")
+        }
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1
     }

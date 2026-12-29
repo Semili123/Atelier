@@ -253,28 +253,23 @@ struct MainContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .clipped()
             .overlay(alignment: .top) {
-                if let banner = store.statusBanner {
-                    StatusToastView(text: banner) {
-                        Motion.animate(Motion.fade) { store.statusBanner = nil }
+                ZStack {
+                    if let toast = store.statusToast {
+                        StatusToastView(toast: toast) {
+                            store.dismissCurrentStatusToast()
+                        }
+                        .padding(.top, 10)
+                        .padding(.horizontal, 20)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                        .zIndex(20)
                     }
-                    .padding(.top, 10)
-                    .padding(.horizontal, 20)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                    .zIndex(20)
                 }
+                .animation(reduceMotion ? nil : Motion.fade, value: store.statusToast?.id)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .clipped()
         .background(LamplitAmbientBackground())
-        .task(id: store.statusBanner) {
-            guard let banner = store.statusBanner else { return }
-            let isFailure = ["失败", "错误", "无法", "未能", "异常", "拦截", "不能"].contains { banner.contains($0) }
-            guard !isFailure else { return }
-            try? await Task.sleep(nanoseconds: 3_500_000_000)
-            guard !Task.isCancelled, store.statusBanner == banner else { return }
-            Motion.animate(Motion.fade) { store.statusBanner = nil }
-        }
     }
 
     // DSH 式下划线双页签：对话 / 画廊；右侧保留当前人物卡入口
@@ -1218,10 +1213,7 @@ struct ComposerFooter: View {
     private var messageActionBar: some View {
         HStack(spacing: 10) {
             if store.isGenerating {
-                Image(systemName: "sparkles")
-                    .font(.caption)
-                    .foregroundStyle(Brand.accent)
-                    .symbolEffect(.pulse, options: .repeating)
+                LamplitBreathingGlyph(icon: "sparkles", tint: Brand.accent, size: 12)
                 Text(generatingStatusText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1255,13 +1247,14 @@ struct ComposerFooter: View {
                 } label: {
                     HStack(spacing: 5) {
                         if store.isEnhancingPrompt {
-                            ProgressView()
-                                .controlSize(.mini)
+                            LamplitBreathingGlyph(icon: "sparkles", tint: Brand.accent, size: 11)
                         } else {
                             Image(systemName: "sparkles")
                         }
                         Text(store.isEnhancingPrompt ? "增强中…" : "增强提示词")
+                            .contentTransition(.opacity)
                     }
+                    .motion(Motion.fade, value: store.isEnhancingPrompt)
                 }
                 .lmButton(.ghost, size: .mini)
                 .disabled(store.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isGenerating || store.isEnhancingPrompt || store.currentSession == nil || store.currentSession?.isArchived == true)
@@ -1272,13 +1265,14 @@ struct ComposerFooter: View {
                 } label: {
                     HStack(spacing: 5) {
                         if store.isGeneratingCandidates {
-                            ProgressView()
-                                .controlSize(.mini)
+                            LamplitBreathingGlyph(icon: "wand.and.stars", tint: Brand.accent, size: 11)
                         } else {
                             Image(systemName: "wand.and.stars")
                         }
                         Text(store.isGeneratingCandidates ? "生成中…" : "生成候选项")
+                            .contentTransition(.opacity)
                     }
+                    .motion(Motion.fade, value: store.isGeneratingCandidates)
                 }
                 .lmButton(.ghost, size: .mini)
                 .disabled(store.isGenerating || store.isGeneratingCandidates || store.currentSession == nil || store.currentSession?.isArchived == true || store.lastAssistantMessage == nil)
@@ -1313,6 +1307,17 @@ struct ComposerFooter: View {
                     .padding(.leading, 2)
                 }
 
+                if let pulse = store.completionPulse {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(pulse.text)
+                            .font(.caption2.weight(.medium))
+                    }
+                    .foregroundStyle(Brand.accent)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                }
+
                 Spacer()
 
                 Text("⌘↵ 发送 · ⇧↵ 换行")
@@ -1325,6 +1330,7 @@ struct ComposerFooter: View {
         .padding(.vertical, 1)
         .motion(Motion.snappy, value: store.isGenerating)
         .motion(Motion.fade, value: generatingStatusText)
+        .motion(Motion.fade, value: store.completionPulse?.id)
     }
 
     private var generatingStatusText: String {
@@ -1338,17 +1344,29 @@ struct ComposerFooter: View {
     }
 }
 
-/// 无感状态提示：悬浮在内容顶部，不占据布局高度、不推动对话区，几秒后自动淡出。
+/// 无感状态提示：悬浮在内容顶部，不占据布局高度、不推动对话区；由 Store 队列负责去重、排队与自动淡出。
 struct StatusToastView: View {
-    let text: String
+    let toast: StatusToastItem
     let onClose: () -> Void
+
+    private var tint: Color {
+        switch toast.kind {
+        case .failure: return .orange
+        case .success: return Brand.accent
+        case .progress, .info: return Brand.accent
+        }
+    }
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: "info.circle")
-                .font(.caption)
-                .foregroundStyle(Brand.accent)
-            Text(text)
+            if toast.kind == .progress {
+                LamplitBreathingGlyph(icon: toast.kind.icon, tint: tint, size: 11.5)
+            } else {
+                Image(systemName: toast.kind.icon)
+                    .font(.caption)
+                    .foregroundStyle(tint)
+            }
+            Text(toast.text)
                 .font(.caption)
                 .foregroundStyle(.primary.opacity(0.86))
                 .lineLimit(2)

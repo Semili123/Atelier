@@ -2,16 +2,30 @@ import AppKit
 import UniformTypeIdentifiers
 import SwiftUI
 
+/// 侧栏折叠状态的本机持久化：用字符串数组存入 UserDefaults，重启后恢复。
+enum SidebarCollapseStore {
+    static let collapsedCardsKey = "atelier.native.sidebar.collapsedCards.v1"
+    static let expandedArchivedCardsKey = "atelier.native.sidebar.expandedArchivedCards.v1"
+
+    static func load(key: String, defaults: UserDefaults = .standard) -> Set<String> {
+        Set(defaults.stringArray(forKey: key) ?? [])
+    }
+
+    static func save(_ ids: Set<String>, key: String, defaults: UserDefaults = .standard) {
+        defaults.set(ids.sorted(), forKey: key)
+    }
+}
+
 /// 统一侧栏：以人物卡为一级分组，卡片下方直接列出属于它的游玩会话；
 /// 搜索同时匹配卡名/标签/描述和会话标题/预览，不再有「游玩 / 卡片」两套并列视图。
 struct SidebarView: View {
     @EnvironmentObject var store: Store
-    @State private var collapsedCards: Set<String> = []
+    @State private var collapsedCards: Set<String> = SidebarCollapseStore.load(key: SidebarCollapseStore.collapsedCardsKey)
     @State private var pendingDeleteCard: CharacterCard? = nil
     @State private var renameTarget: SessionItem? = nil
     @State private var renameText: String = ""
     @State private var deleteSessionTarget: SessionItem? = nil
-    @State private var expandedArchivedCards: Set<String> = []
+    @State private var expandedArchivedCards: Set<String> = SidebarCollapseStore.load(key: SidebarCollapseStore.expandedArchivedCardsKey)
 
     var body: some View {
         VStack(spacing: 0) {
@@ -287,7 +301,9 @@ struct SidebarView: View {
             }
         }
         .onChange(of: store.selectedCharacterId) { _, newId in
-            if let id = newId { collapsedCards.remove(id) }
+            if let id = newId, collapsedCards.remove(id) != nil {
+                persistCollapsedCards()
+            }
         }
     }
 
@@ -318,11 +334,13 @@ struct SidebarView: View {
     }
 
     private func toggleAllCardsCollapsed() {
+        let visibleIDs = Set(visibleCards.map(\.id))
         if allCardsCollapsed {
-            collapsedCards.removeAll()
+            collapsedCards.subtract(visibleIDs)
         } else {
-            collapsedCards = Set(visibleCards.map(\.id))
+            collapsedCards.formUnion(visibleIDs)
         }
+        persistCollapsedCards()
     }
 
     private func toggleArchived(_ cardId: String) {
@@ -331,6 +349,15 @@ struct SidebarView: View {
         } else {
             expandedArchivedCards.insert(cardId)
         }
+        persistExpandedArchivedCards()
+    }
+
+    private func persistCollapsedCards() {
+        SidebarCollapseStore.save(collapsedCards, key: SidebarCollapseStore.collapsedCardsKey)
+    }
+
+    private func persistExpandedArchivedCards() {
+        SidebarCollapseStore.save(expandedArchivedCards, key: SidebarCollapseStore.expandedArchivedCardsKey)
     }
 
     private var query: String { store.sidebarQuery.trimmingCharacters(in: .whitespaces) }
@@ -370,6 +397,7 @@ struct SidebarView: View {
         } else {
             collapsedCards.insert(cardId)
         }
+        persistCollapsedCards()
     }
 
     private var visibleCards: [CharacterCard] {
