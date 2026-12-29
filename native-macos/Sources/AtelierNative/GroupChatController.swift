@@ -147,7 +147,8 @@ extension Store {
             extensions: extensions, textRules: resolvedRegexRules(for: session), model: currentModelForSession,
             contextBudgetRatio: max(0.5, contextBudgetRatio), ragTopK: ragTopK,
             vectorEnabled: vectorSearchEnabled, sessionMessages: history,
-            loreScanDepth: loreScanDepth, loreBudgetRatio: loreBudgetRatio, loreMaxEntries: loreMaxEntries
+            loreScanDepth: loreScanDepth, loreBudgetRatio: loreBudgetRatio, loreMaxEntries: loreMaxEntries,
+            writingSkillBlock: writingSkillBlock(for: session)
         ))
     }
 

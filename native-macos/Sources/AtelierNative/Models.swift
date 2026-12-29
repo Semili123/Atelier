@@ -272,6 +272,8 @@ struct SessionItem: Identifiable, Hashable {
     var compactedThroughMessageId: String = ""
     /// 会话级正则启停覆盖：键为 "preset#<索引>" / "card#<索引>"，值 true 启用 / false 停用
     var regexOverrides: [String: Bool] = [:]
+    /// 本局停用的写作 Skill（自定义 Skill id 或世界书 Skill id）
+    var disabledWritingSkillIds: [String] = []
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)

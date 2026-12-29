@@ -147,10 +147,11 @@ enum ToolRegistry {
         ),
         ToolCallSpec(
             name: "load_skill",
-            description: "加载一份内置操作指南（卡作者/变量/正则/预设/调试/人物卡精修/Skill 编写/场景写作 Skill 编写）或用户自定义 Skill，返回具体写法与常见坑。",
+            description: "加载内置操作指南、自定义 Skill 或当前角色卡/预设世界书内嵌的 [skill] Skill。省略 name 列出当前 Agent 可用的 Skill 目录；传入 reference 读取该 Skill 的参考文件（如 references/xxx.md）。",
             parameters: schema(properties: [
-                "name": str("指南名：card-authoring / mvu-authoring / regex-authoring / preset-authoring / debugging / card-polish / skill-authoring / writing-skill-authoring，或自定义 Skill 名称")
-            ], required: ["name"]),
+                "name": str("Skill 名称：内置指南（card-authoring / mvu-authoring / regex-authoring / preset-authoring / debugging / card-polish / skill-authoring / writing-skill-authoring）、自定义 Skill 名称或世界书 Skill 名称；省略则列出目录"),
+                "reference": str("可选：该 Skill 的参考文件相对路径，例如 references/xxx.md")
+            ], required: []),
             readOnly: true
         ),
         ToolCallSpec(
@@ -653,11 +654,13 @@ extension Store {
             return lines.joined(separator: "\n")
 
         case "load_skill":
-            let key = JSONField.string(args["name"]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if let guide = Store.builtinSkillGuides[key] { return guide }
-            if let custom = customSkills.first(where: { $0.name.lowercased() == key || $0.id.lowercased() == key }) { return custom.content }
-            let names = Store.builtinSkillGuides.keys.sorted() + customSkills.map(\.name)
-            return "未找到指南「\(key)」。可用指南：\(names.joined(separator: "、"))"
+            let agent = sink == .card ? "card" : "debug"
+            return loadSkillResult(
+                name: JSONField.string(args["name"]),
+                reference: JSONField.string(args["reference"]),
+                agent: agent,
+                sessionKey: sessionKey
+            )
 
         case "write_guide":
             let text = JSONField.string(args["text"]).trimmingCharacters(in: .whitespacesAndNewlines)

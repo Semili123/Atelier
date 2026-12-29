@@ -50,7 +50,8 @@ extension Store {
             mvuStatData: session?.mvuStatData ?? [:],
             worldEmbeddings: embCtx.world,
             ragEmbeddings: embCtx.rag,
-            injections: activePromptInjections(for: session) + pluginManager.beforePromptInjections()
+            injections: activePromptInjections(for: session) + pluginManager.beforePromptInjections(),
+            writingSkillBlock: writingSkillBlock(for: session)
         ))
         let hooked = applyExtensionBeforePrompt(result, characterName: character.name, userName: persona?.name ?? personaName)
         promptDiagnostics = hooked.diagnostics

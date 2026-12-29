@@ -713,7 +713,8 @@ final class Store: ObservableObject {
             compactedThroughMessageId: JSONField.string(s["compactedThroughMessageId"]),
             regexOverrides: (s["regexOverrides"] as? [String: Any])?.reduce(into: [String: Bool]()) { out, pair in
                 out[pair.key] = JSONField.bool(pair.value)
-            } ?? [:]
+            } ?? [:],
+            disabledWritingSkillIds: JSONField.list(s["disabledWritingSkillIds"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
         )
     }
 
@@ -1848,6 +1849,7 @@ final class Store: ObservableObject {
         if !session.autoCheckResults.isEmpty { current["autoCheckResults"] = session.autoCheckResults.map { $0.toDict() } } else { current.removeValue(forKey: "autoCheckResults") }
         if !session.compactedThroughMessageId.isEmpty { current["compactedThroughMessageId"] = session.compactedThroughMessageId } else { current.removeValue(forKey: "compactedThroughMessageId") }
         if !session.regexOverrides.isEmpty { current["regexOverrides"] = session.regexOverrides } else { current.removeValue(forKey: "regexOverrides") }
+        if !session.disabledWritingSkillIds.isEmpty { current["disabledWritingSkillIds"] = session.disabledWritingSkillIds } else { current.removeValue(forKey: "disabledWritingSkillIds") }
         if let binding = session.contextBinding {
             var bd: [String: Any] = ["personaId": binding.personaId, "worldBookIds": binding.worldBookIds, "promptOverrides": binding.promptOverrides]
             if binding.personaId.isEmpty && binding.worldBookIds.isEmpty && binding.promptOverrides.isEmpty { bd = [:] }
@@ -3957,6 +3959,79 @@ enum SelfTest {
         let cardExport = CardTools.exportDict(for: isoStore.characters.first(where: { $0.id == "char-iso-test" }) ?? isoCard)
         let cardRegexRound = RegexRuleCodec.parseRules(JSONField.dict(JSONField.dict(cardExport["data"])["extensions"])["regex_scripts"], idPrefix: "round")
         check(layerPresetRound?.regexScripts.count == 1 && layerPresetRound?.regexScripts.first?.name == "预设层" && cardRegexRound.count == 1 && cardRegexRound.first?.name == "卡片层", "0.8.29 预设/角色卡导出携带并还原 extensions.regex_scripts")
+
+        // 0.8.30 Skill 体系对齐：元数据/参考文件/导入/世界书 [skill]/主对话写作注入
+        let smOK = isoStore.addCustomSkill(
+            name: "测试写作Skill", content: "WRITING_MARKER_BODY",
+            summary: "写作摘要", purpose: "writing",
+            references: [SkillReference(path: "references/a.md", content: "REF_MARKER_A")],
+            modelInvocable: true, userInvocable: true
+        )
+        let wSkill = isoStore.customSkills.first(where: { $0.name == "测试写作Skill" })
+        check(smOK && wSkill?.summary == "写作摘要" && wSkill?.purpose == "writing" && wSkill?.purposeLabel == "写作（主对话）" && wSkill?.references.first?.path == "references/a.md" && wSkill?.source == "user", "0.8.30 自定义 Skill 支持简介/用途/模型与用户开关/参考文件")
+        let refReject = isoStore.upsertSkillReference(skillId: wSkill?.id ?? "", path: "../evil.md", content: "x")
+            && isoStore.upsertSkillReference(skillId: wSkill?.id ?? "", path: "prompts/a.md", content: "x")
+            && isoStore.upsertSkillReference(skillId: wSkill?.id ?? "", path: "references/b.txt", content: "x")
+        let refSecond = !refReject && isoStore.upsertSkillReference(skillId: wSkill?.id ?? "", path: "references/b.md", content: "REF_MARKER_B")
+        check(!refReject && refSecond && isoStore.customSkills.first(where: { $0.id == wSkill?.id })?.references.count == 2, "0.8.30 参考文件仅允许 references/*.md 且可追加覆盖")
+        let loadedRef = isoStore.loadSkillResult(name: "测试写作Skill", reference: "references/a.md", agent: "card", sessionKey: isoStore.currentSession?.key)
+        let loadedMain = isoStore.loadSkillResult(name: "测试写作Skill", reference: "", agent: "card", sessionKey: isoStore.currentSession?.key)
+        let loadedMissing = isoStore.loadSkillResult(name: "测试写作Skill", reference: "references/zzz.md", agent: "card", sessionKey: isoStore.currentSession?.key)
+        let catalogText = isoStore.loadSkillResult(name: "", reference: "", agent: "card", sessionKey: isoStore.currentSession?.key)
+        check(loadedRef == "REF_MARKER_A" && loadedMain.contains("WRITING_MARKER_BODY") && loadedMain.contains("references/a.md") && loadedMain.contains("references/b.md") && loadedMissing.contains("没有参考文件") && catalogText.contains("测试写作Skill") && catalogText.contains("card-authoring"), "0.8.30 load_skill 返回 <skill_content> 目录与参考文件，无 name 时列出 Skill 目录")
+        let oldSkillJSON = #"{"id":"old1","name":"旧Skill","content":"旧正文"}"#.data(using: .utf8)!
+        let oldDecoded = try? JSONDecoder().decode(CustomSkill.self, from: oldSkillJSON)
+        check(oldDecoded?.purpose == "card" && oldDecoded?.modelInvocable == true && oldDecoded?.summary == "" && oldDecoded?.source == "user", "0.8.30 旧版 customSkills 数据兼容解码默认值")
+        let cardOnlyAdded = isoStore.addCustomSkill(name: "测试卡片Skill", content: "CARD_ONLY", summary: "c", purpose: "card", references: [], modelInvocable: true, userInvocable: true)
+        let bgAdded = isoStore.addCustomSkill(name: "测试后台Skill", content: "BG_ONLY", summary: "b", purpose: "background", references: [], modelInvocable: true, userInvocable: true)
+        let bgDeniedForCard = isoStore.loadSkillResult(name: "测试后台Skill", reference: "", agent: "card", sessionKey: isoStore.currentSession?.key)
+        let bgAllowedForDebug = isoStore.loadSkillResult(name: "测试后台Skill", reference: "", agent: "debug", sessionKey: isoStore.currentSession?.key)
+        let cardCatalog = isoStore.loadSkillResult(name: "", reference: "", agent: "card", sessionKey: isoStore.currentSession?.key)
+        let debugCatalog = isoStore.loadSkillResult(name: "", reference: "", agent: "debug", sessionKey: isoStore.currentSession?.key)
+        check(cardOnlyAdded && bgAdded && bgDeniedForCard.contains("未分配给当前 Agent") && bgAllowedForDebug.contains("BG_ONLY") && !cardCatalog.contains("测试后台Skill") && debugCatalog.contains("测试后台Skill"), "0.8.30 Skill 按用途分配：background 仅调试 Agent 可读并在目录中过滤")
+        let skillBlockOn = isoStore.writingSkillBlock(for: isoStore.currentSession)
+        let isoKey = isoStore.currentSession?.key ?? ""
+        isoStore.mutateSession(key: isoKey) { sess in
+            if let wid = wSkill?.id, !sess.disabledWritingSkillIds.contains(wid) { sess.disabledWritingSkillIds.append(wid) }
+        }
+        let skillBlockOff = isoStore.writingSkillBlock(for: isoStore.currentSession)
+        isoStore.mutateSession(key: isoKey) { sess in sess.disabledWritingSkillIds.removeAll() }
+        check(skillBlockOn.contains("WRITING_MARKER_BODY") && !skillBlockOn.contains("CARD_ONLY") && !skillBlockOn.contains("BG_ONLY") && !skillBlockOff.contains("WRITING_MARKER_BODY") && skillBlockOn.contains("references/a.md"), "0.8.30 写作 Skill 注入主对话，仅写作类生效且可逐局关闭")
+        let fmParsed = SkillImporter.parseSKILLMD("---\nname: 剑气解析\ndescription: 描述招式\ndisable-model-invocation: true\npurpose: writing\n---\n# 正文\nSKILL_FM_BODY")
+        check(fmParsed?.name == "剑气解析" && fmParsed?.description == "描述招式" && fmParsed?.modelInvocable == false && fmParsed?.purpose == "writing" && fmParsed?.body.contains("SKILL_FM_BODY") == true, "0.8.30 SKILL.md frontmatter 解析名称/简介/purpose/disable-model-invocation")
+        let wbParsedSkill = Store.parseWorldbookSkillTag("[skill] 剑法精要")
+        let wbParsedRef = Store.parseWorldbookSkillTag("[skill-ref:剑法精要] 招式表")
+        let wbParsedRefTypo = Store.parseWorldbookSkillTag("[skill-refernce:剑法精要] 心法")
+        let wbParsedPlain = Store.parseWorldbookSkillTag("普通世界书条目")
+        check(wbParsedSkill?.kind == "skill" && wbParsedSkill?.name == "剑法精要" && wbParsedRef?.kind == "reference" && wbParsedRef?.name == "剑法精要|招式表" && wbParsedRefTypo?.kind == "reference" && wbParsedPlain == nil, "0.8.30 世界书 Skill 标记解析支持 [skill] 与 [skill-ref:父]/[skill-refernce:父]")
+        if let activeSess = isoStore.sessions.first(where: { $0.characterId == "char-iso-test" && !$0.isArchived }), isoStore.currentSession?.characterId != "char-iso-test" {
+            isoStore.selectSession(activeSess)
+        }
+        if let ci = isoStore.characters.firstIndex(where: { $0.id == (isoStore.currentSession?.characterId ?? "") && $0.id == "char-iso-test" }) {
+            let appended = [
+                LoreEntry(id: "wb-skill-t1", title: "[skill] 剑法精要", keys: ["剑"], content: "WB_SKILL_BODY"),
+                LoreEntry(id: "wb-skill-t2", title: "[skill-ref:剑法精要] 招式表", keys: ["招"], content: "WB_REF_BODY")
+            ]
+            isoStore.characters[ci].loreEntries.append(contentsOf: appended)
+            let wbSkills = isoStore.worldbookSkills(for: isoStore.currentSession)
+            let wbSkill = wbSkills.first(where: { $0.name == "剑法精要" })
+            let wbBlock = isoStore.writingSkillBlock(for: isoStore.currentSession)
+            let wbLoadedRef = isoStore.loadSkillResult(name: "剑法精要", reference: "references/招式表.md", agent: "card", sessionKey: isoStore.currentSession?.key)
+            check(wbSkill != nil && wbSkill?.source == "worldbook" && wbSkill?.purpose == "writing" && wbSkill?.references.first?.content == "WB_REF_BODY" && wbBlock.contains("WB_SKILL_BODY") && wbBlock.contains("references/招式表.md") && wbLoadedRef == "WB_REF_BODY", "0.8.30 世界书 [skill] 条目转为写作 Skill 并挂接 [skill-ref] 参考文件")
+            isoStore.characters[ci].loreEntries.removeAll { $0.id == "wb-skill-t1" || $0.id == "wb-skill-t2" }
+        } else {
+            check(false, "0.8.30 世界书 Skill 测试需要 isoCard")
+        }
+        let skillMDText = "---\nname: 导入测试\ndescription: 文件导入摘要\npurpose: background\n---\n# 导入正文\nIMPORTED_BODY"
+        let skillMDURL = tmpRoot.appendingPathComponent("SKILL.md")
+        try? skillMDText.write(to: skillMDURL, atomically: true, encoding: .utf8)
+        let importedSkillOK = isoStore.importSkill(from: skillMDURL)
+        let importedSkill = isoStore.customSkills.first(where: { $0.name == "导入测试" })
+        check(importedSkillOK && importedSkill?.purpose == "background" && importedSkill?.summary == "文件导入摘要" && importedSkill?.content.contains("IMPORTED_BODY") == true, "0.8.30 从 SKILL.md 文件导入 Skill（含 frontmatter 元数据）")
+        if let sid = wSkill?.id { isoStore.deleteCustomSkill(sid) }
+        if let i = isoStore.customSkills.firstIndex(where: { $0.name == "测试卡片Skill" }) { isoStore.deleteCustomSkill(isoStore.customSkills[i].id) }
+        if let i = isoStore.customSkills.firstIndex(where: { $0.name == "测试后台Skill" }) { isoStore.deleteCustomSkill(isoStore.customSkills[i].id) }
+        if let i = isoStore.customSkills.firstIndex(where: { $0.name == "导入测试" }) { isoStore.deleteCustomSkill(isoStore.customSkills[i].id) }
 
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1

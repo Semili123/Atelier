@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 // MARK: - 右侧工具面板：首页（灯下列表风格）
@@ -460,29 +461,53 @@ struct SkillLibraryPanel: View {
     @EnvironmentObject var store: Store
     @State private var name = ""
     @State private var content = ""
+    @State private var summary = ""
+    @State private var purpose = "card"
+    @State private var modelInvocable = true
+    @State private var userInvocable = true
+    @State private var refSkillId = ""
+    @State private var refPath = ""
+    @State private var refContent = ""
     @State private var message = ""
+    private let purposes = [("card", "卡片"), ("writing", "写作"), ("background", "后台")]
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                panelTitle("Skill 库", "内置写作指南与自定义 Skill。改卡工作台与调试 Agent 可通过工具 load_skill 按名称读取。", icon: "books.vertical.fill")
-                if !message.isEmpty { SettingsNotice(text: message, isError: false) }
+                panelTitle("Skill 库", "内置指南、自定义 Skill 与世界书 [skill] 条目。改卡工作台/调试 Agent 可用 load_skill 按目录读取并加载参考文件；写作类 Skill 会自动注入本局主对话。", icon: "books.vertical.fill")
+                if !message.isEmpty { SettingsNotice(text: message, isError: message.contains("失败") || message.contains("不能") || message.contains("已存在") || message.contains("请先")) }
+                if let banner = store.statusBanner, !banner.isEmpty {
+                    Text(banner).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                }
 
                 VStack(alignment: .leading, spacing: 7) {
                     Text("新增自定义 Skill").font(.system(size: 12, weight: .semibold))
                     TextField("名称（例如：古风对白规范）", text: $name)
-                        .textFieldStyle(.plain)
-                        .settingsFieldBackground()
-                    TextField("内容：给模型的指南正文", text: $content, axis: .vertical)
+                        .textFieldStyle(.plain).settingsFieldBackground()
+                    TextField("简介（可选：AI 选择 Skill 时看到的摘要）", text: $summary)
+                        .textFieldStyle(.plain).settingsFieldBackground()
+                    Picker("用途", selection: $purpose) {
+                        ForEach(purposes, id: \.0) { p in Text(p.1).tag(p.0) }
+                    }
+                    .pickerStyle(.segmented)
+                    HStack(spacing: 14) {
+                        Toggle("模型可调用", isOn: $modelInvocable)
+                        Toggle("用户可使用", isOn: $userInvocable)
+                        Spacer()
+                        Button("导入 SKILL.md / zip…") { importSkill() }
+                            .lmButton(.secondary, size: .mini)
+                    }
+                    .font(.caption)
+                    TextField("正文：给模型的指南（支持 SKILL.md frontmatter 写法）", text: $content, axis: .vertical)
                         .lineLimit(3...6)
-                        .textFieldStyle(.plain)
-                        .settingsFieldBackground()
+                        .textFieldStyle(.plain).settingsFieldBackground()
                     HStack {
                         Spacer()
                         Button("添加 Skill") {
-                            if store.addCustomSkill(name: name, content: content) {
-                                message = "已添加 Skill「\(name.trimmingCharacters(in: .whitespacesAndNewlines))」。"
-                                name = ""; content = ""
+                            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if store.addCustomSkill(name: trimmedName, content: content, summary: summary, purpose: purpose, references: [], modelInvocable: modelInvocable, userInvocable: userInvocable) {
+                                message = "已添加 Skill「\(trimmedName)」。"
+                                name = ""; content = ""; summary = ""; purpose = "card"; modelInvocable = true; userInvocable = true
                             } else if let banner = store.statusBanner {
                                 message = banner
                             }
@@ -491,8 +516,30 @@ struct SkillLibraryPanel: View {
                         .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
-                .padding(10)
-                .background(panelBox)
+                .padding(10).background(panelBox)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("世界书 Skill（当前会话可见：\(store.worldbookSkills(for: store.currentSession).count)）")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("在世界书条目标题里写「[skill] 名称」即可成为 Skill；「[skill-ref:父名称] 参考名」会挂到同名 Skill 的参考文件。它们默认作为写作 Skill 注入本局主对话，也可在下方逐项关闭。")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    let wbSkills = store.worldbookSkills(for: store.currentSession)
+                    if wbSkills.isEmpty {
+                        Text("当前角色卡 / 预设 / 绑定世界书里没有 [skill] 条目。").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        ForEach(wbSkills) { s in
+                            HStack {
+                                Image(systemName: "book.pages.fill").font(.system(size: 10)).foregroundStyle(Brand.accent)
+                                Text(s.name).font(.system(size: 12, weight: .semibold))
+                                SettingsTag(text: "世界书", color: .orange)
+                                if !s.references.isEmpty { SettingsTag(text: "\(s.references.count) 个参考文件", color: .gray) }
+                                Spacer()
+                                writingToggle(s)
+                            }
+                            .padding(9).background(panelBox)
+                        }
+                    }
+                }
 
                 VStack(alignment: .leading, spacing: 8) {
                     Text("内置指南（\(Store.builtinSkillGuides.count)）")
@@ -500,19 +547,18 @@ struct SkillLibraryPanel: View {
                     ForEach(Store.builtinSkillGuides.keys.sorted(), id: \.self) { key in
                         DisclosureGroup {
                             Text(Store.builtinSkillGuides[key] ?? "")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.top, 4)
+                                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true).padding(.top, 4)
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "book.closed.fill").font(.system(size: 10)).foregroundStyle(Brand.accent)
                                 Text(key).font(.system(size: 12, weight: .medium))
+                                if let d = Store.builtinSkillSummaries[key] {
+                                    Text(d).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                }
                             }
                         }
-                        .padding(9)
-                        .background(panelBox)
+                        .padding(9).background(panelBox)
                     }
                 }
 
@@ -523,27 +569,94 @@ struct SkillLibraryPanel: View {
                         Text("还没有自定义 Skill。").font(.caption).foregroundStyle(.secondary)
                     } else {
                         ForEach(store.customSkills) { s in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 6) {
                                     Text(s.name).font(.system(size: 12, weight: .semibold))
-                                    SettingsTag(text: "自定义", color: .teal)
+                                    SettingsTag(text: s.purposeLabel, color: s.purpose == "writing" ? .purple : (s.purpose == "background" ? .indigo : .teal))
+                                    if !s.modelInvocable { SettingsTag(text: "关闭模型调用", color: .gray) }
+                                    if !s.userInvocable { SettingsTag(text: "用户不可用", color: .gray) }
                                     Spacer()
+                                    if s.purpose == "writing" { writingToggle(s) }
                                     Button("删除") { store.deleteCustomSkill(s.id) }
                                         .lmButton(.danger, size: .mini)
                                 }
-                                Text(s.content)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(4)
+                                if !s.summary.isEmpty {
+                                    Text(s.summary).font(.caption).foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Text(s.content).font(.caption).foregroundStyle(.secondary).lineLimit(4)
                                     .fixedSize(horizontal: false, vertical: true)
+                                if !s.references.isEmpty {
+                                    Text("参考文件：" + s.references.map(\.path).joined(separator: "、"))
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                }
+                                HStack(spacing: 6) {
+                                    TextField("references/note.md", text: Binding(
+                                        get: { refSkillId == s.id ? refPath : "" },
+                                        set: { refSkillId = s.id; refPath = $0 }
+                                    ))
+                                    .textFieldStyle(.plain).font(.caption).settingsFieldBackground()
+                                    .frame(maxWidth: 190)
+                                    TextField("参考文件内容", text: Binding(
+                                        get: { refSkillId == s.id ? refContent : "" },
+                                        set: { refSkillId = s.id; refContent = $0 }
+                                    ))
+                                    .textFieldStyle(.plain).font(.caption).settingsFieldBackground()
+                                    Button("添加参考") {
+                                        if store.upsertSkillReference(skillId: s.id, path: refPath, content: refContent) {
+                                            message = "已保存参考文件「\(refPath)」。"
+                                            refPath = ""; refContent = ""; refSkillId = ""
+                                        } else if let banner = store.statusBanner { message = banner }
+                                    }.lmButton(.secondary, size: .mini)
+                                    if !s.references.isEmpty {
+                                        Menu("删除参考") {
+                                            ForEach(s.references, id: \.path) { r in
+                                                Button(r.path) {
+                                                    store.deleteSkillReference(skillId: s.id, path: r.path)
+                                                    message = "已删除参考文件「\(r.path)」。"
+                                                }
+                                            }
+                                        }.menuStyle(.borderlessButton).font(.caption).fixedSize()
+                                    }
+                                }
                             }
-                            .padding(9)
-                            .background(panelBox)
+                            .padding(9).background(panelBox)
                         }
                     }
                 }
             }
             .padding(12)
+        }
+    }
+
+    @ViewBuilder
+    private func writingToggle(_ s: CustomSkill) -> some View {
+        let enabled = !(store.currentSession?.disabledWritingSkillIds.contains(s.id) ?? false)
+        Toggle("本局启用", isOn: Binding(
+            get: { enabled },
+            set: { on in
+                guard let key = store.currentSession?.key else { return }
+                store.mutateSession(key: key) { sess in
+                    if on { sess.disabledWritingSkillIds.removeAll { $0 == s.id } }
+                    else if !sess.disabledWritingSkillIds.contains(s.id) { sess.disabledWritingSkillIds.append(s.id) }
+                }
+            }
+        ))
+        .toggleStyle(.switch).controlSize(.mini).font(.caption)
+    }
+
+    private func importSkill() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.init(filenameExtension: "md")!, .zip].compactMap { $0 }
+        panel.allowsOtherFileTypes = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.message = "选择 SKILL.md 或包含 SKILL.md 的 Skill 文件夹压缩包"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if store.importSkill(from: url) {
+            message = store.statusBanner ?? "已导入 Skill。"
+        } else {
+            message = store.statusBanner ?? "导入 Skill 失败。"
         }
     }
 }

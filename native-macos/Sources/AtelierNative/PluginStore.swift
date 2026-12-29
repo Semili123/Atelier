@@ -29,11 +29,74 @@ struct CardMemoryEntry: Identifiable {
     }
 }
 
+struct SkillReference: Identifiable, Hashable, Codable {
+    var path: String
+    var content: String
+    var id: String { path }
+}
+
 struct CustomSkill: Identifiable, Equatable, Codable {
     let id: String
     var name: String
     var content: String
     let createdAt: String
+    var summary: String
+    /// card（改卡工作台/调试 Agent）/ writing（主对话自动注入，也可被 Agent 读取）/ background（调试 Agent）
+    var purpose: String
+    var modelInvocable: Bool
+    var userInvocable: Bool
+    var references: [SkillReference]
+    /// 来源：user（用户新建或导入）/ worldbook（角色卡/预设/世界书内嵌 [skill] 条目）
+    var source: String
+
+    init(id: String, name: String, content: String, createdAt: String, summary: String = "", purpose: String = "card", modelInvocable: Bool = true, userInvocable: Bool = true, references: [SkillReference] = [], source: String = "user") {
+        self.id = id
+        self.name = name
+        self.content = content
+        self.createdAt = createdAt
+        self.summary = summary
+        self.purpose = purpose
+        self.modelInvocable = modelInvocable
+        self.userInvocable = userInvocable
+        self.references = references
+        self.source = source
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, content, createdAt, summary, purpose, modelInvocable, userInvocable, references, source
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        content = try c.decode(String.self, forKey: .content)
+        createdAt = (try? c.decode(String.self, forKey: .createdAt)) ?? ""
+        summary = (try? c.decode(String.self, forKey: .summary)) ?? ""
+        purpose = (try? c.decode(String.self, forKey: .purpose)) ?? "card"
+        modelInvocable = (try? c.decode(Bool.self, forKey: .modelInvocable)) ?? true
+        userInvocable = (try? c.decode(Bool.self, forKey: .userInvocable)) ?? true
+        references = (try? c.decode([SkillReference].self, forKey: .references)) ?? []
+        source = (try? c.decode(String.self, forKey: .source)) ?? "user"
+    }
+
+    var purposeLabel: String {
+        switch purpose {
+        case "writing": return "写作（主对话）"
+        case "background": return "后台 / 调试 Agent"
+        default: return "卡片（工作台/调试）"
+        }
+    }
+
+    /// 该用途 Skill 是否允许指定 Agent 读取：card 工作台/调试，background 调试，writing 全部可读
+    func readable(by agent: String) -> Bool {
+        switch purpose {
+        case "card": return agent == "card" || agent == "debug"
+        case "background": return agent == "debug"
+        case "writing": return true
+        default: return agent == "card" || agent == "debug"
+        }
+    }
 }
 
 struct RegexRuleTemplate: Identifiable {
@@ -159,7 +222,7 @@ extension Store {
     // MARK: Skill 库（自定义技能）
 
     @discardableResult
-    func addCustomSkill(name: String, content: String) -> Bool {
+    func addCustomSkill(name: String, content: String, summary: String = "", purpose: String = "card", references: [SkillReference] = [], modelInvocable: Bool = true, userInvocable: Bool = true) -> Bool {
         let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let c = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !n.isEmpty, !c.isEmpty else { return false }
@@ -167,14 +230,56 @@ extension Store {
             statusBanner = "已有同名 Skill：\(n)"
             return false
         }
-        customSkills.insert(CustomSkill(id: "skill-\(UUID().uuidString.lowercased().prefix(10))", name: n, content: c, createdAt: isoNowString()), at: 0)
+        let validPurpose = ["card", "writing", "background"].contains(purpose) ? purpose : "card"
+        let refs = references.prefix(30).map { SkillReference(path: $0.path, content: $0.content) }
+        customSkills.insert(CustomSkill(id: "skill-\(UUID().uuidString.lowercased().prefix(10))", name: n, content: c, createdAt: isoNowString(), summary: summary.trimmingCharacters(in: .whitespacesAndNewlines), purpose: validPurpose, modelInvocable: modelInvocable, userInvocable: userInvocable, references: Array(refs), source: "user"), at: 0)
         _ = persistMetaSettings()
-        statusBanner = "已添加 Skill「\(n)」，后台工具 load_skill 可以读取它。"
+        statusBanner = "已添加 Skill「\(n)」（\(CustomSkill(id: "", name: "", content: "", createdAt: "", purpose: validPurpose).purposeLabel)），可通过 load_skill 读取。"
         return true
     }
 
     func deleteCustomSkill(_ id: String) {
         customSkills.removeAll { $0.id == id }
+        for i in sessions.indices { sessions[i].disabledWritingSkillIds.removeAll { $0 == id } }
+        _ = persistMetaSettings()
+    }
+
+    func updateCustomSkill(_ id: String, _ mutate: (inout CustomSkill) -> Void) {
+        guard let i = customSkills.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&customSkills[i])
+        if !["card", "writing", "background"].contains(customSkills[i].purpose) { customSkills[i].purpose = "card" }
+        if customSkills[i].references.count > 30 { customSkills[i].references = Array(customSkills[i].references.prefix(30)) }
+        _ = persistMetaSettings()
+    }
+
+    /// 校验并添加/覆盖一条参考文件（路径必须位于 references/ 下、以 .md 结尾，内容 ≤100000 字）。
+    @discardableResult
+    func upsertSkillReference(skillId: String, path rawPath: String, content: String) -> Bool {
+        let normalized = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+            .replacingOccurrences(of: "^\\.?/", with: "", options: .regularExpression)
+        let parts = normalized.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        let validChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-")
+        guard normalized.hasPrefix("references/"), normalized.hasSuffix(".md"), normalized.count > "references/.md".count,
+              parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && $0.unicodeScalars.allSatisfy({ validChars.contains($0) }) }) else {
+            statusBanner = "参考文件路径必须形如 references/xxx.md（仅字母、数字、_ . / -）。"
+            return false
+        }
+        guard content.count <= 100000 else { statusBanner = "参考文件正文不能超过 100000 个字符。"; return false }
+        guard let i = customSkills.firstIndex(where: { $0.id == skillId }) else { return false }
+        if let ri = customSkills[i].references.firstIndex(where: { $0.path == normalized }) {
+            customSkills[i].references[ri].content = content
+        } else {
+            guard customSkills[i].references.count < 30 else { statusBanner = "每个 Skill 最多附带 30 个参考文件。"; return false }
+            customSkills[i].references.append(SkillReference(path: normalized, content: content))
+        }
+        _ = persistMetaSettings()
+        return true
+    }
+
+    func deleteSkillReference(skillId: String, path: String) {
+        guard let i = customSkills.firstIndex(where: { $0.id == skillId }) else { return }
+        customSkills[i].references.removeAll { $0.path == path }
         _ = persistMetaSettings()
     }
 

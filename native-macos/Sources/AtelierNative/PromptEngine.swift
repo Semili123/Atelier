@@ -572,6 +572,8 @@ enum PromptEngine {
         var ragEmbeddings: [String: [Double]] = [:]
         /// 扩展注入的提示词段落（Guide 队列、权威检定结果等），按优先级分配预算并按 position 注入 system / depth。
         var injections: [PromptInjection] = []
+        /// 本局启用的写作 Skill 合并文本（自定义 writing + 世界书 [skill] 条目）
+        var writingSkillBlock: String = ""
     }
 
     static func assemble(_ input: Input) -> PromptBuilder.Result {
@@ -780,6 +782,8 @@ enum PromptEngine {
 
         let mvuBlock = input.mvuSnapshot.trimmingCharacters(in: .whitespacesAndNewlines)
         addSection("mvu", "当前状态变量", mvuBlock)
+        let writingSkillText = input.writingSkillBlock.trimmingCharacters(in: .whitespacesAndNewlines)
+        addSection("writing-skills", "写作 Skill", writingSkillText)
 
         // 8.5) 扩展注入段落：按优先级排序分配 token 预算，position=system 进入系统提示词，position=depth 进入聊天历史深度注入
         var injectionBudget = max(120, min(2000, totalBudget / 100 * 3))
@@ -858,6 +862,7 @@ enum PromptEngine {
             if !extText.isEmpty { systemParts.append(extText) }
             if !extraSystemBlock.isEmpty { systemParts.append(extraSystemBlock) }
             if !mvuBlock.isEmpty { systemParts.append(mvuBlock) }
+            if !writingSkillText.isEmpty { systemParts.append(writingSkillText) }
             systemParts.append(contentsOf: injectionSystemParts)
             for (idx, p) in legacyPresetParts.enumerated() {
                 sections.append(PromptSectionDiag(id: "preset-\(idx)", name: p.name, chars: p.text.count, tokens: TokenEstimator.estimate(p.text), included: true, detail: ""))
@@ -962,6 +967,7 @@ enum PromptEngine {
             if !extText.isEmpty { pushText(extText) }
             if !extraSystemBlock.isEmpty { pushText(extraSystemBlock) }
             if !mvuBlock.isEmpty { pushText(mvuBlock) }
+            if !writingSkillText.isEmpty { pushText(writingSkillText) }
             for p in injectionSystemParts { pushText(p) }
         }
 
