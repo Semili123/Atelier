@@ -63,8 +63,8 @@ struct RootSplitView: View {
                             Button("导入人物卡（PNG / JSON）…") { importCardFromPanel() }
                             Divider()
                             Button("全局消息搜索…") { store.showGlobalSearch = true }
-                            Button(store.currentSession?.isTemporary == true ? "退出临时聊天" : "开启临时聊天") {
-                                if store.currentSession?.isTemporary == true { store.exitTemporaryChat() } else { store.startTemporaryChat() }
+                            Button(store.hasActiveTemporarySession ? "退出临时聊天" : "开启临时聊天") {
+                                if store.hasActiveTemporarySession { store.exitTemporaryChat() } else { store.startTemporaryChat() }
                             }
                             Button("导出当前会话为 SillyTavern JSON…") { store.exportCurrentSessionAsST(jsonl: false) }
                             Button("导出当前会话为 SillyTavern JSONL…") { store.exportCurrentSessionAsST(jsonl: true) }

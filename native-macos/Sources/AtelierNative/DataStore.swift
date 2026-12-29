@@ -206,6 +206,7 @@ final class Store: ObservableObject {
     @Published var translationStyle: String = "忠实"
     @Published var showGlobalSearch: Bool = false
     @Published var perfRecords: [PerfRecord] = []
+    @Published var launchDurationSeconds: Double = 0
     @Published var tempChatBackupSessionKey: String? = nil
     @Published var groupAutoChainRemaining: Int = 0
     var generationStartTime: Date? = nil
@@ -278,6 +279,7 @@ final class Store: ObservableObject {
     }
 
     init() {
+        let launchStartedAt = AppLaunchClock.startedAt
         let custom = ProcessInfo.processInfo.environment["ATELIER_DATA_DIR"]
         self.dataDirectory = custom.map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/com.atelier.mac")
@@ -298,6 +300,8 @@ final class Store: ObservableObject {
         galleryAutoIllustrate = UserDefaults.standard.bool(forKey: Store.galleryAutoDefaultsKey)
         loadFromDisk()
         installBuiltInPresetsIfNeeded()
+        purgeTemporarySessionsOnLaunch()
+        launchDurationSeconds = max(0, ProcessInfo.processInfo.systemUptime - launchStartedAt)
         announceLocalSecretStorageIfNeeded()
     }
 
@@ -439,6 +443,9 @@ final class Store: ObservableObject {
             autoNPCProfiles = JSONField.bool(settings["autoNPCProfiles"])
             npcProfileInjection = JSONField.bool(settings["npcProfileInjection"], default: true)
             autoCaptionImages = JSONField.bool(settings["autoCaptionImages"])
+            let backupKey = JSONField.string(settings["tempChatBackupSessionKey"])
+            tempChatBackupSessionKey = backupKey.isEmpty ? nil : backupKey
+            perfRecords = PerfRecord.parseList(settings["perfRecords"])
             audiobookAutoNext = JSONField.bool(settings["audiobookAutoNext"])
             if let map = settings["ttsCharacterVoices"] as? [String: Any] {
                 ttsCharacterVoices = map.reduce(into: [String: String]()) { out, pair in
@@ -533,7 +540,8 @@ final class Store: ObservableObject {
                     repetitionPenalty: max(0.5, min(2, JSONField.double(p["repetitionPenalty"], default: 1.0))),
                     seed: p["seed"] == nil ? nil : JSONField.int(p["seed"], default: 0),
                     stopSequences: JSONField.list(p["stopSequences"]).map { JSONField.string($0) }.filter { !$0.isEmpty },
-                    regexScripts: RegexRuleCodec.parseRules(p["regexScripts"], idPrefix: "preset-\(pid)-regex")
+                    regexScripts: RegexRuleCodec.parseRules(p["regexScripts"], idPrefix: "preset-\(pid)-regex"),
+                    postProcessing: JSONField.string(p["postProcessing"]).isEmpty ? JSONField.string(p["post_processing"]) : JSONField.string(p["postProcessing"])
                 )
             }
             worldBooks = JSONField.list(lib["worldBooks"]).compactMap { raw in
@@ -2285,7 +2293,7 @@ final class Store: ObservableObject {
                 }
             }
             _ = persistSession(key: session.key)
-            if autoCaptionImages {
+            if autoCaptionImages || session.autoCaptionImages {
                 let targetId = replaceMessageId ?? live.messages.last(where: { !$0.imageURLs.isEmpty })?.id ?? ""
                 if !targetId.isEmpty {
                     Task { [weak self] in await self?.captionImage(messageId: targetId) }

@@ -355,6 +355,18 @@ struct NativeReadingView: NSViewRepresentable {
                     )
                     let text = RegexTextEngine.applyDisplay(sanitized, rules: view.displayRules, role: msg.role, depth: view.messages.count - 1 - idx, charName: regexChar, userName: view.personaName)
                     attr.append(self.dialogueStyledString(text + "\n", font: bodyFont, color: NSColor.labelColor, paragraphStyle: style, dialogueColor: dialogueColor))
+                    if !msg.translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let tStyle = NSMutableParagraphStyle()
+                        tStyle.lineSpacing = 3
+                        tStyle.paragraphSpacing = 12
+                        tStyle.lineBreakMode = .byWordWrapping
+                        let tFont = NSFont.systemFont(ofSize: max(11, bodyFont.pointSize - 1.5))
+                        attr.append(NSAttributedString(string: "【译文】\(msg.translation)\n", attributes: [
+                            .font: tFont,
+                            .foregroundColor: NSColor.secondaryLabelColor,
+                            .paragraphStyle: tStyle
+                        ]))
+                    }
 
                     for url in msg.imageURLs {
                         if let image = NSImage(contentsOf: url) {

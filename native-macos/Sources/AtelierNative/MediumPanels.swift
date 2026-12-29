@@ -298,7 +298,7 @@ struct BookmarksPanel: View {
 
                 Divider()
                 Text("临时聊天").font(.system(size: 12, weight: .semibold))
-                if store.currentSession?.isTemporary == true {
+                if store.hasActiveTemporarySession {
                     Button("退出并删除临时聊天") { store.exitTemporaryChat() }
                         .lmButton(.danger, size: .small)
                 } else {
@@ -306,7 +306,7 @@ struct BookmarksPanel: View {
                         .lmButton(.soft, size: .small)
                         .disabled(store.currentSession == nil)
                 }
-                Text("临时聊天会复制当前上下文用于试演，退出即删除，不保留在会话列表。")
+                Text("临时聊天会复制当前上下文用于试演，退出即删除；若中途切回正式会话，侧栏仍会标出临时会话，可从菜单退出清理。")
                     .font(.caption2).foregroundStyle(.tertiary)
 
                 Divider()
@@ -389,9 +389,9 @@ struct PerformancePanel: View {
                 }
                 HStack(spacing: 8) {
                     metricCard("常驻内存", String(format: "%.0f MB", PerformanceMetrics.residentMemoryMB()))
-                    metricCard("启动时长", String(format: "%.1f s", ProcessInfo.processInfo.systemUptime))
+                    metricCard("启动时长", String(format: "%.0f ms", store.launchDurationSeconds * 1000))
                     Spacer()
-                    Button("清空记录") { store.perfRecords.removeAll(); store.lastPromptTurnsForPerf = [] }
+                    Button("清空记录") { store.perfRecords.removeAll(); store.lastPromptTurnsForPerf = []; _ = store.persistMetaSettings() }
                         .lmButton(.soft, size: .mini)
                 }
                 if store.perfRecords.isEmpty {

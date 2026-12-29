@@ -46,6 +46,7 @@ extension Store {
             ]
             if let seed = p.seed { d["seed"] = seed }
             if !p.regexScripts.isEmpty { d["regexScripts"] = RegexRuleCodec.storedArray(p.regexScripts) }
+            if !p.postProcessing.isEmpty { d["post_processing"] = p.postProcessing }
             d["prompts"] = p.prompts.map { item -> [String: Any] in
                 var pd: [String: Any] = [
                     "id": item.id, "identifier": item.identifier, "name": item.name, "role": item.role, "content": item.content,
@@ -53,7 +54,7 @@ extension Store {
                     "injection_depth": item.injectionDepth
                 ]
                 if item.marker { pd["marker"] = true }
-                if item.forbidOverwrite { pd["forbid_overwrite"] = true }
+                if item.forbidOverwrite { pd["forbid_overwrite"] = true; pd["forbid_overrides"] = true }
                 return pd
             }
             return d
@@ -141,6 +142,8 @@ extension Store {
         settings["npcProfileInjection"] = npcProfileInjection
         settings["audiobookAutoNext"] = audiobookAutoNext
         settings["autoCaptionImages"] = autoCaptionImages
+        settings["tempChatBackupSessionKey"] = tempChatBackupSessionKey ?? ""
+        settings["perfRecords"] = perfRecords.map { $0.toDict() }
         settings["dialogueHighlight"] = dialogueHighlight
         settings["dialogueHighlightStyle"] = dialogueHighlightStyle
         settings["backgroundEngine"] = backgroundPreferences.toDict()

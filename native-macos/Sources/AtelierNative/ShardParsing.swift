@@ -27,6 +27,29 @@ enum ShardParsing {
             let secondary = JSONField.list(e["secondaryKeys"]).isEmpty ? JSONField.list(e["keysecondary"]).isEmpty ? JSONField.list(e["secondary_keys"]) : JSONField.list(e["keysecondary"]) : JSONField.list(e["secondaryKeys"])
             let secondaryResolved: [Any] = secondary.isEmpty ? JSONField.string(e["keysecondary"]).split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "\n" }).map { String($0.trimmingCharacters(in: .whitespaces)) } : secondary
             let triggers = JSONField.list(e["triggers"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
+            let ext = JSONField.dict(e["extensions"])
+            func extValue(_ camel: String, _ snake: String) -> Any? {
+                if let v = e[camel] { return v }
+                if let v = e[snake] { return v }
+                if let v = ext[camel] { return v }
+                return ext[snake]
+            }
+            let automationIdRaw = JSONField.string(extValue("automationId", "automation_id"))
+            let groupOverrideRaw = JSONField.bool(extValue("groupOverride", "group_override"), default: false)
+            let useGroupScoringRaw = JSONField.bool(extValue("useGroupScoring", "use_group_scoring"), default: false)
+            let groupScoringRaw = JSONField.string(extValue("groupScoring", "group_scoring"))
+            let groupWeightRaw = extValue("groupWeight", "group_weight")
+            let delayRaw = extValue("delayUntilRecursion", "delay_until_recursion")
+            let delayUntilRecursion: Int = {
+                if let n = delayRaw as? NSNumber {
+                    if CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue ? 1 : 0 }
+                    return max(0, n.intValue)
+                }
+                if let b = delayRaw as? Bool { return b ? 1 : 0 }
+                return max(0, JSONField.int(delayRaw, default: 0))
+            }()
+            let groupRaw = extValue("group", "group")
+            let groupName = JSONField.string(groupRaw).isEmpty ? JSONField.string(e["group"]) : JSONField.string(groupRaw)
             let probabilityRaw: Any? = e["useProbability"] == nil ? e["probability"] : (JSONField.bool(e["useProbability"]) ? e["probability"] : 100)
             let probability = max(1, min(100, JSONField.int(probabilityRaw, default: 100)))
             let enabled: Bool
@@ -47,8 +70,8 @@ enum ShardParsing {
                 role: JSONField.int(e["role"], default: 0),
                 order: JSONField.int(e["order"], default: JSONField.int(e["insertion_order"], default: 100)),
                 probability: probability,
-                group: JSONField.string(e["group"]),
-                groupWeight: max(1, JSONField.int(e["groupWeight"], default: 100)),
+                group: groupName,
+                groupWeight: max(1, JSONField.int(groupWeightRaw ?? e["groupWeight"], default: 100)),
                 sticky: max(0, JSONField.int(e["sticky"], default: 0)),
                 cooldown: max(0, JSONField.int(e["cooldown"], default: 0)),
                 delay: max(0, JSONField.int(e["delay"], default: 0)),
@@ -58,11 +81,11 @@ enum ShardParsing {
                 preventRecursion: JSONField.bool(e["preventRecursion"], default: false),
                 triggers: triggers,
                 vectorized: JSONField.bool(e["vectorized"], default: false),
-                automationId: JSONField.string(e["automationId"]),
-                groupOverride: JSONField.bool(e["groupOverride"], default: false),
-                useGroupScoring: JSONField.bool(e["useGroupScoring"], default: false),
-                groupScoring: JSONField.string(e["groupScoring"]),
-                delayUntilRecursion: max(0, JSONField.int(e["delayUntilRecursion"], default: 0))
+                automationId: automationIdRaw,
+                groupOverride: groupOverrideRaw,
+                useGroupScoring: useGroupScoringRaw,
+                groupScoring: groupScoringRaw,
+                delayUntilRecursion: delayUntilRecursion
             )
         }
     }
@@ -83,7 +106,7 @@ enum ShardParsing {
                 injectionPosition: JSONField.int(p["injection_position"], default: 0),
                 injectionDepth: JSONField.int(p["injection_depth"], default: 0),
                 marker: marker,
-                forbidOverwrite: JSONField.bool(p["forbid_overwrite"], default: JSONField.bool(p["forbidOverwrite"], default: false))
+                forbidOverwrite: JSONField.bool(p["forbid_overrides"], default: JSONField.bool(p["forbidOverrides"], default: JSONField.bool(p["forbid_overwrite"], default: JSONField.bool(p["forbidOverwrite"], default: false))))
             )
         }
     }

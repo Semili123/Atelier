@@ -73,11 +73,11 @@ extension Store {
             let orderedIds = GroupChatEngine.orderedMembers(group, memberIds: members.map { $0.id })
             let ordered = orderedIds.compactMap { id in members.first(where: { $0.id == id }) }
             guard !ordered.isEmpty else { return members.first }
-            if let cur = ordered.firstIndex(where: { $0.id == group.currentSpeakerId || $0.id == group.currentSpeakerId }) {
+            if let cur = ordered.firstIndex(where: { $0.id == group.currentSpeakerId }) {
                 let weights = Dictionary(uniqueKeysWithValues: ordered.enumerated().map { ($0.offset, group.memberWeights[$0.element.id] ?? 100) })
-                if weights.values.contains(where: { $0 != 100 }) {
+                if group.speakingMode == "auto" || weights.values.contains(where: { $0 != 100 }) {
                     let idx = GroupChatEngine.nextSpeakerIndex(current: cur, order: Array(ordered.indices), weights: weights, seed: text.count * 31 + ordered.count)
-                    return ordered[idx]
+                    return ordered[min(max(0, idx), ordered.count - 1)]
                 }
                 return ordered[(cur + 1) % ordered.count]
             }
@@ -161,8 +161,11 @@ extension Store {
             contextBudgetRatio: max(0.5, contextBudgetRatio), ragTopK: ragTopK,
             vectorEnabled: vectorSearchEnabled, sessionMessages: history,
             loreScanDepth: loreScanDepth, loreBudgetRatio: loreBudgetRatio, loreMaxEntries: loreMaxEntries,
+            injections: activePromptInjections(for: session) + pluginManager.beforePromptInjections(),
             writingSkillBlock: fgSkillBlocks.block,
-            writingSkillCatalog: fgSkillBlocks.catalog
+            writingSkillCatalog: fgSkillBlocks.catalog,
+            fullVisibleHistory: fullVisibleHistory,
+            activeAutomationIds: Set(activeAutomationIdsText.split(whereSeparator: { ",， ".contains($0) }).map(String.init))
         ))
     }
 

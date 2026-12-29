@@ -482,6 +482,8 @@ struct PresetInfo: Identifiable, Hashable {
     var stopSequences: [String] = []
     /// 预设自带的正则脚本（SillyTavern extensions.regex_scripts）
     var regexScripts: [TextRule] = []
+    /// 预设提示词后处理（SillyTavern post_processing：merge/semi/strict/single 及 *_tools）
+    var postProcessing: String = ""
 
     init(
         id: String,
@@ -501,7 +503,8 @@ struct PresetInfo: Identifiable, Hashable {
         repetitionPenalty: Double = 1.0,
         seed: Int? = nil,
         stopSequences: [String] = [],
-        regexScripts: [TextRule] = []
+        regexScripts: [TextRule] = [],
+        postProcessing: String = ""
     ) {
         self.id = id
         self.name = name
@@ -521,6 +524,7 @@ struct PresetInfo: Identifiable, Hashable {
         self.seed = seed
         self.stopSequences = stopSequences
         self.regexScripts = regexScripts
+        self.postProcessing = postProcessing
     }
 }
 

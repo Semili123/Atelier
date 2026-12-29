@@ -155,7 +155,7 @@ struct SidebarView: View {
         List(selection: $store.sidebarSelection) {
             if !groupCards.isEmpty {
                 ForEach(groupCards) { group in
-                    let gSessions = store.sessions.filter { $0.characterId == "group:\(group.id)" && !$0.isTemporary }.sorted { $0.updatedAt > $1.updatedAt }
+                    let gSessions = store.sessions.filter { $0.characterId == "group:\(group.id)" }.sorted { $0.updatedAt > $1.updatedAt }
                     HStack(spacing: 9) {
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
                             .fill(Color.accentColor.opacity(0.18))
@@ -184,6 +184,11 @@ struct SidebarView: View {
                                 Button("会话管理与检查点…") { store.selectSession(s); store.showSessionManager = true }
                                 Button("重命名…") { renameTarget = s; renameText = s.title }
                                 Button(s.isArchived ? "恢复到进行中" : "归档（只读保留）") { _ = store.toggleArchive(s) }
+                                Menu("移动到角色…") {
+                                    ForEach(store.characters.filter { $0.id != s.characterId }) { c in
+                                        Button(c.name) { _ = store.moveSession(s, toCharacterId: c.id) }
+                                    }
+                                }
                                 Button("删除会话…", role: .destructive) { deleteSessionTarget = s }
                             }
                     }
@@ -197,7 +202,7 @@ struct SidebarView: View {
             }
             ForEach(visibleCards) { card in
                 let allItems = filteredSessions(for: card)
-                let activeItems = allItems.filter { !$0.isArchived && !$0.isTemporary }
+                let activeItems = allItems.filter { !$0.isArchived }
                 let archivedItems = allItems.filter { $0.isArchived }
                 let isCollapsed = collapsedCards.contains(card.id)
                 let total = (store.sessionsByCharacter[card.id] ?? []).count
@@ -319,6 +324,11 @@ struct SidebarView: View {
         Button("会话管理与检查点…") { store.selectSession(s); store.showSessionManager = true }
         Button("重命名…") { renameTarget = s; renameText = s.title }
         Button(s.isArchived ? "恢复到进行中" : "归档（只读保留）") { _ = store.toggleArchive(s) }
+        Menu("移动到角色…") {
+            ForEach(store.characters.filter { $0.id != s.characterId }) { c in
+                Button(c.name) { _ = store.moveSession(s, toCharacterId: c.id) }
+            }
+        }
         Button("删除会话…", role: .destructive) { deleteSessionTarget = s }
         Divider()
         Button("打开人物卡详情") { store.openCardDetail(card) }

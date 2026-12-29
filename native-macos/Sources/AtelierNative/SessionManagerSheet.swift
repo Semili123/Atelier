@@ -98,6 +98,11 @@ struct SessionManagerSheet: View {
             Button("打开会话") { store.selectSession(s) }
             Button("重命名…") { renameKey = s.key; renameText = s.displayTitle }
             Button("归档 / 取消归档") { _ = store.toggleArchive(s) }
+            Menu("移动到角色…") {
+                ForEach(store.characters.filter { $0.id != s.characterId }) { c in
+                    Button(c.name) { _ = store.moveSession(s, toCharacterId: c.id) }
+                }
+            }
             Button("删除…") { deleteTarget = s; showDeleteConfirm = true }
         }
     }

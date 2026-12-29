@@ -44,6 +44,7 @@ extension Store {
         )
         perfRecords.insert(record, at: 0)
         if perfRecords.count > 60 { perfRecords.removeLast(perfRecords.count - 60) }
+        _ = persistMetaSettings()
         lastPromptTurnsForPerf = promptTurns
         generationStartTime = nil
         generationFirstTokenTime = nil
@@ -187,27 +188,21 @@ extension Store {
             captionNotice = "当前通道缺少 API Key。"
             return
         }
-        let base = provider.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let endpoint: String
-        if base.hasSuffix("/chat/completions") { endpoint = base }
-        else if base.hasSuffix("/v1") { endpoint = base + "/chat/completions" }
-        else if base.hasSuffix("/v1beta") || base.hasSuffix("/openai") { endpoint = base + "/chat/completions" }
-        else { endpoint = base.isEmpty ? "https://api.openai.com/v1/chat/completions" : base + "/v1/chat/completions" }
-        guard let url = URL(string: endpoint) else { captionNotice = "接口地址无效。"; return }
         let mime = ImageProviderEngine.mimeType(from: data)
-        let dataURL = "data:\(mime);base64,\(data.base64EncodedString())"
-        let body: [String: Any] = [
-            "model": activeModel,
-            "messages": TranslateCaptionEngine.buildCaptionMessages(imageDataURL: dataURL),
-            "max_tokens": 300,
-            "temperature": 0.3
-        ]
+        let built = TranslateCaptionEngine.buildCaptionRequest(
+            protocolName: provider.protocolName,
+            baseURL: provider.baseURL,
+            model: activeModel,
+            apiKey: key,
+            mime: mime,
+            base64: data.base64EncodedString()
+        )
+        guard let url = URL(string: built.url) else { captionNotice = "接口地址无效。"; return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 90
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !key.trimmingCharacters(in: .whitespaces).isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        for (k, v) in built.headers { req.setValue(v, forHTTPHeaderField: k) }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: built.body)
         isCaptioningImage = true
         captionNotice = "正在为配图生成画面描述…"
         let sessionKey = session.key
@@ -218,19 +213,11 @@ extension Store {
                 captionNotice = "配图描述失败：HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)"
                 return
             }
-            guard let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
-                  let choices = obj["choices"] as? [[String: Any]],
-                  let message = choices.first?["message"] as? [String: Any] else {
+            let raw = TranslateCaptionEngine.parseCaptionResponse(protocolName: provider.protocolName, data: respData)
+            guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 captionNotice = "配图描述响应无法解析。"
                 return
             }
-            let raw: String = {
-                if let s = message["content"] as? String { return s }
-                if let parts = message["content"] as? [[String: Any]] {
-                    return parts.compactMap { $0["text"] as? String }.joined(separator: "\n")
-                }
-                return ""
-            }()
             let cleaned = TranslateCaptionEngine.cleanCaption(raw)
             guard !cleaned.isEmpty else { captionNotice = "模型没有返回画面描述。"; return }
             if let idx = sessions.firstIndex(where: { $0.key == sessionKey }),
@@ -298,6 +285,7 @@ extension Store {
             return
         }
         tempChatBackupSessionKey = cur.key
+        _ = persistMetaSettings()
         let title = "临时聊天 · " + cur.displayTitle
         guard let key = createNewSession(
             for: cur.characterId,
@@ -321,26 +309,55 @@ extension Store {
         statusBanner = "已开启临时聊天（不记入正式会话，退出即删除）。"
     }
 
+    var activeTemporarySessions: [SessionItem] { sessions.filter { $0.isTemporary } }
+    var activeTempSession: SessionItem? { activeTemporarySessions.first }
+    var hasActiveTemporarySession: Bool { !activeTemporarySessions.isEmpty }
+
     func exitTemporaryChat() {
-        guard let cur = currentSession, cur.isTemporary else {
-            statusBanner = "当前不是临时聊天。"
+        let temps = activeTemporarySessions
+        guard !temps.isEmpty else {
+            tempChatBackupSessionKey = nil
+            _ = persistMetaSettings()
+            statusBanner = "当前没有临时聊天。"
+            return
+        }
+        let currentNormalKey = (currentSession?.isTemporary == false) ? currentSession?.key : nil
+        let backup = tempChatBackupSessionKey
+        for t in temps {
+            guard let live = sessions.first(where: { $0.key == t.key }) else { continue }
+            _ = deleteSession(live)
+        }
+        tempChatBackupSessionKey = nil
+        _ = persistMetaSettings()
+        if let cur = currentNormalKey, let s = sessions.first(where: { $0.key == cur && !$0.isTemporary }) {
+            selectSession(s)
+        } else if let backup, let s = sessions.first(where: { $0.key == backup && !$0.isTemporary }) {
+            selectSession(s)
+        } else if let s = sessions.first(where: { !$0.isTemporary && !$0.isArchived }) ?? sessions.first(where: { !$0.isTemporary }) {
+            selectSession(s)
+        }
+        statusBanner = "已退出临时聊天（临时会话已删除）。"
+    }
+
+    /// 启动时清理上次异常退出遗留的临时会话；临时聊天永不跨重启保留。
+    func purgeTemporarySessionsOnLaunch() {
+        guard hasActiveTemporarySession else {
+            if tempChatBackupSessionKey != nil {
+                tempChatBackupSessionKey = nil
+                _ = persistMetaSettings()
+            }
             return
         }
         let backup = tempChatBackupSessionKey
-        let curKey = cur.key
-        // 从 sessions 中移除并清理分片
-        deleteTempSessionRecord(cur)
+        for key in activeTemporarySessions.map({ $0.key }) {
+            guard let live = sessions.first(where: { $0.key == key }) else { continue }
+            _ = deleteSession(live)
+        }
         tempChatBackupSessionKey = nil
-        if let backup, let s = sessions.first(where: { $0.key == backup }) {
+        _ = persistMetaSettings()
+        if let backup, let s = sessions.first(where: { $0.key == backup && !$0.isTemporary }) {
             selectSession(s)
         }
-        statusBanner = "已退出临时聊天（会话已删除）。"
-        _ = curKey
-    }
-
-    private func deleteTempSessionRecord(_ session: SessionItem) {
-        // deleteSession 会从磁盘分片删除并刷新 sessions，同时选中下一条会话
-        _ = deleteSession(session)
     }
 
     /// 跨角色移动会话（B4）：复制消息/记忆到目标角色分片，再从原分片删除。

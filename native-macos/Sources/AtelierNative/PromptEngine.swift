@@ -504,7 +504,9 @@ private struct WorldEngine {
         /// B2：ST automationId 过滤（非空时仅当集合包含才激活）
         automationIds: Set<String> = [],
         /// B2：同组加权评分的确定性种子（通常为扫描文本）
-        groupScoringSeed: String = ""
+        groupScoringSeed: String = "",
+        /// B1：按模型族校准 Token 估算
+        model: String = ""
     ) -> ResolvedWorld {
         var result = ResolvedWorld()
         var pool: [LoreEntry] = []
@@ -520,7 +522,8 @@ private struct WorldEngine {
         var matching: [(LoreEntry, Int)] = []
         var checked = Set<String>()
         var currentScan = scanText
-        for pass in 0..<3 {
+        let maxDelayPass = pool.map { max(0, min(12, $0.delayUntilRecursion)) }.max() ?? 0
+        for pass in 0...max(2, maxDelayPass) {
             var newMatches: [(LoreEntry, Int)] = []
             for (idx, e) in pool.enumerated() where !checked.contains(e.id) {
                 if pass > 0 && e.excludeRecursion { checked.insert(e.id); continue }
@@ -586,7 +589,8 @@ private struct WorldEngine {
                 checked.insert(e.id)
                 newMatches.append((e, idx))
             }
-            if newMatches.isEmpty { break }
+            if newMatches.isEmpty && pass >= maxDelayPass { break }
+            if newMatches.isEmpty { continue }
             matching.append(contentsOf: newMatches)
             let newly = newMatches.map { "【\($0.0.title)】\($0.0.content)" }.joined(separator: "\n")
             currentScan += "\n" + newly
@@ -599,7 +603,13 @@ private struct WorldEngine {
             grouped[item.0.group, default: []].append(item)
         }
         var groupBest: [String: (LoreEntry, Int)] = [:]
-        let seedBase = abs((groupScoringSeed.isEmpty ? scanText : groupScoringSeed).prefix(128).hashValue)
+        // 使用稳定 FNV-1a 哈希，避免 Swift String.hashValue 每次进程启动随机化导致同种子结果漂移。
+        func stableHash(_ text: String) -> UInt64 {
+            var h: UInt64 = 1469598103934665603
+            for b in text.utf8 { h ^= UInt64(b); h = h &* 1099511628211 }
+            return h
+        }
+        let seedBase = stableHash(String((groupScoringSeed.isEmpty ? scanText : groupScoringSeed).prefix(128)))
         for (grp, items) in grouped {
             if let forced = items.first(where: { $0.0.groupOverride }) {
                 groupBest[grp] = forced
@@ -611,7 +621,7 @@ private struct WorldEngine {
                 let sortedItems = items.sorted { $0.1 < $1.1 }
                 let weights = sortedItems.map { max(1, $0.0.groupWeight) }
                 let total = weights.reduce(0, +)
-                let draw = abs(seedBase &+ grp.hashValue) % max(1, total)
+                let draw = Int((seedBase &+ stableHash(grp)) % UInt64(max(1, total)))
                 var acc = 0
                 var picked = sortedItems[0]
                 for (i, it) in sortedItems.enumerated() {
@@ -655,7 +665,7 @@ private struct WorldEngine {
                 result.skipped.append(LoreSkipDiag(id: entry.id, title: entry.title, reason: "超过最多 \(max(1, maxEntries)) 条上限"))
                 continue
             }
-            let cost = TokenEstimator.estimate(entry.content)
+            let cost = TokenEstimator.estimate(entry.content, model: model)
             if used + cost > tokenBudget {
                 result.skipped.append(LoreSkipDiag(id: entry.id, title: entry.title, reason: "超出世界书 Token 预算（\(tokenBudget)）"))
                 continue
@@ -772,6 +782,7 @@ enum PromptEngine {
     static func assemble(_ input: Input) -> PromptBuilder.Result {
         let card = input.card
         let preset = input.preset
+        let model = input.model
         let cardName = card?.name ?? "角色"
         let totalBudget = max(2048, input.contextLength)
         let budgetRatio = min(0.85, max(0.15, input.contextBudgetRatio))
@@ -823,13 +834,14 @@ enum PromptEngine {
 
         var sections: [PromptSectionDiag] = []
         func addSection(_ id: String, _ name: String, _ text: String, included: Bool = true, detail: String = "") {
-            sections.append(PromptSectionDiag(id: id, name: name, chars: text.count, tokens: TokenEstimator.estimate(text), included: included && !text.isEmpty, detail: detail))
+            sections.append(PromptSectionDiag(id: id, name: name, chars: text.count, tokens: TokenEstimator.estimate(text, model: model), included: included && !text.isEmpty, detail: detail))
         }
 
         // 1) 基础系统提示词：角色卡 system_prompt 覆盖；其次酒馆式 main 提示词块；再次预设系统提示词；最后内置默认。
         let enabledPrompts = (preset?.prompts ?? []).filter { $0.enabled }
         let hasCustomPromptFlow = !enabledPrompts.isEmpty
         let mainPromptItem = enabledPrompts.first(where: { !$0.isMarker && ["main", "systemprompt"].contains($0.identifier.lowercased()) })
+        let jailbreakPromptItem = enabledPrompts.first(where: { !$0.isMarker && ["jailbreak", "post_history_instructions", "posthistoryinstructions"].contains($0.identifier.lowercased()) })
         let mainPromptRaw = mainPromptItem?.content.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let presetBase = (preset?.systemPrompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let cardBase = (card?.systemPrompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -841,6 +853,7 @@ enum PromptEngine {
         // 2) 预设提示词块（旧式无 prompt 顺序的预设沿用原逻辑：全部非 marker 条目顺序加入系统提示词）
         var legacyPresetParts: [(name: String, text: String)] = []
         for item in enabledPrompts where !item.isMarker && !item.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if ["jailbreak", "post_history_instructions", "posthistoryinstructions"].contains(item.identifier.lowercased()) { continue }
             legacyPresetParts.append(("预设条目 · \(item.name)", expand(item.content)))
         }
 
@@ -892,7 +905,8 @@ enum PromptEngine {
             queryEmbedding: input.queryEmbedding, entryEmbeddings: input.worldEmbeddings,
             protocolFormatIDs: protocolFormatIDs, protocolRuleIDs: protocolRuleIDs, dynamicIDs: dynamicLoreIDs,
             automationIds: input.activeAutomationIds,
-            groupScoringSeed: scanText)
+            groupScoringSeed: scanText,
+            model: model)
         let matchedTitles = world.selected.map { $0.title }
 
         func loreText(_ entries: [LoreEntry]) -> String {
@@ -1006,7 +1020,7 @@ enum PromptEngine {
             let maxChars = max(60, min(inj.maxTokens, 1200) * 2)
             let capped = body.count > maxChars ? String(body.prefix(maxChars)) + "…" : body
             let secText = "[\(inj.title)]\n" + capped
-            let cost = TokenEstimator.estimate(secText)
+            let cost = TokenEstimator.estimate(secText, model: model)
             if cost > injectionBudget {
                 addSection("injection-\(inj.id)", "注入 · \(inj.title)", secText, included: false, detail: "超出注入预算")
                 continue
@@ -1026,7 +1040,7 @@ enum PromptEngine {
         if hasCustomPromptFlow {
             presetTokenSource = enabledPrompts.filter { !$0.isMarker }.map { expand($0.content) }.joined(separator: "\n")
         }
-        let systemPreTokens = sections.reduce(0) { $0 + $1.tokens } + TokenEstimator.estimate(presetTokenSource + "\n" + loreBefore + "\n" + cardBlock)
+        let systemPreTokens = sections.reduce(0) { $0 + $1.tokens } + TokenEstimator.estimate(presetTokenSource + "\n" + loreBefore + "\n" + cardBlock, model: model)
         let availableHistoryTokens = max(256, historyBudget - systemPreTokens)
 
         var keptReversed: [ChatMessage] = []
@@ -1039,7 +1053,7 @@ enum PromptEngine {
             let content = applyPromptRules(base, rules: effectiveRules, role: msg.role, depth: offset, identity: regexIdentity)
             guard !content.isEmpty else { continue }
             let display = msg.speakerName.isEmpty ? content : "【\(msg.speakerName)】\(content)"
-            let cost = TokenEstimator.estimate(display) + 4
+            let cost = TokenEstimator.estimate(display, model: model) + 4
             if !input.fullVisibleHistory && !keptReversed.isEmpty && used + cost > availableHistoryTokens {
                 droppedMessages.append(msg)
                 continue
@@ -1076,7 +1090,7 @@ enum PromptEngine {
             if !writingSkillText.isEmpty { systemParts.append(writingSkillText) }
             systemParts.append(contentsOf: injectionSystemParts)
             for (idx, p) in legacyPresetParts.enumerated() {
-                sections.append(PromptSectionDiag(id: "preset-\(idx)", name: p.name, chars: p.text.count, tokens: TokenEstimator.estimate(p.text), included: true, detail: ""))
+                sections.append(PromptSectionDiag(id: "preset-\(idx)", name: p.name, chars: p.text.count, tokens: TokenEstimator.estimate(p.text, model: model), included: true, detail: ""))
             }
         } else {
             // 酒馆 / dsh-tavern 风格：按预设提示词块顺序组装，并按 chatHistory 标记切分前后历史。
@@ -1105,7 +1119,7 @@ enum PromptEngine {
                 } else {
                     pushText(t)
                 }
-                sections.append(PromptSectionDiag(id: "prompt-\(name)-\(sections.count)", name: "提示词块 · \(name)", chars: t.count, tokens: TokenEstimator.estimate(t), included: true, detail: historySeen ? "历史后" : "历史前"))
+                sections.append(PromptSectionDiag(id: "prompt-\(name)-\(sections.count)", name: "提示词块 · \(name)", chars: t.count, tokens: TokenEstimator.estimate(t, model: model), included: true, detail: historySeen ? "历史后" : "历史前"))
             }
 
             for item in (preset?.prompts ?? []) where item.enabled {
@@ -1143,6 +1157,7 @@ enum PromptEngine {
                     }
                     continue
                 }
+                if ["jailbreak", "post_history_instructions", "posthistoryinstructions"].contains(ident) { continue }
                 let expanded = expand(item.content).trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !expanded.isEmpty else { continue }
                 if ["main", "systemprompt", "system_prompt"].contains(ident) {
@@ -1152,7 +1167,7 @@ enum PromptEngine {
                 if item.injectionPosition == 1 {
                     let role = item.role.lowercased() == "user" || item.role.lowercased() == "assistant" ? item.role.lowercased() : "system"
                     depthBlocks.append(InjectionBlock(content: expanded, depth: max(0, item.injectionDepth), role: role, name: item.name.isEmpty ? "预设块" : item.name))
-                    sections.append(PromptSectionDiag(id: "prompt-\(item.id)", name: "提示词块 · \(item.name)", chars: expanded.count, tokens: TokenEstimator.estimate(expanded), included: true, detail: "深度 \(item.injectionDepth) · \(role)"))
+                    sections.append(PromptSectionDiag(id: "prompt-\(item.id)", name: "提示词块 · \(item.name)", chars: expanded.count, tokens: TokenEstimator.estimate(expanded, model: model), included: true, detail: "深度 \(item.injectionDepth) · \(role)"))
                     continue
                 }
                 pushContent(expanded, role: item.role, name: item.name.isEmpty ? "未命名" : item.name)
@@ -1203,28 +1218,46 @@ enum PromptEngine {
         if !cardDepth.isEmpty {
             injections.append(InjectionBlock(content: expand(cardDepth), depth: max(0, card?.depthPromptDepth ?? 4), role: WorldEngine.roleName(card?.depthPromptRole ?? 0), name: "角色卡深度提示"))
         }
-        let postHistory = card?.postHistoryInstructions.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !postHistory.isEmpty {
-            injections.append(InjectionBlock(content: expand(postHistory), depth: 0, role: "system", name: "角色卡后置指令"))
+        let cardPostHistory = card?.postHistoryInstructions.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let presetJailbreakRaw = jailbreakPromptItem?.content.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let jailbreakForbid = jailbreakPromptItem?.forbidOverwrite == true
+        let postHistoryText: String
+        let postHistoryName: String
+        if !cardPostHistory.isEmpty && !jailbreakForbid {
+            postHistoryText = expand(cardPostHistory)
+            postHistoryName = "角色卡后置指令"
+        } else if !presetJailbreakRaw.isEmpty {
+            postHistoryText = expand(presetJailbreakRaw)
+            postHistoryName = jailbreakForbid ? "预设后置指令（禁止覆盖）" : "预设后置指令"
+        } else if !cardPostHistory.isEmpty {
+            postHistoryText = expand(cardPostHistory)
+            postHistoryName = "角色卡后置指令"
+        } else {
+            postHistoryText = ""
+            postHistoryName = ""
+        }
+        if !postHistoryText.isEmpty {
+            injections.append(InjectionBlock(content: postHistoryText, depth: 0, role: "system", name: postHistoryName))
         }
         for block in injections {
             let text = applyPromptRules(expand(block.content), rules: effectiveRules, role: block.role == "user" ? "user" : "assistant", depth: block.depth, identity: regexIdentity)
             guard !text.isEmpty else { continue }
             let pos = max(0, min(chatTurns.count, chatTurns.count - max(0, block.depth)))
             chatTurns.insert(ChatTurnMessage(role: block.role, content: text), at: pos)
-            sections.append(PromptSectionDiag(id: "inject-\(block.name)-\(sections.count)", name: block.name, chars: text.count, tokens: TokenEstimator.estimate(text), included: true, detail: "深度 \(block.depth) · \(block.role)"))
+            sections.append(PromptSectionDiag(id: "inject-\(block.name)-\(sections.count)", name: block.name, chars: text.count, tokens: TokenEstimator.estimate(text, model: model), included: true, detail: "深度 \(block.depth) · \(block.role)"))
         }
 
         if directiveAsFinalUserTurn {
             chatTurns.append(ChatTurnMessage(role: "user", content: extra))
-            sections.append(PromptSectionDiag(id: "extra-final-user", name: "本轮指令（末尾 user 轮次）", chars: extra.count, tokens: TokenEstimator.estimate(extra), included: true, detail: "续写/扮演我"))
+            sections.append(PromptSectionDiag(id: "extra-final-user", name: "本轮指令（末尾 user 轮次）", chars: extra.count, tokens: TokenEstimator.estimate(extra, model: model), included: true, detail: "续写/扮演我"))
         }
 
-        var turns: [ChatTurnMessage] = [ChatTurnMessage(role: "system", content: system)]
-        turns.append(contentsOf: chatTurns)
+        var rawTurns: [ChatTurnMessage] = [ChatTurnMessage(role: "system", content: system)]
+        rawTurns.append(contentsOf: chatTurns)
+        let turns = PromptPostProcessor.apply(rawTurns, mode: preset?.postProcessing ?? "", charName: cardName, userName: input.userName)
 
         let droppedCount = max(0, cleanHistory.count - keptMessages.count)
-        let totalTokens = TokenEstimator.estimate(turns)
+        let totalTokens = TokenEstimator.estimate(turns, model: model)
         let diagnostics = PromptDiagnostics(
             generatedAt: isoNowString(),
             model: input.model,

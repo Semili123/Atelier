@@ -58,7 +58,7 @@ struct GroupChatSettingsPane: View {
     }
 
     private var existingCard: some View {
-        SettingsCard("已有群聊", subtitle: "可调整发言方式、是否合并各成员世界书，或直接打开群聊会话。", icon: "bubble.left.and.bubble.right.fill") {
+        SettingsCard("已有群聊", subtitle: "可调整发言方式、自动续写、成员顺序/权重/人设补充，或直接打开群聊会话。", icon: "bubble.left.and.bubble.right.fill") {
             VStack(alignment: .leading, spacing: 8) {
                 if store.groups.isEmpty {
                     Text("还没有群聊。填写群聊名称并选择至少 2 名角色即可创建。")
@@ -67,49 +67,121 @@ struct GroupChatSettingsPane: View {
                 } else {
                     VStack(spacing: 8) {
                         ForEach(store.groups) { g in
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "bubble.left.and.bubble.right.fill")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(Brand.accent)
-                                    Text(g.name)
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                    Text("\(g.memberIds.count) 人")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    Spacer()
-                                    Button("打开") { store.openGroupSession(g) }
-                                        .lmButton(.soft, size: .mini)
-                                    Button("删除", role: .destructive) { store.deleteGroup(g) }
-                                        .lmButton(.danger, size: .mini)
-                                }
-                                HStack(spacing: 10) {
-                                    Text("发言方式")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    Picker("", selection: Binding(
-                                        get: { g.speakingMode },
-                                        set: { mode in var ng = g; ng.speakingMode = mode; store.updateGroup(ng) }
-                                    )) {
-                                        Text("轮流").tag("roundRobin")
-                                        Text("手动点名").tag("manual")
-                                    }
-                                    .labelsHidden()
-                                    .frame(width: 140)
-                                    Toggle("合并世界书", isOn: Binding(
-                                        get: { g.combinedWorldBook },
-                                        set: { v in var ng = g; ng.combinedWorldBook = v; store.updateGroup(ng) }
-                                    ))
-                                    .font(.caption)
-                                    Spacer()
-                                }
-                            }
-                            .padding(10)
-                            .background(RoundedRectangle(cornerRadius: 9).fill(Color(nsColor: .textBackgroundColor).opacity(0.65)))
+                            groupCard(g)
                         }
                     }
                 }
             }
         }
+    }
+
+    private func memberName(_ id: String) -> String {
+        store.characters.first(where: { $0.id == id })?.name ?? id
+    }
+
+    @ViewBuilder
+    private func groupCard(_ g: GroupInfo) -> some View {
+        let orderedIds = GroupChatEngine.orderedMembers(g, memberIds: g.memberIds)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "bubble.left.and.bubble.right.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Brand.accent)
+                Text(g.name)
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text("\(g.memberIds.count) 人")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("打开") { store.openGroupSession(g) }
+                    .lmButton(.soft, size: .mini)
+                Button("删除", role: .destructive) { store.deleteGroup(g) }
+                    .lmButton(.danger, size: .mini)
+            }
+            HStack(spacing: 10) {
+                Text("发言方式")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Picker("", selection: Binding(
+                    get: { g.speakingMode },
+                    set: { mode in var ng = g; ng.speakingMode = mode; store.updateGroup(ng) }
+                )) {
+                    Text("轮流").tag("roundRobin")
+                    Text("自动（权重随机）").tag("auto")
+                    Text("手动点名").tag("manual")
+                }
+                .labelsHidden()
+                .frame(width: 170)
+                Toggle("合并世界书", isOn: Binding(
+                    get: { g.combinedWorldBook },
+                    set: { v in var ng = g; ng.combinedWorldBook = v; store.updateGroup(ng) }
+                ))
+                .font(.caption)
+                Toggle("自动续写", isOn: Binding(
+                    get: { g.autoChain },
+                    set: { v in var ng = g; ng.autoChain = v; store.updateGroup(ng) }
+                ))
+                .font(.caption)
+                Spacer()
+            }
+            if g.autoChain {
+                HStack(spacing: 8) {
+                    Text("续写轮数")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Stepper("\(g.autoChainReplies) 轮", value: Binding(
+                        get: { g.autoChainReplies },
+                        set: { v in var ng = g; ng.autoChainReplies = max(1, min(8, v)); store.updateGroup(ng) }
+                    ), in: 1...8)
+                    .font(.caption)
+                    Spacer()
+                }
+            }
+            if !orderedIds.isEmpty {
+                Divider().opacity(0.5)
+                Text("成员顺序 · 权重（0 不参与随机）· 人设补充")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                ForEach(Array(orderedIds.enumerated()), id: \.element) { idx, mid in
+                    HStack(spacing: 6) {
+                        Text(memberName(mid))
+                            .font(.caption.weight(.medium))
+                            .frame(width: 74, alignment: .leading)
+                            .lineLimit(1)
+                        Button { moveMember(g, orderedIds, idx, -1) } label: { Image(systemName: "arrow.up") }
+                            .lmButton(.soft, size: .mini)
+                            .disabled(idx == 0)
+                        Button { moveMember(g, orderedIds, idx, 1) } label: { Image(systemName: "arrow.down") }
+                            .lmButton(.soft, size: .mini)
+                            .disabled(idx >= orderedIds.count - 1)
+                        Stepper("权重 \(g.memberWeights[mid] ?? 100)", value: Binding(
+                            get: { g.memberWeights[mid] ?? 100 },
+                            set: { v in var ng = g; ng.memberWeights[mid] = max(0, min(100, v)); store.updateGroup(ng) }
+                        ), in: 0...100, step: 10)
+                        .font(.caption)
+                        .frame(width: 132)
+                        TextField("人设补充（可选）", text: Binding(
+                            get: { g.memberPersonas[mid] ?? "" },
+                            set: { v in var ng = g; ng.memberPersonas[mid] = v; store.updateGroup(ng) }
+                        ))
+                        .textFieldStyle(.plain)
+                        .font(.caption)
+                        .settingsFieldBackground()
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Color(nsColor: .textBackgroundColor).opacity(0.65)))
+    }
+
+    private func moveMember(_ g: GroupInfo, _ orderedIds: [String], _ idx: Int, _ delta: Int) {
+        let target = idx + delta
+        guard target >= 0, target < orderedIds.count else { return }
+        var ids = orderedIds
+        ids.swapAt(idx, target)
+        var ng = g
+        ng.replyOrder = ids
+        store.updateGroup(ng)
     }
 }

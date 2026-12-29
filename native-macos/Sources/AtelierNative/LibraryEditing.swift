@@ -157,7 +157,7 @@ extension Store {
                 var item = prompts[idx]
                 used.insert(item.id)
                 let enabled = JSONField.bool(o["enabled"], default: item.enabled)
-                ordered.append(PresetPromptItem(id: item.id, identifier: item.identifier, name: item.name, role: item.role, content: item.content, enabled: enabled, injectionPosition: item.injectionPosition, injectionDepth: item.injectionDepth, marker: item.isMarker))
+                ordered.append(PresetPromptItem(id: item.id, identifier: item.identifier, name: item.name, role: item.role, content: item.content, enabled: enabled, injectionPosition: item.injectionPosition, injectionDepth: item.injectionDepth, marker: item.isMarker, forbidOverwrite: item.forbidOverwrite))
             }
             ordered.append(contentsOf: prompts.filter { !used.contains($0.id) })
             if !ordered.isEmpty { prompts = ordered }
@@ -192,7 +192,8 @@ extension Store {
             repetitionPenalty: max(0.5, min(2, JSONField.double(raw["repetition_penalty"] ?? raw["repetitionPenalty"], default: 1.0))),
             seed: parsedSeed,
             stopSequences: rawStops,
-            regexScripts: RegexRuleCodec.parseRules(JSONField.dict(raw["extensions"])["regex_scripts"] ?? raw["regex_scripts"], idPrefix: "preset-regex")
+            regexScripts: RegexRuleCodec.parseRules(JSONField.dict(raw["extensions"])["regex_scripts"] ?? raw["regex_scripts"], idPrefix: "preset-regex"),
+            postProcessing: JSONField.string(raw["post_processing"]).isEmpty ? JSONField.string(raw["postProcessing"]) : JSONField.string(raw["post_processing"])
         )
         presets.append(preset)
         _ = persistLibrary()
@@ -221,6 +222,8 @@ extension Store {
             ]
             d["id"] = item.id
             d["order"] = idx
+            d["forbid_overrides"] = item.forbidOverwrite
+            if item.forbidOverwrite { d["forbid_overwrite"] = true }
             return d
         }
         let orderItems: [[String: Any]] = preset.prompts.enumerated().map { idx, item in
@@ -238,6 +241,7 @@ extension Store {
             "usePresetSampling": preset.usePresetSampling,
             "contextBudgetRatio": preset.contextBudgetRatio
         ]
+        if !preset.postProcessing.isEmpty { dict["post_processing"] = preset.postProcessing }
         if !preset.regexScripts.isEmpty {
             var ext = JSONField.dict(dict["extensions"])
             ext["regex_scripts"] = RegexRuleCodec.exportSTArray(preset.regexScripts)

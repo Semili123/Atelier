@@ -17,6 +17,7 @@ enum MediumSelfTests {
         testB10BuiltinPlugins(check)
         testB11BookmarksTempAndPersist(check)
         testB12Performance(check)
+        testRegressionFixes(check)
     }
 
     // MARK: 工具
@@ -393,5 +394,221 @@ enum MediumSelfTests {
         let one = PerformanceMetrics.summary([PerfRecord(id: "p3", at: "now", model: "m", durationMs: 10, firstTokenMs: 4, promptTokens: 5, outputChars: 3, cacheHitRatio: 0, streaming: true)])
         check(empty.count == 0 && empty.avgDurationMs == 0 && one.count == 1 && one.avgFirstTokenMs == 4 && one.avgDurationMs == 10,
               "B12 性能记录：空记录统计安全返回 0，单条记录统计准确")
+    }
+
+    // MARK: 0.8.41 回归：修复 B1–B12 审计缺陷
+
+    private static func withIsolatedStore(_ body: (Store) -> Void) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("atelier-regtest-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: dir.appendingPathComponent("shards/characters"), withIntermediateDirectories: true)
+        try? "{}".data(using: .utf8)?.write(to: dir.appendingPathComponent("shards/meta.json"))
+        try? "{}".data(using: .utf8)?.write(to: dir.appendingPathComponent("shards/library.json"))
+        let prevDir = ProcessInfo.processInfo.environment["ATELIER_DATA_DIR"]
+        setenv("ATELIER_DATA_DIR", dir.path, 1)
+        let s = Store()
+        body(s)
+        if let prevDir { setenv("ATELIER_DATA_DIR", prevDir, 1) } else { unsetenv("ATELIER_DATA_DIR") }
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    private static func makeCard(id: String, name: String) -> CharacterCard {
+        CharacterCard(id: id, name: name, description: "描述\(name)", personality: "", scenario: "", firstMessage: "", alternateGreetings: [], tags: [], avatarURL: nil, portraitURL: nil, loreEntries: [], creatorNotes: "", systemPrompt: "", postHistoryInstructions: "")
+    }
+
+    private static func testRegressionFixes(_ check: (Bool, String) -> Void) {
+        // 1. ST 世界书 extensions 字段映射
+        let stLore: [String: Any] = [
+            "id": "l1", "comment": "扩展条目", "content": "X", "constant": true,
+            "extensions": ["automation_id": "act9", "group_override": true, "use_group_scoring": true, "group_scoring": "scoreA", "group_weight": 40, "group": "grpX", "delay_until_recursion": 3]
+        ]
+        let parsedLore = ShardParsing.parseLoreEntries(from: [stLore], prefix: "t").first
+        let boolDelay = ShardParsing.parseLoreEntries(from: [["id": "l2", "content": "Y", "extensions": ["delay_until_recursion": true]]], prefix: "t").first
+        check(parsedLore?.automationId == "act9" && parsedLore?.groupOverride == true && parsedLore?.useGroupScoring == true && parsedLore?.groupScoring == "scoreA" && parsedLore?.groupWeight == 40 && parsedLore?.group == "grpX" && parsedLore?.delayUntilRecursion == 3 && boolDelay?.delayUntilRecursion == 1,
+              "R1 ST 世界书 extensions：automation_id/group_override/use_group_scoring/group_weight/group/delay_until_recursion 正确导入")
+
+        // 2. ST 预设 forbid_overrides + post_processing 导出/导入往返
+        let stPrompts = ShardParsing.parsePresetPrompts([
+            ["identifier": "jailbreak", "name": "Jailbreak", "role": "system", "content": "JAIL", "forbid_overrides": true]
+        ], presetId: "p")
+        check(stPrompts.first?.forbidOverwrite == true, "R2 ST 预设 forbid_overrides 字段识别")
+        let rawPreset: [String: Any] = [
+            "name": "回归预设", "temperature": 0.7, "top_p": 0.9, "post_processing": "strict",
+            "prompts": [["identifier": "main", "name": "Main", "role": "system", "content": "SYS", "forbid_overrides": true, "enabled": true]],
+            "prompt_order": [["character_id": 100001, "order": [["identifier": "main", "enabled": true]]]]
+        ]
+        withIsolatedStore { s in
+            let data = try? JSONSerialization.data(withJSONObject: rawPreset)
+            let imported = data.flatMap { s.importPresetJSON($0) }
+            let exported = imported.flatMap { s.exportPresetJSON($0) }
+            let expObj = exported.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let expPrompts = expObj?["prompts"] as? [[String: Any]]
+            let firstExp = expPrompts?.first
+            check(imported?.postProcessing == "strict" && imported?.prompts.first?.forbidOverwrite == true
+                  && expObj?["post_processing"] as? String == "strict" && firstExp?["forbid_overrides"] as? Bool == true,
+                  "R2 预设 post_processing/forbid_overrides：导入解析、导出写回并完整往返")
+        }
+
+        // 3. post_processing 纯函数
+        let turns = [
+            ChatTurnMessage(role: "system", content: "S1"),
+            ChatTurnMessage(role: "system", content: "S2"),
+            ChatTurnMessage(role: "user", content: "U1"),
+            ChatTurnMessage(role: "system", content: "S3"),
+            ChatTurnMessage(role: "assistant", content: "A1")
+        ]
+        let m = PromptPostProcessor.apply(turns, mode: "merge", charName: "林夏", userName: "阿澈")
+        let semi = PromptPostProcessor.apply(turns, mode: "semi_tools", charName: "林夏", userName: "阿澈")
+        let strict = PromptPostProcessor.apply([ChatTurnMessage(role: "system", content: "ONLY")], mode: "strict", charName: "林夏", userName: "阿澈")
+        let single = PromptPostProcessor.apply(turns, mode: "single", charName: "林夏", userName: "阿澈")
+        let semiMidNoSystem = semi.dropFirst().allSatisfy { $0.role != "system" }
+        check(m.count == 4 && m[0].content.contains("S2\n\nS1") == false && m[0].content.contains("S1\n\nS2") && m[2].role == "system" && m[2].content == "S3" && semi.count == 3 && semiMidNoSystem && semi.first?.role == "system"
+              && strict.count == 2 && strict[0].role == "system" && strict[1].role == "user" && !strict[1].content.isEmpty
+              && single.count == 1 && single[0].role == "user" && single[0].content.contains("林夏: A1") && single[0].content.contains("阿澈: U1"),
+              "R3 post_processing：merge/semi/strict/single 四种模式输出符合预期")
+
+        // 4. delayUntilRecursion=3 能触发
+        let eBase = LoreEntry(id: "rb", title: "递归基座", keys: [], content: "REC_BASE", constant: true, order: 1)
+        let eD3 = LoreEntry(id: "rd3", title: "延迟三层", keys: [], content: "REC_DELAY3", constant: true, order: 2, delayUntilRecursion: 3)
+        let pRec = PresetInfo(id: "prec", name: "PR", temperature: 0.7, topP: 0.9, systemPrompt: "SYS", authorNote: "", worldEntries: [eBase, eD3])
+        let rRec = assemble(preset: pRec, history: [msg("u", "user", "继续")])
+        check(joined(rRec).contains("REC_DELAY3"), "R4 世界书 delayUntilRecursion=3：中间层无新匹配时仍等待到第 3 层并注入")
+
+        // 5. 群聊权重分布 & 群聊提示词 NPC 注入
+        var counts = [0, 0, 0]
+        for seed in 0..<200 {
+            let pick = GroupChatEngine.nextSpeakerIndex(current: 0, order: [0, 1, 2], weights: [0: 0, 1: 10, 2: 90], seed: seed)
+            if pick >= 0 && pick < 3 { counts[pick] += 1 }
+        }
+        check(counts[0] == 0 && counts[1] > 0 && counts[2] > counts[1], "R5 群聊权重：10:90 两成员均会出现且 90 权重明显更多（实测 \(counts)）")
+        withIsolatedStore { s in
+            let cA = makeCard(id: "ca", name: "阿甲")
+            let cB = makeCard(id: "cb", name: "阿乙")
+            _ = s.saveCharacterCard(cA); _ = s.saveCharacterCard(cB)
+            guard let g = s.createGroup(name: "测试群", memberIds: ["ca", "cb"]), let key = s.currentSession?.key else {
+                check(false, "R5 群聊提示词注入：测试群创建失败"); return
+            }
+            s.mutateSession(key: key) { sess in
+                sess.npcProfiles = [NPCProfile(id: "n1", name: "神秘刺客", traits: "冷血", appearance: "", relationship: "")]
+                sess.messages.append(msg("mnpc", "assistant", "神秘刺客推门进来"))
+            }
+            s.npcProfileInjection = true
+            if let sess = s.currentSession, let speaker = s.characters.first(where: { $0.id == "ca" }) {
+                let built = s.buildGroupPrompt(group: g, session: sess, speaker: speaker, history: sess.messages)
+                check(built.messages.map { $0.content }.joined(separator: "\n").contains("神秘刺客"),
+                      "R5 群聊 buildGroupPrompt 接入 injections：NPC 档案「神秘刺客」注入群聊提示词")
+            } else { check(false, "R5 群聊提示词注入：无法读取会话") }
+        }
+
+        // 6. ST 会话导出/导入保留 translation + excludeFromContext
+        let trMsg = ChatMessage(id: "t1", role: "assistant", content: "原文内容", createdAt: isoNowString(), excludeFromContext: true, translation: "译文内容")
+        let trSession = SessionItem(id: "ts", characterId: "c1", title: "翻译", createdAt: isoNowString(), updatedAt: isoNowString(), messages: [msg("t0", "user", "你好"), trMsg], isArchived: false, mvuStatData: [:], mvuReceipts: [], modelId: "", presetId: "", timeline: nil, memorySummary: "", memoryBook: [], macroVariables: [:], contextBinding: nil)
+        let exportedST = SessionCompatEngine.exportToST(trSession, characterName: "林夏", userName: "阿澈")
+        let extra = exportedST[1]["extra"] as? [String: Any]
+        let jsonData = try? JSONSerialization.data(withJSONObject: exportedST)
+        let reparsed = jsonData.flatMap { String(data: $0, encoding: .utf8) }.map { SessionCompatEngine.parseSTChat($0) } ?? []
+        let rebuiltST = SessionCompatEngine.makeSession(from: reparsed, charId: "c1", title: "翻译")
+        check(extra?["atelier_exclude_from_context"] as? Bool == true && extra?["atelier_translation"] as? String == "译文内容"
+              && rebuiltST.messages.count == 2 && rebuiltST.messages[1].role == "assistant" && rebuiltST.messages[1].excludeFromContext && rebuiltST.messages[1].translation == "译文内容",
+              "R6 ST 会话兼容：exclude_from_context 与 translation 同存时 extra 合并、导入往返不丢失")
+
+        // 7. 临时聊天退出/重启清理 + moveSession + 性能记录持久化 + 启动时长
+        withIsolatedStore { s in
+            let cA = makeCard(id: "ca", name: "甲")
+            let cB = makeCard(id: "cb", name: "乙")
+            _ = s.saveCharacterCard(cA); _ = s.saveCharacterCard(cB)
+            guard let normalKey = s.createNewSession(for: "ca", title: "正式会话") else { check(false, "R7 会话创建失败"); return }
+            if let ns = s.sessions.first(where: { $0.key == normalKey }) { s.selectSession(ns) }
+            s.startTemporaryChat()
+            let tempStarted = s.hasActiveTemporarySession && s.currentSession?.isTemporary == true
+            if let ns = s.sessions.first(where: { $0.key == normalKey }) { s.selectSession(ns) }
+            s.exitTemporaryChat()
+            let cleanedAfterSwitch = !s.hasActiveTemporarySession && !s.sessions.contains(where: { $0.isTemporary })
+            check(tempStarted && cleanedAfterSwitch, "R7 临时聊天：切回普通会话后仍可退出并删除临时会话，不遗留幽灵会话")
+
+            if let ns = s.sessions.first(where: { $0.key == normalKey }) { s.selectSession(ns) }
+            s.startTemporaryChat()
+            _ = s.persistMetaSettings()
+            let s2 = Store()
+            let cleanedOnLaunch = !s2.hasActiveTemporarySession && !s2.sessions.contains(where: { $0.isTemporary }) && s2.tempChatBackupSessionKey == nil
+            check(cleanedOnLaunch, "R7 临时聊天：重启后启动清理残留临时会话（临时聊天不跨重启）")
+
+            // moveSession
+            var movedOK = false
+            if let src = s.sessions.first(where: { $0.characterId == "ca" && !$0.isTemporary && $0.key == normalKey }) {
+                movedOK = s.moveSession(src, toCharacterId: "cb")
+            }
+            let movedToB = s.sessions.contains(where: { $0.characterId == "cb" && $0.title == "正式会话" }) && !s.sessions.contains(where: { $0.key == normalKey })
+            check(movedOK && movedToB, "R7 跨角色移动会话：moveSession 复制到目标角色分片并从原角色删除")
+
+            // perf persistence + launchDuration
+            let rec = PerfRecord(id: "p-reg", at: isoNowString(), model: "gpt-4o", durationMs: 123, firstTokenMs: 45, promptTokens: 77, outputChars: 9, cacheHitRatio: 0.5, streaming: true)
+            s.perfRecords = [rec]
+            _ = s.persistMetaSettings()
+            let s3 = Store()
+            let pr = s3.perfRecords.first
+            check(pr?.id == "p-reg" && pr?.durationMs == 123 && pr?.firstTokenMs == 45 && pr?.promptTokens == 77 && pr?.cacheHitRatio == 0.5 && pr?.streaming == true
+                  && s3.launchDurationSeconds > 0 && s3.launchDurationSeconds < 600,
+                  "R7 性能观测：perfRecords 重启后保留明细，启动时长为真实启动耗时")
+        }
+
+        // 8. ComfyUI history/view 解析 + NovelAI zip stored 提取
+        let histData = try? JSONSerialization.data(withJSONObject: ["pid-1": ["outputs": ["9": ["images": [["filename": "a b.png", "subfolder": "sub", "type": "output"]]]]]])
+        let histImgs = histData.map { ImageProviderEngine.parseComfyHistoryImages($0, promptId: "pid-1") } ?? []
+        let baseURL = ImageProviderEngine.comfyBaseURL(from: "http://127.0.0.1:8188/prompt/")
+        let viewURL = ImageProviderEngine.comfyViewURL(base: baseURL, filename: histImgs.first?["filename"] ?? "", subfolder: histImgs.first?["subfolder"] ?? "", type: histImgs.first?["type"] ?? "output") ?? ""
+        check(baseURL == "http://127.0.0.1:8188" && histImgs.first?["filename"] == "a b.png" && histImgs.first?["subfolder"] == "sub"
+              && viewURL.contains("/view?") && viewURL.contains("a%20b.png") && viewURL.contains("subfolder=sub"),
+              "R8 ComfyUI：/prompt 后缀剥离推导根地址，/history 响应解析出图片并构造 /view 下载 URL")
+
+        var zip = Data()
+        func le16(_ v: Int) -> Data { Data([UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF)]) }
+        func le32(_ v: Int) -> Data { Data([UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 24) & 0xFF)]) }
+        let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02, 0x03])
+        let fname = Data("image_0.png".utf8)
+        zip.append(le32(0x04034b50)); zip.append(le16(20)); zip.append(le16(0)); zip.append(le16(0))
+        zip.append(le16(0)); zip.append(le16(0)); zip.append(le32(0)); zip.append(le32(png.count)); zip.append(le32(png.count))
+        zip.append(le16(fname.count)); zip.append(le16(0)); zip.append(fname); zip.append(png)
+        let extracted = ImageProviderEngine.extractFirstImageFromZip(zip)
+        check(extracted == png, "R8 NovelAI ZIP：stored 条目（含中央目录缺失回退）可提取第一张 PNG")
+
+        // 9. Caption 三协议请求构造与响应解析
+        let anth = TranslateCaptionEngine.buildCaptionRequest(protocolName: "anthropic", baseURL: "https://api.anthropic.com", model: "claude-sonnet-4", apiKey: "sk-a", mime: "image/png", base64: "QUJD")
+        let anthMsg = (anth.body["messages"] as? [[String: Any]])?.first
+        let anthParts = anthMsg?["content"] as? [[String: Any]]
+        let anthImg = anthParts?.first(where: { $0["type"] as? String == "image" })
+        let anthSrc = anthImg?["source"] as? [String: Any]
+        let anthText = (try? JSONSerialization.data(withJSONObject: ["content": [["type": "text", "text": "安索比克描述"]]])).flatMap { TranslateCaptionEngine.parseCaptionResponse(protocolName: "anthropic", data: $0) }
+        check(anth.url.hasSuffix("/v1/messages") && anth.headers["x-api-key"] == "sk-a" && anth.headers["anthropic-version"] != nil && anthSrc?["type"] as? String == "base64" && anthSrc?["media_type"] as? String == "image/png" && anthSrc?["data"] as? String == "QUJD" && anthText == "安索比克描述",
+              "R9 Caption（Anthropic）：请求走 /v1/messages + x-api-key + base64 image source，响应 content 文本解析正确")
+        let gem = TranslateCaptionEngine.buildCaptionRequest(protocolName: "gemini", baseURL: "", model: "gemini-2.5-flash", apiKey: "AIza", mime: "image/jpeg", base64: "REVG")
+        let gemParts = ((gem.body["contents"] as? [[String: Any]])?.first?["parts"] as? [[String: Any]])
+        let gemInline = gemParts?.first(where: { $0["inline_data"] != nil })?["inline_data"] as? [String: Any]
+        let gemText = (try? JSONSerialization.data(withJSONObject: ["candidates": [["content": ["parts": [["text": "双子座描述"]]]]]])).flatMap { TranslateCaptionEngine.parseCaptionResponse(protocolName: "gemini", data: $0) }
+        check(gem.url.contains("gemini-2.5-flash:generateContent") && gem.headers["x-goog-api-key"] == "AIza" && gemInline?["mime_type"] as? String == "image/jpeg" && gemInline?["data"] as? String == "REVG" && gemText == "双子座描述",
+              "R9 Caption（Gemini）：generateContent + x-goog-api-key + inline_data，candidates 文本解析正确")
+        let oa = TranslateCaptionEngine.buildCaptionRequest(protocolName: "openai", baseURL: "https://api.openai.com/v1", model: "gpt-4o", apiKey: "sk-o", mime: "image/png", base64: "QUJD")
+        let oaText = (try? JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": "开放AI描述"]]]])).flatMap { TranslateCaptionEngine.parseCaptionResponse(protocolName: "openai", data: $0) }
+        check(oa.url == "https://api.openai.com/v1/chat/completions" && oa.headers["Authorization"] == "Bearer sk-o" && oaText == "开放AI描述",
+              "R9 Caption（OpenAI 兼容）：/chat/completions + Bearer，choices 文本解析正确")
+
+        // 10. PromptEngine 按模型校准 Token（预算/诊断）
+        let hist = [msg("u1", "user", "这是一段用于验证模型校准 Token 估算影响提示词预算的中文内容")]
+        let pModel = PromptEngine.Input(card: nil, preset: nil, userName: "玩家", userDescription: "", history: hist, contextLength: 4000, extraInstruction: "", worldBooks: [], sessionWorldBookIds: [], memorySummary: "", memoryBook: [], ragDocuments: [], sessionMacroVariables: [:], globalMacroVariables: [:], extensions: [], textRules: [], model: "gpt-4o", contextBudgetRatio: 0.5, ragTopK: 4, vectorEnabled: false, sessionMessages: hist)
+        let pClaude = PromptEngine.Input(card: nil, preset: nil, userName: "玩家", userDescription: "", history: hist, contextLength: 4000, extraInstruction: "", worldBooks: [], sessionWorldBookIds: [], memorySummary: "", memoryBook: [], ragDocuments: [], sessionMacroVariables: [:], globalMacroVariables: [:], extensions: [], textRules: [], model: "claude-sonnet-4", contextBudgetRatio: 0.5, ragTopK: 4, vectorEnabled: false, sessionMessages: hist)
+        let gptDiag = PromptEngine.assemble(pModel).diagnostics?.estimatedTokens ?? 0
+        let claudeDiag = PromptEngine.assemble(pClaude).diagnostics?.estimatedTokens ?? 0
+        check(gptDiag > 0 && claudeDiag > gptDiag, "R10 Token 校准：PromptEngine 预算与诊断使用模型族校准（Claude 高于 GPT-4o）")
+
+        // 11. jailbreak forbid_overrides 覆盖逻辑
+        let cardJail = CharacterCard(id: "cj", name: "林夏", description: "描述", personality: "", scenario: "", firstMessage: "", alternateGreetings: [], tags: [], avatarURL: nil, portraitURL: nil, loreEntries: [], creatorNotes: "", systemPrompt: "", postHistoryInstructions: "CARD_JAIL")
+        let jailForbid = PresetPromptItem(identifier: "jailbreak", name: "Jailbreak", role: "system", content: "PRESET_JAIL", enabled: true, forbidOverwrite: true)
+        let pJailForbid = PresetInfo(id: "pj1", name: "PJ", temperature: 0.7, topP: 0.9, systemPrompt: "SYS", authorNote: "", worldEntries: [], prompts: [jailForbid])
+        let outJailForbid = joined(assemble(card: cardJail, preset: pJailForbid, history: [msg("u", "user", "你好")]))
+        let jailNormal = PresetPromptItem(identifier: "jailbreak", name: "Jailbreak", role: "system", content: "PRESET_JAIL", enabled: true, forbidOverwrite: false)
+        let pJailNormal = PresetInfo(id: "pj2", name: "PJ2", temperature: 0.7, topP: 0.9, systemPrompt: "SYS", authorNote: "", worldEntries: [], prompts: [jailNormal])
+        let outJailNormal = joined(assemble(card: cardJail, preset: pJailNormal, history: [msg("u", "user", "你好")]))
+        check(outJailForbid.contains("PRESET_JAIL") && !outJailForbid.contains("CARD_JAIL")
+              && outJailNormal.contains("CARD_JAIL") && !outJailNormal.contains("PRESET_JAIL"),
+              "R11 预设 jailbreak forbid_overrides：禁止覆盖时预设后置生效；否则角色卡 post_history_instructions 优先")
     }
 }

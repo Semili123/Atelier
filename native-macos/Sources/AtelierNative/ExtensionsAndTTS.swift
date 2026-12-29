@@ -573,9 +573,9 @@ extension Store {
                         self.playTTSQueue(urls)
                     }
                 } catch is CancellationError {
-                    await MainActor.run { self?.isSpeaking = false }
+                    await MainActor.run { self?.isSpeaking = false; self?.isAudiobookPlaying = false }
                 } catch {
-                    await MainActor.run { self?.isSpeaking = false; self?.ttsNotice = "本地模型朗读失败：\(error.localizedDescription)" }
+                    await MainActor.run { self?.isSpeaking = false; self?.isAudiobookPlaying = false; self?.ttsNotice = "本地模型朗读失败：\(error.localizedDescription)" }
                 }
             }
             return
@@ -614,7 +614,7 @@ extension Store {
     }
 
     private func playTTSQueue(_ urls: [URL]) {
-        guard let first = urls.first else { isSpeaking = false; return }
+        guard let first = urls.first else { isSpeaking = false; isAudiobookPlaying = false; return }
         TTSPlayerBox.shared.queueURLs = urls
         do {
             let player = try AVAudioPlayer(contentsOf: first)
@@ -640,10 +640,12 @@ extension Store {
                 }
             } else {
                 isSpeaking = false
+                isAudiobookPlaying = false
                 ttsNotice = "播放失败：系统音频播放器未能开始播放。"
             }
         } catch {
             isSpeaking = false
+            isAudiobookPlaying = false
             for url in urls { try? FileManager.default.removeItem(at: url) }
             TTSPlayerBox.shared.queueURLs = []
             ttsNotice = "播放失败：\(error.localizedDescription)"

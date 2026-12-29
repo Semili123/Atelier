@@ -1,4 +1,5 @@
 import Foundation
+import Compression
 
 // MARK: - B8 人物档案
 
@@ -229,22 +230,24 @@ enum GroupChatEngine {
         }
         let active = candidates.filter { (weights[$0] ?? 100) > 0 }
         let pool = active.isEmpty ? candidates : active
-        if let idx = pool.firstIndex(of: current) {
-            // 优先按顺序找下一位有权重的成员
-            for step in 1...pool.count {
-                let cand = pool[(idx + step) % pool.count]
-                if (weights[cand] ?? 100) > 0 { return cand }
-            }
+        guard !pool.isEmpty else { return 0 }
+        // 排除当前发言者后按权重做确定性随机选择；只剩一人时直接返回
+        let selectable: [Int]
+        if pool.count > 1, pool.contains(current) {
+            selectable = pool.filter { $0 != current }
+        } else {
+            selectable = pool
         }
-        let total = pool.reduce(0) { $0 + max(1, weights[$1] ?? 100) }
-        guard total > 0 else { return pool[0] }
-        let r = abs(seed &* 31 + 17) % total
+        let total = selectable.reduce(0) { $0 + max(1, weights[$1] ?? 100) }
+        guard total > 0 else { return selectable.first ?? 0 }
+        let mixed = seed &* 1103515245 &+ 12345
+        let r = Int(abs(mixed % total))
         var acc = 0
-        for c in pool {
+        for c in selectable {
             acc += max(1, weights[c] ?? 100)
             if r < acc { return c }
         }
-        return pool.last ?? 0
+        return selectable.last ?? 0
     }
 
     static func orderedMembers(_ group: GroupInfo, memberIds: [String]) -> [String] {
@@ -270,6 +273,9 @@ enum SessionCompatEngine {
         var swipes: [String]
         var swipeId: Int
         var sendDate: String
+        var translation: String = ""
+        var excludeFromContext: Bool = false
+        var role: String = ""
     }
 
     /// 把会话导出为 SillyTavern 聊天数组（JSON）。
@@ -290,8 +296,13 @@ enum SessionCompatEngine {
                 "swipes": swipes,
                 "swipe_id": swipeId
             ]
-            if m.excludeFromContext { d["extra"] = ["atelier_exclude_from_context": true] }
-            if !m.translation.isEmpty { d["extra"] = ["atelier_translation": m.translation] }
+            var extra: [String: Any] = [:]
+            if m.excludeFromContext {
+                extra["atelier_exclude_from_context"] = true
+                if !m.role.isEmpty { extra["atelier_role"] = m.role }
+            }
+            if !m.translation.isEmpty { extra["atelier_translation"] = m.translation }
+            if !extra.isEmpty { d["extra"] = extra }
             return d
         }
     }
@@ -328,6 +339,17 @@ enum SessionCompatEngine {
             let rawSwipes = JSONField.list(d["swipes"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
             let swipes = rawSwipes.isEmpty ? [mes] : rawSwipes
             let swipeId = max(0, min(swipes.count - 1, JSONField.int(d["swipe_id"], default: swipes.count - 1)))
+            var extraDict: [String: Any] = [:]
+            if let dExtra = d["extra"] as? [String: Any] {
+                extraDict = dExtra
+            } else if let sExtra = d["extra"] as? String, let data = sExtra.data(using: .utf8),
+                      let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                extraDict = parsed
+            }
+            let translation = JSONField.string(extraDict["atelier_translation"])
+            let excluded = JSONField.bool(extraDict["atelier_exclude_from_context"], default: false)
+            let roleRaw = JSONField.string(extraDict["atelier_role"])
+            let role = roleRaw.isEmpty ? JSONField.string(d["role"]) : roleRaw
             return STMessage(
                 isUser: isUser,
                 isSystem: isSystem,
@@ -335,7 +357,10 @@ enum SessionCompatEngine {
                 mes: mes,
                 swipes: swipes,
                 swipeId: swipeId,
-                sendDate: JSONField.string(d["send_date"], default: isoNowString())
+                sendDate: JSONField.string(d["send_date"], default: isoNowString()),
+                translation: translation,
+                excludeFromContext: excluded,
+                role: role
             )
         }
     }
@@ -343,17 +368,20 @@ enum SessionCompatEngine {
     static func makeSession(from messages: [STMessage], charId: String, title: String, id: String = "session-\(UUID().uuidString.lowercased().prefix(8))", now: String = isoNowString()) -> SessionItem {
         let created = messages.first?.sendDate ?? now
         let chats: [ChatMessage] = messages.enumerated().map { idx, m in
-            let role = m.isUser ? "user" : (m.isSystem ? "system" : "assistant")
+            let role: String
+            if !m.role.isEmpty && ["user", "assistant", "system"].contains(m.role.lowercased()) { role = m.role.lowercased() }
+            else { role = m.isUser ? "user" : (m.isSystem ? "system" : "assistant") }
             let ex = m.swipes.count > 1
             return ChatMessage(
                 id: "st-msg-\(idx)-\(UUID().uuidString.lowercased().prefix(6))",
                 role: role,
                 content: m.mes,
                 createdAt: m.sendDate.isEmpty ? now : m.sendDate,
-                excludeFromContext: m.isSystem && !m.isUser,
+                excludeFromContext: m.excludeFromContext || (m.isSystem && !m.isUser),
                 alternatives: ex ? m.swipes : [],
                 alternativeIndex: ex ? m.swipeId : 0,
-                speakerName: (!m.isUser && !m.name.isEmpty) ? m.name : ""
+                speakerName: (!m.isUser && !m.name.isEmpty) ? m.name : "",
+                translation: m.translation
             )
         }
         return SessionItem(
@@ -570,6 +598,123 @@ enum ImageProviderEngine {
         return nil
     }
 
+    /// ComfyUI：从 /prompt 端点推导根地址（去掉 /prompt 后缀）。
+    static func comfyBaseURL(from endpoint: String) -> String {
+        var e = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        while e.hasSuffix("/") { e.removeLast() }
+        if e.lowercased().hasSuffix("/prompt") { e = String(e.dropLast("/prompt".count)) }
+        return e
+    }
+
+    /// ComfyUI：解析 /history/{prompt_id} 响应，按输出节点顺序返回图片列表（filename/subfolder/type）。
+    static func parseComfyHistoryImages(_ data: Data, promptId: String) -> [[String: String]] {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        var history: [String: Any]? = obj
+        if let h = obj[promptId] as? [String: Any] { history = h }
+        else if let h = obj["history"] as? [String: Any] { history = (h[promptId] as? [String: Any]) ?? h }
+        guard let item = history, let outputs = item["outputs"] as? [String: Any] else { return [] }
+        var out: [[String: String]] = []
+        for key in outputs.keys.sorted(by: { (Int($0) ?? 0) < (Int($1) ?? 0) }) {
+            guard let node = outputs[key] as? [String: Any], let images = node["images"] as? [[String: Any]] else { continue }
+            for img in images {
+                let fn = JSONField.string(img["filename"])
+                guard !fn.isEmpty else { continue }
+                out.append(["filename": fn, "subfolder": JSONField.string(img["subfolder"]), "type": JSONField.string(img["type"], default: "output")])
+            }
+        }
+        return out
+    }
+
+    static func comfyViewURL(base: String, filename: String, subfolder: String, type: String) -> String? {
+        let b = base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !b.isEmpty, !filename.isEmpty else { return nil }
+        var comps = URLComponents(string: "\(b)/view")
+        var q: [URLQueryItem] = [URLQueryItem(name: "filename", value: filename), URLQueryItem(name: "type", value: type.isEmpty ? "output" : type)]
+        if !subfolder.isEmpty { q.insert(URLQueryItem(name: "subfolder", value: subfolder), at: 1) }
+        comps?.queryItems = q
+        return comps?.url?.absoluteString
+    }
+
+    /// 从 ZIP 二进制（NovelAI /ai/generate-image 返回）提取第一张 PNG/JPEG/WebP 图片。
+    /// 纯 Swift：解析中央目录 + 本地文件头，支持 stored(0) 与 deflate(8)。
+    static func extractFirstImageFromZip(_ data: Data) -> Data? {
+        let bytes = [UInt8](data)
+        func u16(_ o: Int) -> Int { Int(bytes[o]) | (Int(bytes[o + 1]) << 8) }
+        func u32(_ o: Int) -> Int { Int(bytes[o]) | (Int(bytes[o + 1]) << 8) | (Int(bytes[o + 2]) << 16) | (Int(bytes[o + 3]) << 24) }
+        func isImage(_ d: Data) -> Bool {
+            if d.count >= 8 && d[0] == 0x89 && d[1] == 0x50 && d[2] == 0x4E && d[3] == 0x47 { return true }
+            if d.count >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF { return true }
+            if d.count >= 12, let h = String(data: d.prefix(12), encoding: .ascii), h.hasPrefix("RIFF") && h.contains("WEBP") { return true }
+            return false
+        }
+        func extractEntry(method: Int, compSize: Int, uncompSize: Int, dataStart: Int) -> Data? {
+            guard method == 0 || method == 8, compSize >= 0, uncompSize >= 0, uncompSize <= 30 * 1024 * 1024, dataStart >= 0, dataStart + compSize <= bytes.count else { return nil }
+            let slice = Data(bytes[dataStart..<(dataStart + compSize)])
+            if method == 0 { return slice }
+            if compSize == 0 { return nil }
+            var out = Data(count: max(1, uncompSize))
+            let produced: Int = out.withUnsafeMutableBytes { dstRaw in
+                slice.withUnsafeBytes { srcRaw in
+                    guard let dst = dstRaw.bindMemory(to: UInt8.self).baseAddress, let src = srcRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                    return compression_decode_buffer(dst, max(1, uncompSize), src, compSize, nil, COMPRESSION_ZLIB)
+                }
+            }
+            guard produced > 0 else { return nil }
+            out.removeSubrange(produced..<out.count)
+            return out
+        }
+        // 优先解析中央目录（EOCD 在末尾 64KB 内）
+        let minEOCD = max(0, bytes.count - 65557)
+        var eocd = -1
+        if bytes.count >= 22 {
+            var i = bytes.count - 22
+            while i >= minEOCD {
+                if bytes[i] == 0x50 && bytes[i + 1] == 0x4B && bytes[i + 2] == 0x05 && bytes[i + 3] == 0x06 { eocd = i; break }
+                i -= 1
+            }
+        }
+        if eocd >= 0 {
+            let cdCount = u16(eocd + 10)
+            let cdOffset = u32(eocd + 16)
+            var p = cdOffset
+            for _ in 0..<cdCount {
+                guard p + 46 <= bytes.count, bytes[p] == 0x50, bytes[p + 1] == 0x4B, bytes[p + 2] == 0x01, bytes[p + 3] == 0x02 else { break }
+                let method = u16(p + 10)
+                let compSize = u32(p + 20)
+                let uncompSize = u32(p + 24)
+                let nameLen = u16(p + 28)
+                let extraLen = u16(p + 30)
+                let commentLen = u16(p + 32)
+                let localOff = u32(p + 42)
+                guard p + 46 + nameLen <= bytes.count, localOff + 30 <= bytes.count else { break }
+                let nameData = Data(bytes[(p + 46)..<(p + 46 + nameLen)])
+                let name = String(data: nameData, encoding: .utf8)?.lowercased() ?? ""
+                p += 46 + nameLen + extraLen + commentLen
+                let looksImage = name.hasSuffix(".png") || name.hasSuffix(".jpg") || name.hasSuffix(".jpeg") || name.hasSuffix(".webp")
+                guard looksImage || name.isEmpty || !name.contains("/") else { continue }
+                guard bytes[localOff] == 0x50, bytes[localOff + 1] == 0x4B, bytes[localOff + 2] == 0x03, bytes[localOff + 3] == 0x04 else { continue }
+                let lnLen = u16(localOff + 26), leLen = u16(localOff + 28)
+                let dataStart = localOff + 30 + lnLen + leLen
+                var cSize = compSize
+                if cSize == 0 && compSize == 0 { cSize = min(bytes.count - dataStart, uncompSize) }
+                if let img = extractEntry(method: method, compSize: cSize, uncompSize: uncompSize, dataStart: dataStart), isImage(img) { return img }
+            }
+        }
+        // 回退：顺序扫描本地文件头（无中央目录的流式 zip）
+        var i = 0
+        while i + 30 <= bytes.count {
+            if bytes[i] == 0x50, bytes[i + 1] == 0x4B, bytes[i + 2] == 0x03, bytes[i + 3] == 0x04 {
+                let method = u16(i + 8), compSize = u32(i + 18), uncompSize = u32(i + 22)
+                let nl = u16(i + 26), el = u16(i + 28)
+                let start = i + 30 + nl + el
+                if let img = extractEntry(method: method, compSize: compSize, uncompSize: uncompSize, dataStart: start), isImage(img) { return img }
+                if compSize > 0 { i = start + compSize; continue }
+            }
+            i += 1
+        }
+        return nil
+    }
+
     static func generate(_ cfg: ImageProviderConfig, prompt: String, negative: String) async throws -> GalleryGeneratedImage {
         if cfg.kind == .openai {
             let provider = ProviderConfig(id: "img", name: "生图", protocolName: "openai", baseURL: cfg.endpoint, models: [cfg.model])
@@ -581,8 +726,42 @@ enum ImageProviderEngine {
         guard (200..<300).contains(http.statusCode) else {
             throw GalleryEngineError.http(status: http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
         }
+        if cfg.kind == .novelai, data.count >= 4, data[0] == 0x50, data[1] == 0x4B, data[2] == 0x03, data[3] == 0x04 {
+            if let img = extractFirstImageFromZip(data) {
+                if img.count > 25 * 1024 * 1024 { throw GalleryEngineError.tooLarge }
+                return GalleryGeneratedImage(data: img, mimeType: mimeType(from: img))
+            }
+            throw GalleryEngineError.noImage
+        }
         if let directMime = try? sniffDirectImage(data) { return GalleryGeneratedImage(data: data, mimeType: directMime) }
-        guard let parsed = parseResponse(cfg.kind, data: data, baseURL: cfg.endpoint), parsed.b64 != nil || parsed.url != nil else {
+        if cfg.kind == .comfyui {
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let promptId = obj["prompt_id"] as? String ?? (obj["prompt_id"].map { JSONField.string($0) }), !promptId.isEmpty else {
+                throw GalleryEngineError.noImage
+            }
+            let base = comfyBaseURL(from: cfg.endpoint)
+            guard let historyURL = URL(string: "\(base)/history/\(promptId)") else { throw GalleryEngineError.invalidURL(cfg.endpoint) }
+            var images: [[String: String]] = []
+            for _ in 0..<90 {
+                try Task.checkCancellation()
+                var hreq = URLRequest(url: historyURL)
+                hreq.httpMethod = "GET"
+                hreq.timeoutInterval = 30
+                let (hData, hResp) = try await URLSession.shared.data(for: hreq)
+                if let hhttp = hResp as? HTTPURLResponse, !(200..<300).contains(hhttp.statusCode) { continue }
+                images = parseComfyHistoryImages(hData, promptId: promptId)
+                if !images.isEmpty { break }
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            guard let first = images.first,
+                  let viewStr = comfyViewURL(base: base, filename: first["filename"] ?? "", subfolder: first["subfolder"] ?? "", type: first["type"] ?? "output"),
+                  let viewURL = URL(string: viewStr) else { throw GalleryEngineError.noImage }
+            let (imgData, _) = try await URLSession.shared.data(from: viewURL)
+            if imgData.count > 25 * 1024 * 1024 { throw GalleryEngineError.tooLarge }
+            guard !imgData.isEmpty else { throw GalleryEngineError.noImage }
+            return GalleryGeneratedImage(data: imgData, mimeType: mimeType(from: imgData))
+        }
+        guard let parsed = parseResponse(cfg.kind, data: data, baseURL: comfyBaseURL(from: cfg.endpoint)), parsed.b64 != nil || parsed.url != nil else {
             throw GalleryEngineError.noImage
         }
         if let b64 = parsed.b64, let bin = Data(base64Encoded: b64.trimmingCharacters(in: .whitespacesAndNewlines)) {
@@ -641,6 +820,108 @@ enum TranslateCaptionEngine {
             }
         }
         return t
+    }
+
+    struct CaptionRequest {
+        var url: String
+        var headers: [String: String]
+        var body: [String: Any]
+    }
+
+    static func cleanProtocolFamily(_ raw: String) -> String {
+        let p = raw.lowercased()
+        if p.contains("anthropic") || p.contains("claude") { return "anthropic" }
+        if p.contains("gemini") || p.contains("vertex") || p.contains("google") { return "gemini" }
+        return "openai"
+    }
+
+    /// B7：按当前通道协议构造视觉 caption 请求（纯函数便于自检）。
+    static func buildCaptionRequest(protocolName: String, baseURL: String, model: String, apiKey: String, mime: String, base64: String, locale: String = "简体中文") -> CaptionRequest {
+        let family = cleanProtocolFamily(protocolName)
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        var headers: [String: String] = ["Content-Type": "application/json"]
+        let promptText = "请用\(locale)为这张剧情配图写一段 1-2 句的画面描述（caption），突出主体、环境与氛围，不超过 80 字，不要 Markdown 标题。"
+        let rawBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if family == "anthropic" {
+            let url: String
+            if rawBase.hasSuffix("/messages") { url = rawBase }
+            else if rawBase.hasSuffix("/v1") { url = rawBase + "/messages" }
+            else if rawBase.isEmpty { url = "https://api.anthropic.com/v1/messages" }
+            else { url = rawBase + "/v1/messages" }
+            if !key.isEmpty { headers["x-api-key"] = key }
+            headers["anthropic-version"] = "2023-06-01"
+            let body: [String: Any] = [
+                "model": model,
+                "max_tokens": 300,
+                "messages": [[
+                    "role": "user",
+                    "content": [
+                        ["type": "image", "source": ["type": "base64", "media_type": mime, "data": base64]],
+                        ["type": "text", "text": promptText]
+                    ]
+                ]]
+            ]
+            return CaptionRequest(url: url, headers: headers, body: body)
+        }
+        if family == "gemini" {
+            let url: String
+            if let u = try? ProviderAdapters.geminiEndpointURL(base: rawBase.isEmpty ? "https://generativelanguage.googleapis.com/v1beta" : rawBase, proto: "gemini", model: model, stream: false) {
+                url = u.absoluteString
+            } else {
+                url = "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent"
+            }
+            if !key.isEmpty { headers["x-goog-api-key"] = key }
+            let body: [String: Any] = [
+                "contents": [[
+                    "role": "user",
+                    "parts": [
+                        ["inline_data": ["mime_type": mime, "data": base64]],
+                        ["text": promptText]
+                    ]
+                ]]
+            ]
+            return CaptionRequest(url: url, headers: headers, body: body)
+        }
+        let endpoint: String
+        if rawBase.hasSuffix("/chat/completions") { endpoint = rawBase }
+        else if rawBase.hasSuffix("/v1") || rawBase.hasSuffix("/v1beta") || rawBase.hasSuffix("/openai") { endpoint = rawBase + "/chat/completions" }
+        else { endpoint = rawBase.isEmpty ? "https://api.openai.com/v1/chat/completions" : rawBase + "/v1/chat/completions" }
+        if !key.isEmpty { headers["Authorization"] = "Bearer \(key)" }
+        let dataURL = "data:\(mime);base64,\(base64)"
+        let body: [String: Any] = [
+            "model": model,
+            "messages": buildCaptionMessages(imageDataURL: dataURL, locale: locale),
+            "max_tokens": 300,
+            "temperature": 0.3
+        ]
+        return CaptionRequest(url: endpoint, headers: headers, body: body)
+    }
+
+    /// B7：按协议解析 caption 响应文本。
+    static func parseCaptionResponse(protocolName: String, data: Data) -> String {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return "" }
+        let family = cleanProtocolFamily(protocolName)
+        if family == "anthropic" {
+            if let content = obj["content"] as? [[String: Any]] {
+                return content.compactMap { $0["text"] as? String }.joined(separator: "\n")
+            }
+            return ""
+        }
+        if family == "gemini" {
+            if let candidates = obj["candidates"] as? [[String: Any]],
+               let content = candidates.first?["content"] as? [String: Any],
+               let parts = content["parts"] as? [[String: Any]] {
+                return parts.compactMap { $0["text"] as? String }.joined(separator: "\n")
+            }
+            return ""
+        }
+        if let choices = obj["choices"] as? [[String: Any]], let message = choices.first?["message"] as? [String: Any] {
+            if let s = message["content"] as? String { return s }
+            if let parts = message["content"] as? [[String: Any]] {
+                return parts.compactMap { $0["text"] as? String }.joined(separator: "\n")
+            }
+        }
+        return ""
     }
 
     static func cleanCaption(_ raw: String) -> String {
@@ -723,6 +1004,37 @@ struct PerfRecord: Identifiable, Equatable {
     let outputChars: Int
     let cacheHitRatio: Double
     let streaming: Bool
+
+    func toDict() -> [String: Any] {
+        [
+            "id": id, "at": at, "model": model, "durationMs": durationMs, "firstTokenMs": firstTokenMs,
+            "promptTokens": promptTokens, "outputChars": outputChars, "cacheHitRatio": cacheHitRatio, "streaming": streaming
+        ]
+    }
+
+    static func parseList(_ raw: Any?) -> [PerfRecord] {
+        guard let arr = raw as? [[String: Any]] else { return [] }
+        return arr.compactMap { d in
+            let id = JSONField.string(d["id"])
+            guard !id.isEmpty else { return nil }
+            return PerfRecord(
+                id: id,
+                at: JSONField.string(d["at"]),
+                model: JSONField.string(d["model"]),
+                durationMs: JSONField.int(d["durationMs"], default: 0),
+                firstTokenMs: JSONField.int(d["firstTokenMs"], default: 0),
+                promptTokens: JSONField.int(d["promptTokens"], default: 0),
+                outputChars: JSONField.int(d["outputChars"], default: 0),
+                cacheHitRatio: JSONField.double(d["cacheHitRatio"], default: 0),
+                streaming: JSONField.bool(d["streaming"], default: false)
+            )
+        }
+    }
+}
+
+/// App 启动时间基准（用于性能面板展示真实启动耗时）。
+enum AppLaunchClock {
+    static let startedAt: TimeInterval = ProcessInfo.processInfo.systemUptime
 }
 
 enum PerformanceMetrics {
