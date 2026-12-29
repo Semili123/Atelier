@@ -24,7 +24,7 @@ struct NativeSettingsRootView: View {
         ("体验", [
             SettingsNavItem(id: "appearance", title: "外观与阅读", icon: "paintbrush.fill"),
             SettingsNavItem(id: "tts", title: "语音朗读", icon: "speaker.wave.2.fill"),
-            SettingsNavItem(id: "extensions", title: "扩展与插件", icon: "puzzlepiece.extension.fill"),
+            SettingsNavItem(id: "extensions", title: "插件", icon: "puzzlepiece.extension.fill"),
             SettingsNavItem(id: "regex", title: "正则文本", icon: "curlybraces")
         ]),
         ("本机", [

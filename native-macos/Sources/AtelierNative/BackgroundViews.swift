@@ -13,10 +13,10 @@ struct BackgroundTasksView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 engineSection
-                guideSection
-                compactionSection
                 tasksSection
                 autoCheckSection
+                compactionSection
+                guideSection
             }
             .padding(12)
         }
@@ -86,7 +86,7 @@ struct BackgroundTasksView: View {
 
     private var guideSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("故事导演 · 剧情指引队列", systemImage: "text.badge.plus")
+            Label("剧情指引队列（故事导演 / 剧情罗盘）", systemImage: "text.badge.plus")
                 .font(.caption.bold())
             Text("指引会注入接下来的每轮提示词，每完成一条角色回复消耗 1 轮；可随检查点回滚恢复。")
                 .font(.caption2).foregroundStyle(.secondary)

@@ -143,7 +143,7 @@ extension Store {
                 throw CardToolsError.invalidFile("这是酒馆助手脚本库 JSON（type=script），依赖酒馆助手网页环境，灯下扩展系统无法直接导入。")
             }
             if raw["display_name"] != nil || raw["js"] != nil {
-                throw CardToolsError.invalidFile("这是 SillyTavern 扩展 manifest，请使用「SillyTavern 扩展」导入目录或 .zip。")
+                throw CardToolsError.invalidFile("这是 SillyTavern 扩展 manifest；灯下已下线 SillyTavern 扩展兼容入口，请改用「设置 → 插件」安装灯下插件。")
             }
             let id = JSONField.string(raw["id"])
             let name = JSONField.string(raw["name"])

@@ -13,21 +13,16 @@ struct ToolPanelCardItem: Identifiable {
 struct ToolPanelHomeView: View {
     @EnvironmentObject var store: Store
 
-    private var builtinItems: [ToolPanelCardItem] {
-        var items: [ToolPanelCardItem] = [
-            ToolPanelCardItem(id: "director", title: "侧边导演", icon: "movieclapper.fill", detail: "讨论剧情走向、人物动机与节奏")
-        ]
-        let details: [String: String] = [
-            "dsh-dice": "四骰制检定、对抗交锋与宿命带",
-            "narrative-damper": "套路表达与重复用词自检",
-            "story-compass": "明线与暗线盲盒追踪"
-        ]
-        for p in store.plugins where p.builtin && p.enabled && p.panel != nil {
+    private var panelItems: [ToolPanelCardItem] {
+        var items: [ToolPanelCardItem] = BuiltinToolsCatalog.enabledPanels(plugins: store.plugins).map { entry in
+            ToolPanelCardItem(id: entry.id, title: entry.title, icon: entry.icon, detail: entry.detail)
+        }
+        for p in store.plugins where !p.builtin && p.enabled && p.panel != nil {
             items.append(ToolPanelCardItem(
                 id: "plugin:\(p.id)",
                 title: p.panel?.title ?? p.manifest.name,
                 icon: p.panel?.icon ?? p.manifest.icon,
-                detail: details[p.id] ?? p.manifest.detail
+                detail: "v\(p.manifest.version) 灯下插件"
             ))
         }
         return items
@@ -35,38 +30,16 @@ struct ToolPanelHomeView: View {
 
     private var libraryItems: [ToolPanelCardItem] {
         [
-            ToolPanelCardItem(id: "guide", title: "Guide 库", icon: "text.bubble.fill", detail: "剧情指引模板与当前队列"),
             ToolPanelCardItem(id: "cardMemories", title: "改卡记忆", icon: "clock.arrow.circlepath", detail: "角色卡保存快照与一键恢复"),
+            ToolPanelCardItem(id: "guide", title: "Guide 库", icon: "text.bubble.fill", detail: "剧情指引模板与当前队列"),
             ToolPanelCardItem(id: "regex", title: "正则库", icon: "curlybraces", detail: "显示与提示词清洗规则模板"),
             ToolPanelCardItem(id: "skill", title: "Skill 库", icon: "books.vertical.fill", detail: "内置写作指南与自定义 Skill")
         ]
     }
 
-    private var coreItems: [ToolPanelCardItem] {
+    private var managerItems: [ToolPanelCardItem] {
         [
-            ToolPanelCardItem(id: "background", title: "后台任务", icon: "bolt.fill", detail: "自动检定、压缩与变量结算队列"),
-            ToolPanelCardItem(id: "diagnostics", title: "提示词诊断", icon: "waveform.path.ecg", detail: "上下文占用与注入来源")
-        ]
-    }
-
-    private var tavernPluginItems: [ToolPanelCardItem] {
-        var items: [ToolPanelCardItem] = []
-        for p in store.plugins where !p.builtin && p.enabled && p.panel != nil {
-            items.append(ToolPanelCardItem(
-                id: "plugin:\(p.id)",
-                title: p.panel?.title ?? p.manifest.name,
-                icon: p.panel?.icon ?? p.manifest.icon,
-                detail: "v\(p.manifest.version) 原生插件"
-            ))
-        }
-        items.append(ToolPanelCardItem(id: "settings:plugins", title: "管理原生插件", icon: "puzzlepiece.extension.fill", detail: "安装、更新与卸载灯下 SDK 插件"))
-        items.append(ToolPanelCardItem(id: "settings:extensions", title: "SillyTavern 扩展", icon: "square.stack.3d.up.fill", detail: "酒馆扩展导入与兼容状态（\(store.extensions.filter { $0.isSillyTavern }.count) 个已安装）"))
-        return items
-    }
-
-    private var dataItems: [ToolPanelCardItem] {
-        [
-            ToolPanelCardItem(id: "settings:data", title: "导出与导入", icon: "square.and.arrow.up.on.square.fill", detail: "备份、恢复与迁移本机数据")
+            ToolPanelCardItem(id: "settings:plugins", title: "管理灯下插件", icon: "puzzlepiece.extension.fill", detail: "内置插件、第三方插件与权限审计")
         ]
     }
 
@@ -81,17 +54,15 @@ struct ToolPanelHomeView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("灯下工具台")
                             .font(.system(size: 14, weight: .semibold))
-                        Text("叙事、检定、资料与后台辅助")
+                        Text("资料库与插件面板快捷入口")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
                 }
-                section("内置插件", caption: "随应用内置，免安装", items: builtinItems)
-                section("叙事资料", caption: nil, items: libraryItems)
-                section("后台与诊断", caption: nil, items: coreItems)
-                section("插件与扩展", caption: "原生插件与 SillyTavern 扩展分开管理", items: tavernPluginItems)
-                section("数据", caption: nil, items: dataItems)
+                section("快捷面板", caption: "内置插件与第三方插件面板；启停与管理在「设置 → 插件」", items: panelItems)
+                section("叙事资料", caption: "按对象整理的创作资料库", items: libraryItems)
+                section("插件管理", caption: nil, items: managerItems)
             }
             .padding(14)
         }

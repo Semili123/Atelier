@@ -3634,7 +3634,7 @@ enum SelfTest {
             do {
                 _ = try pm.installFromExtractedFolder(stWrongDir, sourceURL: "selftest")
             } catch {
-                stRejectedAsNative = error.localizedDescription.contains("SillyTavern 扩展") && error.localizedDescription.contains("扩展与插件")
+                stRejectedAsNative = error.localizedDescription.contains("SillyTavern 扩展") && error.localizedDescription.contains("灯下插件")
             }
             let deadModelChipHidden = !PluginPermissions.parse(["modelCall": true, "storage": true]).summaryChips.contains("调用模型")
             let scriptJSONForLocal = plugDir.appendingPathComponent("helper-script.json")
@@ -3646,6 +3646,18 @@ enum SelfTest {
             let rescanNonDestructive = pStore.plugins.count == pluginCountBeforeRescan && pStore.personaName == "内存未保存的名字标记"
             check(stRejectedAsNative && deadModelChipHidden && localRejected && rescanNonDestructive,
                   "0.8.27 扩展与插件分离：原生插件安装器识别 SillyTavern 清单并给出指引、未实现 modelCall 不再显示标签、本地导入拦截酒馆助手脚本、重扫扩展目录不破坏插件状态")
+
+            // 0.8.28 插件页整合：SillyTavern 扩展入口下线、原生插件更名「灯下插件」、内置插件纳入插件页
+            let sectionTitles = ExtensionSettingsPane.Section.allCases.map(\.rawValue)
+            let pluginPageSectionsOK = sectionTitles == ["灯下插件", "快捷回复 / STScript"]
+                && !sectionTitles.contains(where: { $0.contains("SillyTavern") })
+            let builtinCatalogTitles = BuiltinToolsCatalog.allBuiltin(plugins: pStore.plugins).map(\.title)
+            let builtinInPluginPageOK = builtinCatalogTitles.count == 4
+                && ["侧边导演", "命运之骰", "叙事阻尼器", "剧情罗盘"].allSatisfy { builtinCatalogTitles.contains($0) }
+            let pluginPageTitleRenamedOK = ExtensionSettingsPane.Section.plugins.rawValue == "灯下插件"
+                && !builtinCatalogTitles.contains(where: { $0.contains("原生插件") })
+            check(pluginPageSectionsOK && builtinInPluginPageOK && pluginPageTitleRenamedOK,
+                  "0.8.28 插件页整合：SillyTavern 扩展分段下线、原生插件更名「灯下插件」、内置插件（侧边导演 / 命运之骰 / 叙事阻尼器 / 剧情罗盘）纳入插件管理中心")
 
             // 改卡记忆：保存前快照 + 一键恢复
             let memBefore = isoStore.cardMemories["char-iso-test"]?.count ?? 0

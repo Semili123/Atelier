@@ -215,7 +215,7 @@ struct LoreSettingsPane: View {
                 }
                 entriesCard
                 bindingCard
-                SettingsCard("记忆增强与 RAG 向量检索", subtitle: "原「扩展与语音」合并页已拆分：语音朗读、群聊、扩展与插件、正则文本各自独立；记忆增强与 RAG 合并在这里。", icon: "brain.head.profile") {
+                SettingsCard("记忆增强与 RAG 向量检索", subtitle: "原「扩展与语音」合并页已拆分：语音朗读、群聊、插件、正则文本各自独立；记忆增强与 RAG 合并在这里。", icon: "brain.head.profile") {
                     MemoryRAGSettingsBody()
                 }
             }

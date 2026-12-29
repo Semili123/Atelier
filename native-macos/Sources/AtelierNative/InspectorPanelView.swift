@@ -323,50 +323,10 @@ struct StatusContextForm: View {
                         }
                         Spacer()
                     }
-                    HStack(spacing: 16) {
-                        Button("打开人物卡 ↗") { store.openCardDetail(card) }
-                            .lmButton(.soft, size: .mini)
-                            .font(.callout)
-                        Button("打开世界书 ↗") {
-                            store.settingsTab = "memory"
-                            openNativeSettingsWindow()
-                        }
+                    Button("打开人物卡 ↗") { store.openCardDetail(card) }
                         .lmButton(.soft, size: .mini)
                         .font(.callout)
-                    }
-                    .padding(.top, 2)
-                }
-            }
-
-            if let summary = store.promptSummary {
-                Section("上一轮提示词") {
-                    LabeledContent("模型") {
-                        Text(summary.model).foregroundStyle(.secondary)
-                    }
-                    LabeledContent("传输") {
-                        Text(summary.streamed ? "流式 SSE" : "非流式完整响应").foregroundStyle(.secondary)
-                    }
-                    LabeledContent("思考") {
-                        Text(summary.thinking).foregroundStyle(.secondary)
-                    }
-                    LabeledContent("送入消息") {
-                        Text("\(summary.messageCount) 条（系统提示词 \(summary.systemPromptChars) 字）").foregroundStyle(.secondary)
-                    }
-                    LabeledContent("命中世界书") {
-                        Text(summary.matchedLoreTitles.isEmpty ? "无" : "\(summary.matchedLoreTitles.count) 条")
-                            .foregroundStyle(.secondary)
-                    }
-                    if !summary.matchedLoreTitles.isEmpty {
-                        Text(summary.matchedLoreTitles.prefix(6).joined(separator: "、"))
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(3)
-                    }
-                    if summary.droppedHistoryCount > 0 {
-                        LabeledContent("上下文裁剪") {
-                            Text("省略较早 \(summary.droppedHistoryCount) 条").foregroundStyle(.secondary)
-                        }
-                    }
+                        .padding(.top, 2)
                 }
             }
 
@@ -453,6 +413,12 @@ struct StatusContextForm: View {
             }
 
             Section("世界书与词条") {
+                Button("打开世界书与记忆 ↗") {
+                    store.settingsTab = "memory"
+                    openNativeSettingsWindow()
+                }
+                .lmButton(.soft, size: .mini)
+                .font(.callout)
                 DisclosureGroup("内嵌世界书（\(store.currentCharacter?.loreEntries.count ?? 0) 条）", isExpanded: $loreExpanded) {
                     ForEach(Array((store.currentCharacter?.loreEntries ?? []).prefix(8))) { entry in
                         LabeledContent {
@@ -618,7 +584,7 @@ struct SessionSettingsForm: View {
                     }
                 }
 
-                Section("预设与模型（来自存档）") {
+                Section("预设与模型") {
                     LabeledContent("预设") {
                         Text(store.currentPreset?.name ?? (s.presetId.isEmpty ? "未记录" : s.presetId))
                             .foregroundStyle(.secondary)
@@ -653,39 +619,24 @@ struct SessionSettingsForm: View {
                     }
                 }
 
-                Section("阅读外观（即时生效）") {
-                    Picker("外观模式", selection: $store.appearanceChoice) {
-                        Text("跟随系统").tag("跟随系统")
-                        Text("浅色").tag("浅色")
-                        Text("深色").tag("深色")
-                    }
-                    .pickerStyle(.segmented)
-                    .onChange(of: store.appearanceChoice) { _, _ in store.applyAppearance() }
-                    HStack {
-                        Text("正文字号")
-                        Slider(value: $store.fontSize, in: 12...22, step: 1)
-                        Text("\(Int(store.fontSize)) pt").monospacedDigit().frame(width: 40)
-                    }
-                    Toggle("宋体衬线排版", isOn: $store.useSerifFont)
-                }
-
-                Section("模型与预设入口") {
-                    Button("打开后台任务中心（MVU 结算 / 压缩 / 检定 / 剧情指引）") {
-                        store.inspectorTab = .background
-                    }
-                    .lmButton(.soft, size: .mini)
-                    Button("编辑 API 通道与模型显示…") {
-                        store.settingsTab = "model"
-                        openNativeSettingsWindow()
-                    }
-                    .lmButton(.soft, size: .mini)
-                    Button("查看预设提示词…") {
+                Section("相关设置") {
+                    Button("提示词预设…") {
                         store.settingsTab = "prompts"
                         openNativeSettingsWindow()
                     }
                     .lmButton(.soft, size: .mini)
-                    Button("查看世界书…") {
+                    Button("模型与 API 通道…") {
+                        store.settingsTab = "model"
+                        openNativeSettingsWindow()
+                    }
+                    .lmButton(.soft, size: .mini)
+                    Button("世界书与记忆…") {
                         store.settingsTab = "memory"
+                        openNativeSettingsWindow()
+                    }
+                    .lmButton(.soft, size: .mini)
+                    Button("外观与阅读…") {
+                        store.settingsTab = "appearance"
                         openNativeSettingsWindow()
                     }
                     .lmButton(.soft, size: .mini)

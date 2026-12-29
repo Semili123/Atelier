@@ -14,6 +14,37 @@ struct PromptDiagnosticsView: View {
                         .lmButton(.soft, size: .small)
                     Button("刷新") { store.refreshPromptDiagnostics() }
                 }
+                if let summary = store.promptSummary {
+                    SectionBlock(title: "上一轮提示词（实际发送）") {
+                        LabeledContent("模型") {
+                            Text(summary.model).foregroundStyle(.secondary)
+                        }
+                        LabeledContent("传输") {
+                            Text(summary.streamed ? "流式 SSE" : "非流式完整响应").foregroundStyle(.secondary)
+                        }
+                        LabeledContent("思考") {
+                            Text(summary.thinking).foregroundStyle(.secondary)
+                        }
+                        LabeledContent("送入消息") {
+                            Text("\(summary.messageCount) 条（系统提示词 \(summary.systemPromptChars) 字）").foregroundStyle(.secondary)
+                        }
+                        LabeledContent("命中世界书") {
+                            Text(summary.matchedLoreTitles.isEmpty ? "无" : "\(summary.matchedLoreTitles.count) 条")
+                                .foregroundStyle(.secondary)
+                        }
+                        if !summary.matchedLoreTitles.isEmpty {
+                            Text(summary.matchedLoreTitles.prefix(6).joined(separator: "、"))
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(3)
+                        }
+                        if summary.droppedHistoryCount > 0 {
+                            LabeledContent("上下文裁剪") {
+                                Text("省略较早 \(summary.droppedHistoryCount) 条").foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
                 if let d = store.promptDiagnostics {
                     VStack(alignment: .leading, spacing: 6) {
                         let ratio = d.maxContextTokens > 0 ? min(1.0, Double(d.estimatedTokens) / Double(d.maxContextTokens)) : 0

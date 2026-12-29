@@ -602,7 +602,7 @@ final class PluginManager {
         store.plugins.remove(at: i)
         store.pluginUpdates.removeValue(forKey: id)
         writeRegistry()
-        store.pluginNotice = "已卸载原生插件「\(id)」。"
+        store.pluginNotice = "已卸载灯下插件「\(id)」。"
     }
 
     // MARK: 宿主操作与沙盒审计
@@ -887,7 +887,7 @@ final class PluginManager {
         }
         guard let manifest = PluginManifest.parse(dict) else {
             if PluginManifest.looksLikeSillyTavernManifest(dict) {
-                throw PluginInstallError.message("这是 SillyTavern 扩展清单（display_name / js），不是原生插件清单（id / name / version / entry），无法安装到原生插件沙盒。请改到「设置 → 扩展与插件 → SillyTavern 扩展」导入（仅限事件/文本类轻量扩展）。")
+                throw PluginInstallError.message("这是 SillyTavern 扩展清单（display_name / js），不是灯下插件清单（id / name / version / entry），无法安装到灯下插件沙盒。灯下已下线 SillyTavern 扩展兼容入口，请在「设置 → 插件」安装灯下插件。")
             }
             throw PluginInstallError.message("manifest.json 无效：需要 id、name、version（以及 entry 脚本）")
         }
@@ -931,9 +931,9 @@ final class PluginManager {
             loadPluginIntoStore(at: idx)
             store.pluginUpdates.removeValue(forKey: manifest.id)
             if let err = store.plugins[idx].loadError {
-                store.pluginNotice = "已安装原生插件「\(manifest.name)」v\(manifest.version)，但加载出现错误：\(err)"
+                store.pluginNotice = "已安装灯下插件「\(manifest.name)」v\(manifest.version)，但加载出现错误：\(err)"
             } else {
-                store.pluginNotice = "已安装原生插件「\(manifest.name)」v\(manifest.version)。"
+                store.pluginNotice = "已安装灯下插件「\(manifest.name)」v\(manifest.version)。"
             }
             return store.plugins[idx]
         }
@@ -1061,7 +1061,7 @@ final class PluginManager {
         guard let store else { return }
         let candidates = store.plugins.filter { PluginManager.parseGitHubRepo($0.sourceURL) != nil }
         if candidates.isEmpty {
-            store.pluginNotice = "没有可从 GitHub 检查更新的第三方原生插件（内置插件随应用更新）。"
+            store.pluginNotice = "没有可从 GitHub 检查更新的第三方灯下插件（内置插件随应用更新）。"
             return
         }
         var found = 0
