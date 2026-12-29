@@ -858,6 +858,32 @@ enum InspectorTab: String, CaseIterable {
     case diagnostics = "提示词诊断"
     case background = "后台"
     case tools = "工具"
+
+    /// 右栏顶层只保留两个高频主标签，其余统一收进「更多」菜单，避免 290pt 窄栏下文字截断。
+    static let primaryTabs: [InspectorTab] = [.status, .session]
+    static let moreTabs: [InspectorTab] = [.diagnostics, .background, .tools]
+    var isPrimary: Bool { Self.primaryTabs.contains(self) }
+
+    /// 窄栏下「更多」菜单当前项的短标题。
+    var compactLabel: String {
+        switch self {
+        case .status: return "状态"
+        case .session: return "本局"
+        case .diagnostics: return "诊断"
+        case .background: return "后台"
+        case .tools: return "工具"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .status: return "sparkles.rectangle.stack"
+        case .session: return "slider.horizontal.3"
+        case .diagnostics: return "stethoscope"
+        case .background: return "gearshape.2"
+        case .tools: return "wrench.and.screwdriver"
+        }
+    }
 }
 
 /// 对话框内的思考等级：关闭 / 低 / 中 / 高。

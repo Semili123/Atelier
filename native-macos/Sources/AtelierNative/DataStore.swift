@@ -65,7 +65,22 @@ final class Store: ObservableObject {
     }
     @Published var showSessionManager: Bool = false
     @Published var showCardEditor: Bool = false
+    @Published var showCardLibrary: Bool = false
     @Published var cardEditorId: String? = nil
+    static let sidebarCollapsedDefaultsKey = "atelier.native.sidebarCollapsed"
+    /// 左侧栏整栏是否收起（折叠为 46pt 图标栏），跨启动持久化。
+    @Published var sidebarCollapsed: Bool = UserDefaults.standard.bool(forKey: Store.sidebarCollapsedDefaultsKey) {
+        didSet {
+            guard oldValue != sidebarCollapsed else { return }
+            UserDefaults.standard.set(sidebarCollapsed, forKey: Store.sidebarCollapsedDefaultsKey)
+        }
+    }
+
+    /// 统一入口：写入折叠状态并持久化。
+    func setSidebarCollapsed(_ collapsed: Bool) {
+        guard sidebarCollapsed != collapsed else { return }
+        sidebarCollapsed = collapsed
+    }
 
     // 上下文预算、世界书扫描、记忆增强、向量检索、本地 TTS 与扩展设置
     @Published var contextBudgetRatio: Double = 0.35
@@ -1953,8 +1968,14 @@ final class Store: ObservableObject {
     }
 
     func switchAlternative(step: Int) {
+        guard let id = lastAssistantMessage?.id else { return }
+        switchAlternative(messageId: id, step: step)
+    }
+
+    /// 切换任意一条多版本消息的版本（消息 hover 操作条也复用此入口）。
+    func switchAlternative(messageId: String, step: Int) {
         guard !isGenerating, let s = currentSession, !s.isArchived,
-              let idx = s.messages.lastIndex(where: { $0.role == "assistant" && !$0.excludeFromContext }) else { return }
+              let idx = s.messages.firstIndex(where: { $0.id == messageId }) else { return }
         var msg = s.messages[idx]
         guard msg.role == "assistant", msg.alternatives.count > 1 else { return }
         let next = min(max(msg.versionIndex + step, 0), msg.alternatives.count - 1)
@@ -1974,12 +1995,33 @@ final class Store: ObservableObject {
 
     func copyLastAssistant() -> Bool {
         guard let msg = lastAssistantMessage else { return false }
+        let copied = copyMessage(msg.id)
+        if copied { statusBanner = "已复制最后一条角色回复。" }
+        return copied
+    }
+
+    /// 取任意一条消息的可复制文本（清理显示用控制标签，保留当前选中的版本内容）。
+    func copyableText(forMessageId messageId: String) -> String? {
+        guard let msg = currentSession?.messages.first(where: { $0.id == messageId }) else { return nil }
         let shown = resolveIdentityText(MessageTextSanitizer.displayText(msg.content))
-        guard !shown.isEmpty else { return false }
+        return shown.isEmpty ? nil : shown
+    }
+
+    /// 复制任意一条消息（供消息 hover 操作条调用）。
+    @discardableResult
+    func copyMessage(_ messageId: String) -> Bool {
+        guard currentSession?.messages.contains(where: { $0.id == messageId }) == true else {
+            statusBanner = "未找到要复制的消息。"
+            return false
+        }
+        guard let shown = copyableText(forMessageId: messageId) else {
+            statusBanner = "这条消息没有可复制的正文。"
+            return false
+        }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(shown, forType: .string)
-        statusBanner = "已复制最后一条角色回复。"
+        statusBanner = "已复制这条消息。"
         return true
     }
 

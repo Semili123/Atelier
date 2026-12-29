@@ -309,6 +309,16 @@ extension Store {
         )
     }
 
+    /// 按消息 id 对指定 assistant 消息重生成（供消息 hover 操作条使用）。
+    func regenerateAssistantMessage(id: String, extraInstruction: String = "") {
+        guard !isGenerating else { return }
+        guard let s = currentSession, let idx = s.messages.firstIndex(where: { $0.id == id }) else {
+            statusBanner = "目标消息不存在或不可重写。"
+            return
+        }
+        regenerateAssistantMessage(at: idx, extraInstruction: extraInstruction)
+    }
+
     /// 对指定 assistant 消息按意见走原生流式重生成（写入多版本 alternatives，可左右切换/撤销）。
     func regenerateAssistantMessage(at index: Int, extraInstruction: String) {
         guard !isGenerating else { return }

@@ -85,6 +85,12 @@ struct AtelierNativeApp: App {
             }
 
             CommandGroup(after: .sidebar) {
+                Button(store.sidebarCollapsed ? "显示左侧栏" : "隐藏左侧栏") {
+                    if store.focusMode { store.focusMode = false }
+                    store.sidebarCollapsed.toggle()
+                }
+                .keyboardShortcut("b", modifiers: [.command, .option])
+
                 Button(store.showInspector ? "隐藏右侧栏" : "显示右侧栏") {
                     store.showInspector.toggle()
                 }

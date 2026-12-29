@@ -61,6 +61,8 @@ struct SidebarView: View {
                 Text("\(store.characters.count) 张卡 · \(store.sessions.count) 个游玩")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 if !visibleCards.isEmpty {
                     Button {
                         Motion.animate(Motion.snappy) { toggleAllCardsCollapsed() }
@@ -78,15 +80,14 @@ struct SidebarView: View {
             .padding(.horizontal, 4)
 
             Button {
-                store.cardEditorId = nil
-                store.showCardEditor = true
+                store.showCardLibrary = true
             } label: {
                 Label("选择人物卡 · 新建 / 导入", systemImage: "plus.circle.fill")
                     .font(.callout)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .lmButton(.primary, size: .regular, fullWidth: true)
-            .help("打开人物卡编辑器：选择开场白、新建、导入 PNG/JSON")
+            .help("打开人物卡库：封面网格浏览、搜索、新建与导入 PNG/JSON")
 
             Button {
                 store.enterCardWorkbench()

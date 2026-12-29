@@ -395,105 +395,134 @@ extension Store {
     }
 }
 
-/// 候选项 2.0 面板：固定展示在输入框上方，支持模式切换、类型标签、罗盘角标与点击填入。
+/// 候选项 2.0 面板：压缩为输入框上方的一行工具，候选列表只在生成后展开。
 struct StructuredCandidatePanel: View {
-    @EnvironmentObject var store: Store
-    @State private var expandedRich: Bool = true
+    @EnvironmentObject private var store: Store
 
     private var hasContent: Bool {
-        !store.structuredCandidates.isEmpty || !store.candidateReplies.isEmpty || store.isGeneratingCandidates
+        !store.structuredCandidates.isEmpty || !store.candidateReplies.isEmpty
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Label("候选项", systemImage: "list.bullet.rectangle")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                if store.candidateDisplayMode != "legacy" {
-                    Picker("候选模式", selection: Binding(
-                        get: { store.candidateDisplayMode },
-                        set: { store.setCandidateDisplayMode($0) }
-                    )) {
-                        Text("4+1 固定").tag("small")
-                        Text("丰富模式").tag("rich")
-                        Text("经典 3 条").tag("legacy")
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .controlSize(.small)
-                    .frame(width: 118)
-                }
-
+            HStack(spacing: 6) {
                 Button {
-                    if store.candidateDisplayMode == "legacy" { store.generateCandidateRepliesLegacy() }
-                    else { store.generateStructuredCandidates(mode: store.candidateDisplayMode) }
-                } label: {
-                    if store.isGeneratingCandidates {
-                        ProgressView().controlSize(.mini)
+                    if store.candidateDisplayMode == "legacy" {
+                        store.generateCandidateRepliesLegacy()
                     } else {
-                        Image(systemName: "arrow.clockwise")
+                        store.generateStructuredCandidates(mode: store.candidateDisplayMode)
                     }
+                } label: {
+                    HStack(spacing: 4) {
+                        if store.isGeneratingCandidates {
+                            LamplitBreathingGlyph(icon: "wand.and.stars", tint: Brand.accent, size: 10.5)
+                        } else {
+                            Image(systemName: "wand.and.stars")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        Text(store.isGeneratingCandidates ? "生成中…" : (hasContent ? "再生成候选项" : "生成候选项"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
+                            .contentTransition(.opacity)
+                    }
+                    .foregroundStyle(canGenerate ? Color.primary : Color.secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(canGenerate ? Color.primary.opacity(0.06) : Color.primary.opacity(0.035))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(Color(nsColor: .separatorColor).opacity(canGenerate ? 0.45 : 0.28), lineWidth: 0.75)
+                    )
+                    .contentShape(Capsule())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
+                .disabled(!canGenerate)
+                .help("以你的身份生成几条候选发言，点击候选项填入输入框；不自动发送")
+                .motion(Motion.fade, value: store.isGeneratingCandidates)
+
+                if hasContent {
+                    Text("\(store.candidateReplies.count) 条")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+
+                Spacer(minLength: 4)
+
+                Picker("候选模式", selection: Binding(
+                    get: { store.candidateDisplayMode },
+                    set: { store.setCandidateDisplayMode($0) }
+                )) {
+                    Text("4+1 固定").tag("small")
+                    Text("丰富模式").tag("rich")
+                    Text("经典 3 条").tag("legacy")
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
                 .controlSize(.small)
-                .help("后台生成候选项")
+                .frame(width: 108)
+                .font(.caption2)
                 .disabled(store.isGeneratingCandidates)
+                .help("候选发言的生成数量与模式")
 
-                if store.candidateDisplayMode != "legacy" && store.structuredCandidates.isEmpty {
-                    Button("生成 4+1 候选") {
-                        store.generateStructuredCandidates(mode: "small")
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                    .foregroundStyle(Color.accentColor)
-                    .disabled(store.isGeneratingCandidates)
-                }
-
-                Spacer()
-                if !store.structuredCandidates.isEmpty || !store.candidateReplies.isEmpty {
+                if hasContent {
                     Button("清空") { store.clearCandidateReplies() }
                         .buttonStyle(.borderless)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
             }
+            .padding(.horizontal, 2)
 
-            if !store.candidateReplies.isEmpty {
-                if store.candidateDisplayMode != "legacy" && !store.structuredCandidates.isEmpty {
-                    let items = store.structuredCandidates
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(items) { item in
-                                candidateCard(item)
-                            }
-                        }
-                        .padding(.vertical, 1)
-                    }
-                } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(Array(store.candidateReplies.enumerated()), id: \.offset) { _, text in
-                                Button {
-                                    store.draftText = text
-                                } label: {
-                                    Text(text)
-                                        .font(.caption)
-                                        .lineLimit(1)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(Color.secondary.opacity(0.08), in: Capsule())
+            if hasContent {
+                if !store.candidateReplies.isEmpty {
+                    if store.candidateDisplayMode != "legacy" && !store.structuredCandidates.isEmpty {
+                        let items = store.structuredCandidates
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(items) { item in
+                                    candidateCard(item)
                                 }
-                                .buttonStyle(.plain)
+                            }
+                            .padding(.vertical, 1)
+                        }
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(Array(store.candidateReplies.enumerated()), id: \.offset) { _, text in
+                                    Button {
+                                        store.draftText = text
+                                    } label: {
+                                        Text(text)
+                                            .font(.caption)
+                                            .lineLimit(1)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(Color.secondary.opacity(0.08), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 2)
         .padding(.top, 2)
         .padding(.bottom, 2)
+        .transition(.opacity.combined(with: .move(edge: .bottom)))
+        .animation(.easeOut(duration: 0.16), value: hasContent)
+    }
+
+    private var canGenerate: Bool {
+        !store.isGenerating
+            && !store.isGeneratingCandidates
+            && store.currentSession != nil
+            && store.currentSession?.isArchived != true
+            && store.lastAssistantMessage != nil
     }
 
     private func candidateCard(_ item: StructuredCandidate) -> some View {

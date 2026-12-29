@@ -14,6 +14,7 @@ enum FeatureSelfTests {
         testA6MemoryUpgrade(check)
         testA8CardFoundry(check)
         testPersistenceAndRollback(check)
+        testUIRevision(check)
     }
 
     // MARK: A7 直连协议适配
@@ -496,4 +497,70 @@ enum FeatureSelfTests {
         check(branchKey != nil && branchSession?.scriptState?.scriptId == "script-x" && branchSession?.compassState.routes.count == 1 && branchSession?.fatePoints == 9,
               "集成自检：createBranch 分支继承剧本进度、罗盘路线与命运点")
     }
+    // MARK: UI 收敛（右栏页签、任意消息操作、侧栏持久化键）
+
+    private static func testUIRevision(_ check: (Bool, String) -> Void) {
+        check(InspectorTab.primaryTabs == [.status, .session]
+              && InspectorTab.moreTabs == [.diagnostics, .background, .tools],
+              "UI 收敛：右栏顶层页签收敛为 状态星盘 / 本局设置 两项，诊断 / 后台 / 工具 收纳到更多菜单")
+        check(InspectorTab.diagnostics.compactLabel == "诊断"
+              && InspectorTab.background.compactLabel == "后台"
+              && InspectorTab.tools.compactLabel == "工具"
+              && InspectorTab.allCases.allSatisfy { !$0.symbolName.isEmpty },
+              "UI 收敛：更多菜单选中态使用不截断短标签并带菜单图标")
+        check(Store.sidebarCollapsedDefaultsKey == "atelier.native.sidebarCollapsed",
+              "UI 收敛：左侧栏折叠状态使用独立持久化键")
+
+        let isoDir = FileManager.default.temporaryDirectory.appendingPathComponent("atelier-ui0860-selftest-\(UUID().uuidString)")
+        let shards = isoDir.appendingPathComponent("shards")
+        try? FileManager.default.createDirectory(at: shards.appendingPathComponent("characters"), withIntermediateDirectories: true)
+        try? "{}".data(using: .utf8)?.write(to: shards.appendingPathComponent("meta.json"))
+        try? "{}".data(using: .utf8)?.write(to: shards.appendingPathComponent("library.json"))
+        let previous = ProcessInfo.processInfo.environment["ATELIER_DATA_DIR"]
+        setenv("ATELIER_DATA_DIR", isoDir.path, 1)
+        let iso = Store()
+        if let previous { setenv("ATELIER_DATA_DIR", previous, 1) } else { unsetenv("ATELIER_DATA_DIR") }
+
+        let card = CharacterCard(id: "char-ui0860", name: "测试角色", description: "", personality: "", scenario: "", firstMessage: "你好。", alternateGreetings: [], tags: [], avatarURL: nil, portraitURL: nil, loreEntries: [], creatorNotes: "")
+        iso.characters = [card]
+        _ = iso.persistLibrary()
+        _ = iso.startWithGreeting(nil, for: card)
+        guard let key = iso.currentSession?.key else {
+            check(false, "UI 收敛：隔离 Store 未能创建会话")
+            return
+        }
+        let now = FormattingHelpers.nowISO()
+        iso.mutateSession(key: key) { s in
+            s.messages = [
+                ChatMessage(id: "m-user", role: "user", content: "玩家消息", createdAt: now),
+                ChatMessage(id: "m-mid", role: "assistant", content: "版本一", createdAt: now, alternatives: ["版本一", "版本二", "版本三"], alternativeIndex: 0),
+                ChatMessage(id: "m-last", role: "assistant", content: "最后一条", createdAt: now)
+            ]
+        }
+        check(iso.copyableText(forMessageId: "m-user") == "玩家消息"
+              && iso.copyableText(forMessageId: "m-mid") == "版本一"
+              && iso.copyableText(forMessageId: "missing") == nil,
+              "UI 收敛：任意历史消息可按 id 取出可复制正文，不限于最后一条角色回复")
+
+        iso.switchAlternative(messageId: "m-mid", step: 1)
+        let midAfter = iso.currentSession?.messages.first(where: { $0.id == "m-mid" })
+        let lastAfter = iso.currentSession?.messages.first(where: { $0.id == "m-last" })
+        check(midAfter?.content == "版本二" && midAfter?.alternativeIndex == 1 && lastAfter?.content == "最后一条",
+              "UI 收敛：版本切换按消息 id 生效于任意历史消息，最后一条不受影响")
+
+        iso.loadFromDisk()
+        let reloadedMid = iso.sessions.first(where: { $0.key == key })?.messages.first(where: { $0.id == "m-mid" })
+        check(reloadedMid?.content == "版本二" && reloadedMid?.alternativeIndex == 1,
+              "UI 收敛：任意历史消息的版本切换结果已落盘并可重读")
+
+        let beforeCount = iso.sessions.count
+        _ = iso.startWithGreeting("新的开场白", for: card)
+        let created = iso.currentSession
+        let target = created?.messages.first
+        check(iso.sessions.count == beforeCount + 1
+              && target?.role == "assistant"
+              && target?.content == "新的开场白",
+              "UI 收敛：以开场白开始会话仍新建会话并写入角色侧开场白消息（回归）")
+    }
+
 }

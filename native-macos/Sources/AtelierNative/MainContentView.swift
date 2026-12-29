@@ -4,7 +4,8 @@ import UniformTypeIdentifiers
 
 struct RootSplitView: View {
     @EnvironmentObject var store: Store
-    @State private var columnVisibility: NavigationSplitViewVisibility = .doubleColumn
+    @State private var columnVisibility: NavigationSplitViewVisibility =
+        UserDefaults.standard.bool(forKey: Store.sidebarCollapsedDefaultsKey) ? .detailOnly : .doubleColumn
     @State private var galleryPreview: GalleryPreviewItem?
 
     private var windowSubtitle: String {
@@ -14,6 +15,49 @@ struct RootSplitView: View {
             return "\(session.messages.count) 条消息 · \(store.pendingSpeakerName ?? store.currentGroup?.name ?? store.currentCharacter?.name ?? "角色") \(phase)"
         }
         return "\(session.messages.count) 条消息 · \(session.isArchived ? "历史归档" : "进行中")"
+    }
+
+    /// 侧栏收起后的 46pt 图标栏：保留品牌/展开、人物卡库与设置入口。
+    private var collapsedSidebarRail: some View {
+        VStack(spacing: 12) {
+            Button {
+                columnVisibility = .doubleColumn
+                store.setSidebarCollapsed(false)
+            } label: {
+                BrandMark(size: 28)
+                    .frame(width: 34, height: 34)
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help("打开侧边栏 (⌥⌘B)")
+            .accessibilityLabel("打开侧边栏")
+
+            Button {
+                store.showCardLibrary = true
+            } label: {
+                Image(systemName: "rectangle.stack.badge.plus")
+                    .font(.system(size: 12.5, weight: .medium))
+            }
+            .lmCircleButton(.neutral, diameter: 30)
+            .help("人物卡库（选择 / 新建 / 导入）")
+            .accessibilityLabel("人物卡库")
+
+            Spacer(minLength: 0)
+
+            Button {
+                openNativeSettingsWindow()
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 12.5, weight: .medium))
+            }
+            .lmCircleButton(.neutral, diameter: 30)
+            .help("打开设置 (⌘,)")
+            .accessibilityLabel("打开设置")
+        }
+        .padding(.vertical, 10)
+        .frame(width: 46)
+        .frame(maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.55))
     }
 
     var body: some View {
@@ -31,7 +75,13 @@ struct RootSplitView: View {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 230, ideal: 256, max: 300)
         } detail: {
-            MainContentView(openImagePreview: { galleryPreview = $0 })
+            HStack(spacing: 0) {
+                if columnVisibility == .detailOnly && !store.focusMode {
+                    collapsedSidebarRail
+                    Divider()
+                }
+                MainContentView(openImagePreview: { galleryPreview = $0 })
+            }
                 .navigationTitle(store.currentGroup?.name ?? store.currentCharacter?.name ?? Brand.chineseName)
                 .navigationSubtitle(windowSubtitle)
                 .toolbar {
@@ -59,6 +109,13 @@ struct RootSplitView: View {
                         .help("命令面板与快速跳转 (⌘K)")
 
                         Button {
+                            store.focusMode.toggle()
+                        } label: {
+                            Image(systemName: store.focusMode ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                        }
+                        .help(store.focusMode ? "退出专注阅读模式 (⌃⌘F)" : "专注阅读模式 (⌃⌘F)")
+
+                        Button {
                             store.showInspector.toggle()
                         } label: {
                             Image(systemName: "sidebar.right")
@@ -70,7 +127,6 @@ struct RootSplitView: View {
                             Button("重新读取磁盘分片") { store.reloadFromDisk() }
                             Divider()
                             Button("会话管理 / 时间线检查点…") { store.showSessionManager = true }
-                            Button("卡片工作台（独立改卡聊天区）") { store.enterCardWorkbench() }
                             Button("导入人物卡（PNG / JSON）…") { importCardFromPanel() }
                             Divider()
                             Button("全局消息搜索…") { store.showGlobalSearch = true }
@@ -91,10 +147,6 @@ struct RootSplitView: View {
                             Divider()
                             Button("命运骰子检定… (⌘D)") { store.showDiceSheet = true }
                             Button("快速跳转与命令 (⌘K)") { store.showCommandPalette = true }
-                            Divider()
-                            Button("STcontext：生成下一楼（完整历史）") { store.generateWithSTContext(regenerate: false) }
-                            Button("STcontext：重生成最后一楼（完整历史）") { store.generateWithSTContext(regenerate: true) }
-                            Button("STcontext 引擎设置…") { store.settingsTab = "stcontext"; openNativeSettingsWindow() }
                             Divider()
                             Picker("外观模式", selection: $store.appearanceChoice) {
                                 Text("跟随系统").tag("跟随系统")
@@ -119,6 +171,8 @@ struct RootSplitView: View {
         .navigationSplitViewStyle(.balanced)
         .onAppear {
             store.applyAppearance()
+            let target: NavigationSplitViewVisibility = (store.focusMode || store.sidebarCollapsed) ? .detailOnly : .doubleColumn
+            if columnVisibility != target { columnVisibility = target }
         }
         .onChange(of: store.focusMode) { _, focused in
             // 直接切换分栏显隐，不用 SwiftUI 弹簧插值驱动窗口级 SplitView 约束。
@@ -126,8 +180,17 @@ struct RootSplitView: View {
                 store.showInspector = false
                 columnVisibility = .detailOnly
             } else {
-                columnVisibility = .doubleColumn
+                columnVisibility = store.sidebarCollapsed ? .detailOnly : .doubleColumn
             }
+        }
+        .onChange(of: store.sidebarCollapsed) { _, collapsed in
+            guard !store.focusMode else { return }
+            let target: NavigationSplitViewVisibility = collapsed ? .detailOnly : .doubleColumn
+            if columnVisibility != target { columnVisibility = target }
+        }
+        .onChange(of: columnVisibility) { _, newValue in
+            guard !store.focusMode else { return }
+            store.setSidebarCollapsed(newValue == .detailOnly)
         }
         .sheet(isPresented: $store.showCommandPalette) {
             CommandPaletteView()
@@ -147,6 +210,10 @@ struct RootSplitView: View {
         }
         .sheet(isPresented: $store.showCardEditor) {
             CardEditorSheet()
+                .environmentObject(store)
+        }
+        .sheet(isPresented: $store.showCardLibrary) {
+            CardLibrarySheet()
                 .environmentObject(store)
         }
         .sheet(item: $galleryPreview) { item in
@@ -278,6 +345,10 @@ struct MainContentView: View {
     @State private var showGalleryStylePopover = false
     @Namespace private var mainTabNamespace
     @State private var hoveredTab: MainContentTab?
+    @StateObject private var readingViewport = ReadingViewportModel()
+    @State private var messageHoverController = MessageHoverController()
+    @State private var hoveredMessage: MessageHoverState?
+    @State private var editingMessage: ChatMessage?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -316,6 +387,13 @@ struct MainContentView: View {
         .sheet(isPresented: $store.showProseRefineSheet) {
             ProseRefineSheet()
                 .environmentObject(store)
+        }
+        .sheet(item: $editingMessage) { msg in
+            MessageEditSheet(message: msg)
+                .environmentObject(store)
+        }
+        .onChange(of: store.selectedSessionKey) { _, _ in
+            hoveredMessage = nil
         }
     }
 
@@ -386,15 +464,6 @@ struct MainContentView: View {
             .menuStyle(.borderlessButton)
             .fixedSize(horizontal: true, vertical: false)
             .help("STcontext 独立预设引擎：独立预设库、可选独立模型、完整可见历史生成/重生成")
-
-            Button {
-                store.enterCardWorkbench()
-            } label: {
-                Label("卡片工作台", systemImage: "rectangle.3.group.bubble.left")
-                    .font(.system(size: 11, weight: .medium))
-            }
-            .lmButton(.ghost, size: .mini)
-            .help("进入独立卡片工作台聊天区（历史持久化，提案确认后才改卡）")
         }
         .padding(.horizontal, 16)
         .padding(.top, 5)
@@ -466,8 +535,21 @@ struct MainContentView: View {
                 dialogueHighlightColor: DialogueHighlightPalette.nsColor(for: store.dialogueHighlightStyle),
                 isGenerating: store.isGenerating,
                 streamingText: store.streamingText,
-                isStreaming: store.promptSummary?.streamed ?? store.streamEnabled
+                isStreaming: store.promptSummary?.streamed ?? store.streamEnabled,
+                viewport: readingViewport,
+                hoverController: messageHoverController,
+                onMessageHover: { state in
+                    hoveredMessage = state
+                }
             )
+            .onContinuousHover(coordinateSpace: .local) { phase in
+                switch phase {
+                case .active(let location):
+                    messageHoverController.updatePointer(at: location)
+                case .ended:
+                    messageHoverController.pointerExited()
+                }
+            }
             .overlay(alignment: .bottom) {
                 LinearGradient(
                     colors: [Color(nsColor: .textBackgroundColor).opacity(0), Color(nsColor: .textBackgroundColor).opacity(0.92)],
@@ -477,6 +559,40 @@ struct MainContentView: View {
                 .frame(height: 22)
                 .allowsHitTesting(false)
             }
+            .overlay(alignment: .topTrailing) {
+                if let hover = hoveredMessage {
+                    GeometryReader { geo in
+                        MessageHoverBar(hover: hover) { msg in
+                            messageHoverController.setBarHovered(false)
+                            hoveredMessage = nil
+                            editingMessage = msg
+                        }
+                        .padding(.trailing, 16)
+                        .offset(y: min(max(4, hover.anchorY), max(4, geo.size.height - 44)))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                        .onHover { inside in
+                            messageHoverController.setBarHovered(inside)
+                        }
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !readingViewport.isAtBottom {
+                    Button {
+                        readingViewport.scrollToBottom()
+                    } label: {
+                        Label("回到最新", systemImage: "arrow.down")
+                    }
+                    .lmButton(.secondary, size: .small)
+                    .help("回到底部并恢复自动跟随新消息")
+                    .padding(.trailing, 18)
+                    .padding(.bottom, 18)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+            }
+            .animation(reduceMotion ? nil : Motion.fade, value: hoveredMessage?.id)
+            .animation(reduceMotion ? nil : Motion.gentle, value: readingViewport.isAtBottom)
             .transition(.opacity)
             .motion(Motion.gentle, value: msgs.isEmpty)
         }
@@ -1039,6 +1155,9 @@ struct ComposerFooter: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var editorFocused: Bool
     @State private var hoverQuick = false
+    @State private var pendingEnhanceOriginal: String? = nil
+    @State private var enhanceUndoOriginal: String? = nil
+    @State private var enhanceResultText: String? = nil
 
     var body: some View {
         Group {
@@ -1057,6 +1176,23 @@ struct ComposerFooter: View {
         .padding(.bottom, 12)
         .background(Color.clear)
         .motion(Motion.snappy, value: store.currentSession?.isArchived ?? false)
+        .onChange(of: store.isEnhancingPrompt) { was, now in
+            guard was && !now else { return }
+            guard let original = pendingEnhanceOriginal else { return }
+            pendingEnhanceOriginal = nil
+            if store.draftText != original, !store.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                enhanceUndoOriginal = original
+                enhanceResultText = store.draftText
+            } else {
+                enhanceUndoOriginal = nil
+                enhanceResultText = nil
+            }
+        }
+        .onChange(of: store.selectedSessionKey) { _, _ in
+            pendingEnhanceOriginal = nil
+            enhanceUndoOriginal = nil
+            enhanceResultText = nil
+        }
     }
 
     private var archivedNotice: some View {
@@ -1113,9 +1249,8 @@ struct ComposerFooter: View {
         VStack(spacing: 5) {
             CharacterOptionsBar()
             QuickReplyBarView()
-            messageActionBar
+            if store.isGenerating { generatingStatusBar }
             PreSendGateBanner()
-            FeatureQuickBar()
             StructuredCandidatePanel()
 
             VStack(spacing: 0) {
@@ -1236,9 +1371,77 @@ struct ComposerFooter: View {
             modelMenu
             thinkingMenu
             streamToggleButton
+            enhancePromptButton
+            if canUndoEnhance {
+                Button("恢复原文") {
+                    if let original = enhanceUndoOriginal { store.draftText = original }
+                    enhanceUndoOriginal = nil
+                    enhanceResultText = nil
+                    editorFocused = true
+                }
+                .lmButton(.ghost, size: .mini)
+                .help("撤销刚才的提示词增强，恢复输入框原文")
+            }
             Spacer(minLength: 4)
             sendOrStopButton
         }
+    }
+
+    private var canEnhanceDraft: Bool {
+        !store.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !store.isGenerating
+            && !store.isEnhancingPrompt
+            && store.currentSession != nil
+            && store.currentSession?.isArchived != true
+    }
+
+    private var canUndoEnhance: Bool {
+        guard let original = enhanceUndoOriginal, let result = enhanceResultText else { return false }
+        return !store.isEnhancingPrompt && store.draftText == result && original != result
+    }
+
+    /// 「增强提示词」属于输入框草稿工具，放在输入区工具条而不是消息操作栏里。
+    private var enhancePromptButton: some View {
+        Button {
+            guard canEnhanceDraft else { return }
+            pendingEnhanceOriginal = store.draftText
+            enhanceUndoOriginal = nil
+            enhanceResultText = nil
+            store.enhanceDraftPrompt()
+        } label: {
+            HStack(spacing: 4) {
+                if store.isEnhancingPrompt {
+                    LamplitBreathingGlyph(icon: "sparkles", tint: Brand.accent, size: 10.5)
+                } else {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(canEnhanceDraft ? Brand.accent : Color.secondary)
+                }
+                Text(store.isEnhancingPrompt ? "增强中…" : "增强提示词")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(canEnhanceDraft || store.isEnhancingPrompt ? Color.primary : Color.secondary)
+                    .lineLimit(1)
+                    .contentTransition(.opacity)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(canEnhanceDraft || store.isEnhancingPrompt ? Brand.accent.opacity(0.11) : Color.primary.opacity(0.045))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        canEnhanceDraft || store.isEnhancingPrompt ? Brand.accent.opacity(0.34) : Color(nsColor: .separatorColor).opacity(0.38),
+                        lineWidth: 0.75
+                    )
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canEnhanceDraft)
+        .help("把输入框里的文字改写得更生动、更贴近你的原意，结果填回输入框供你继续修改")
+        .motion(Motion.fade, value: store.isEnhancingPrompt)
     }
 
     private var quickMenuButton: some View {
@@ -1261,6 +1464,32 @@ struct ComposerFooter: View {
                             if !cmd.rewrite { editorFocused = true }
                         }
                     }
+                }
+            }
+            Section("创作工具") {
+                Button {
+                    store.showProseRefineSheet = true
+                } label: {
+                    Label("精修…", systemImage: "text.magnifyingglass")
+                }
+                .disabled(store.isGenerating || store.currentSession == nil)
+                Button {
+                    store.cardDetailId = nil
+                    store.openToolPanel("script")
+                } label: {
+                    Label("剧本", systemImage: "book.closed")
+                }
+                Button {
+                    store.cardDetailId = nil
+                    store.openToolPanel("compass")
+                } label: {
+                    Label("罗盘", systemImage: "safari")
+                }
+                Button {
+                    store.cardDetailId = nil
+                    store.openToolPanel("cardFoundry")
+                } label: {
+                    Label("造卡", systemImage: "person.text.rectangle")
                 }
             }
             Divider()
@@ -1288,7 +1517,7 @@ struct ComposerFooter: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .disabled(store.isGenerating)
-        .help("快捷短语与快捷指令（来自 library.json）")
+        .help("快捷短语、快捷指令与创作工具（精修 / 剧本 / 罗盘 / 造卡）")
     }
 
     private var orderedProviders: [ProviderConfig] {
@@ -1438,127 +1667,23 @@ struct ComposerFooter: View {
         .motion(Motion.snappy, value: store.isGenerating)
     }
 
-    private var messageActionBar: some View {
-        HStack(spacing: 10) {
-            if store.isGenerating {
-                LamplitBreathingGlyph(icon: "sparkles", tint: Brand.accent, size: 12)
-                Text(generatingStatusText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .contentTransition(.opacity)
-                Spacer()
-                Text("⌘. 停止")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            } else {
-                Button {
-                    _ = store.copyLastAssistant()
-                } label: {
-                    Label("复制", systemImage: "doc.on.doc")
-                }
-                .lmButton(.ghost, size: .mini)
-                .disabled(store.lastAssistantMessage == nil)
-                .help("复制最后一条角色回复")
-
-                Button {
-                    store.regenerateLast()
-                } label: {
-                    Label("重新生成", systemImage: "arrow.clockwise")
-                }
-                .lmButton(.ghost, size: .mini)
-                .disabled(!store.isLastMessageAssistant)
-                .help("按当前上下文重新生成最后一条角色回复（保留旧版本，可左右切换）")
-
-                Button {
-                    store.enhanceDraftPrompt()
-                } label: {
-                    HStack(spacing: 5) {
-                        if store.isEnhancingPrompt {
-                            LamplitBreathingGlyph(icon: "sparkles", tint: Brand.accent, size: 11)
-                        } else {
-                            Image(systemName: "sparkles")
-                        }
-                        Text(store.isEnhancingPrompt ? "增强中…" : "增强提示词")
-                            .contentTransition(.opacity)
-                    }
-                    .motion(Motion.fade, value: store.isEnhancingPrompt)
-                }
-                .lmButton(.ghost, size: .mini)
-                .disabled(store.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isGenerating || store.isEnhancingPrompt || store.currentSession == nil || store.currentSession?.isArchived == true)
-                .help("把输入框里的文字改写得更生动、更贴近你的原意，结果填回输入框供你继续修改")
-
-                Button {
-                    store.generateCandidateReplies()
-                } label: {
-                    HStack(spacing: 5) {
-                        if store.isGeneratingCandidates {
-                            LamplitBreathingGlyph(icon: "wand.and.stars", tint: Brand.accent, size: 11)
-                        } else {
-                            Image(systemName: "wand.and.stars")
-                        }
-                        Text(store.isGeneratingCandidates ? "生成中…" : "生成候选项")
-                            .contentTransition(.opacity)
-                    }
-                    .motion(Motion.fade, value: store.isGeneratingCandidates)
-                }
-                .lmButton(.ghost, size: .mini)
-                .disabled(store.isGenerating || store.isGeneratingCandidates || store.currentSession == nil || store.currentSession?.isArchived == true || store.lastAssistantMessage == nil)
-                .help("以你的身份生成几条候选发言，点击候选项填入输入框")
-
-                if let last = store.lastAssistantMessage, last.versionCount > 1 {
-                    HStack(spacing: 4) {
-                        Button {
-                            store.switchAlternative(step: -1)
-                        } label: {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                        .lmCircleButton(.neutral, diameter: 20)
-                        .disabled(last.versionIndex <= 0)
-                        .help("上一个版本")
-                        Text("\(last.versionIndex + 1)/\(last.versionCount)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .contentTransition(.numericText())
-                            .motion(Motion.snappy, value: last.versionIndex)
-                        Button {
-                            store.switchAlternative(step: 1)
-                        } label: {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                        .lmCircleButton(.neutral, diameter: 20)
-                        .disabled(last.versionIndex >= last.versionCount - 1)
-                        .help("下一个版本")
-                    }
-                    .padding(.leading, 2)
-                }
-
-                if let pulse = store.completionPulse {
-                    HStack(spacing: 4) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(pulse.text)
-                            .font(.caption2.weight(.medium))
-                    }
-                    .foregroundStyle(Brand.accent)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
-                }
-
-                Spacer()
-
-                Text("⌘↵ 发送 · ⇧↵ 换行")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
+    /// 生成中只显示一条轻量状态栏；复制 / 编辑 / 重生成已移到每条消息的 hover 操作条。
+    private var generatingStatusBar: some View {
+        HStack(spacing: 8) {
+            LamplitBreathingGlyph(icon: "sparkles", tint: Brand.accent, size: 12)
+            Text(generatingStatusText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .contentTransition(.opacity)
+            Spacer()
+            Text("⌘. 停止")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
         }
-        .font(.caption)
         .padding(.horizontal, 4)
         .padding(.vertical, 1)
-        .motion(Motion.snappy, value: store.isGenerating)
         .motion(Motion.fade, value: generatingStatusText)
-        .motion(Motion.fade, value: store.completionPulse?.id)
     }
 
     private var generatingStatusText: String {

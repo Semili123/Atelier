@@ -46,6 +46,53 @@ enum ReaderTextViewRegistry {
     }
 }
 
+/// 正文 NSTextView：仅额外上报鼠标移动/离开，用于按消息显示 hover 操作条，不拦截文本选择。
+final class MessageHoverTextView: NSTextView {
+    var onHoverMouseMoved: ((NSEvent) -> Void)?
+    var onHoverMouseExited: (() -> Void)?
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.acceptsMouseMovedEvents = true
+        DispatchQueue.main.async { [weak self] in
+            self?.window?.acceptsMouseMovedEvents = true
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        window?.acceptsMouseMovedEvents = true
+        onHoverMouseMoved?(event)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        window?.acceptsMouseMovedEvents = true
+        onHoverMouseMoved?(event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onHoverMouseExited?()
+    }
+}
+
 struct NativeReadingView: NSViewRepresentable {
     let character: CharacterCard?
     let groupName: String?
@@ -62,6 +109,9 @@ struct NativeReadingView: NSViewRepresentable {
     let isGenerating: Bool
     let streamingText: String
     let isStreaming: Bool
+    let viewport: ReadingViewportModel
+    let hoverController: MessageHoverController
+    let onMessageHover: (MessageHoverState?) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -77,7 +127,7 @@ struct NativeReadingView: NSViewRepresentable {
         scrollView.drawsBackground = true
         scrollView.backgroundColor = NSColor.textBackgroundColor
 
-        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: scrollView.contentSize.width, height: scrollView.contentSize.height))
+        let textView = MessageHoverTextView(frame: NSRect(x: 0, y: 0, width: scrollView.contentSize.width, height: scrollView.contentSize.height))
         textView.translatesAutoresizingMaskIntoConstraints = true
         textView.autoresizingMask = [.width]
         textView.minSize = NSSize(width: 0, height: scrollView.contentSize.height)
@@ -101,6 +151,20 @@ struct NativeReadingView: NSViewRepresentable {
         scrollView.documentView = textView
         ReaderTextViewRegistry.activeTextView = textView
         context.coordinator.textView = textView
+        context.coordinator.viewport = viewport
+        context.coordinator.hoverController = hoverController
+        context.coordinator.onMessageHover = onMessageHover
+        hoverController.coordinator = context.coordinator
+        viewport.scrollToBottomHandler = { [weak coordinator = context.coordinator] in
+            coordinator?.jumpToBottom()
+        }
+        textView.onHoverMouseMoved = { [weak coordinator = context.coordinator] event in
+            guard let coordinator else { return }
+            coordinator.handleHoverMouseMoved(in: textView, event: event)
+        }
+        textView.onHoverMouseExited = { [weak coordinator = context.coordinator] in
+            coordinator?.handleHoverMouseExited()
+        }
         context.coordinator.observe(textView: textView, scrollView: scrollView)
         context.coordinator.renderIfNeeded(textView: textView, self)
         return scrollView
@@ -109,6 +173,13 @@ struct NativeReadingView: NSViewRepresentable {
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         guard let tv = nsView.documentView as? NSTextView else { return }
         ReaderTextViewRegistry.activeTextView = tv
+        context.coordinator.viewport = viewport
+        context.coordinator.hoverController = hoverController
+        context.coordinator.onMessageHover = onMessageHover
+        hoverController.coordinator = context.coordinator
+        viewport.scrollToBottomHandler = { [weak coordinator = context.coordinator] in
+            coordinator?.jumpToBottom()
+        }
         context.coordinator.renderIfNeeded(textView: tv, self)
     }
 
@@ -128,7 +199,33 @@ struct NativeReadingView: NSViewRepresentable {
         private var lastProgrammaticScrollTime: CFTimeInterval = 0
         private var lastProgrammaticScrollY: CGFloat = 0
 
+        // 消息悬停 / 滚动位置桥
+        weak var viewport: ReadingViewportModel?
+        weak var hoverController: MessageHoverController?
+        var onMessageHover: ((MessageHoverState?) -> Void)?
+        private struct MessageAnchor {
+            let id: String
+            let index: Int
+            let role: String
+            let range: NSRange
+            let canRegenerate: Bool
+            let versionIndex: Int
+            let versionCount: Int
+        }
+        private var messageAnchors: [MessageAnchor] = []
+        private struct AnchorBand {
+            let anchor: MessageAnchor
+            let top: CGFloat
+            let bottom: CGFloat
+        }
+        private var anchorBands: [AnchorBand] = []
+        private var anchorBandsDirty = true
+        private var anchorBandsWidth: CGFloat = 0
+        private var lastHoverState: MessageHoverState?
+        private var pendingHoverHide: DispatchWorkItem?
+
         deinit {
+            pendingHoverHide?.cancel()
             if let frameObserver { NotificationCenter.default.removeObserver(frameObserver) }
             if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
             if let boundsObserver { NotificationCenter.default.removeObserver(boundsObserver) }
@@ -179,6 +276,136 @@ struct NativeReadingView: NSViewRepresentable {
             let distanceFromBottom = maxY - originY
             let atBottom = distanceFromBottom <= 32
             if stickToBottom != atBottom { stickToBottom = atBottom }
+            if lastHoverState != nil { reportHover(nil) }
+            if viewport?.isAtBottom != atBottom {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if self.viewport?.isAtBottom != atBottom { self.viewport?.isAtBottom = atBottom }
+                }
+            }
+        }
+
+        // MARK: 消息 hover 与回到最新
+
+        func cancelPendingHoverHide() {
+            pendingHoverHide?.cancel()
+            pendingHoverHide = nil
+        }
+
+        func scheduleHoverHide() {
+            cancelPendingHoverHide()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                guard self.hoverController?.isBarHovered != true else { return }
+                self.reportHover(nil)
+            }
+            pendingHoverHide = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: item)
+        }
+
+        private func reportHover(_ state: MessageHoverState?) {
+            if lastHoverState == state { return }
+            lastHoverState = state
+            onMessageHover?(state)
+        }
+
+        func pointerExitedHoverArea() {
+            if hoverController?.isBarHovered == true { return }
+            scheduleHoverHide()
+        }
+
+        /// SwiftUI 坐标（NativeReadingView 左上原点）→ 正文文档坐标 → 统一命中逻辑。
+        func handleHover(atViewPoint point: CGPoint) {
+            guard let tv = textView, let scroll = tv.enclosingScrollView else { return }
+            let clipBounds = scroll.contentView.bounds
+            guard point.x >= 0, point.y >= 0,
+                  point.x <= clipBounds.width, point.y <= clipBounds.height else {
+                scheduleHoverHide()
+                return
+            }
+            let docPoint = CGPoint(x: point.x + clipBounds.origin.x, y: point.y + clipBounds.origin.y)
+            resolveHover(at: docPoint, in: tv)
+        }
+
+        func handleHoverMouseMoved(in tv: NSTextView, event: NSEvent) {
+            resolveHover(at: tv.convert(event.locationInWindow, from: nil), in: tv)
+        }
+
+        /// 按「消息纵向区间」命中，而不是按字符索引：鼠标停在段落空白、右侧留白或
+        /// 消息分隔线上时仍归属最近的消息，长消息顶部滚出视口时操作条贴住可见区顶部。
+        private func rebuildAnchorBandsIfNeeded(in tv: NSTextView) {
+            guard let lm = tv.layoutManager, let tc = tv.textContainer else { return }
+            let width = tv.bounds.width
+            if !anchorBandsDirty, abs(width - anchorBandsWidth) < 0.5, anchorBands.count == messageAnchors.count {
+                return
+            }
+            lm.ensureLayout(for: tc)
+            let origin = tv.textContainerOrigin
+            anchorBands = messageAnchors.compactMap { anchor in
+                guard anchor.range.length > 0 else { return nil }
+                let glyphs = lm.glyphRange(forCharacterRange: anchor.range, actualCharacterRange: nil)
+                guard glyphs.length > 0 else { return nil }
+                var rect = lm.boundingRect(forGlyphRange: glyphs, in: tc)
+                rect.origin.x += origin.x
+                rect.origin.y += origin.y
+                return AnchorBand(anchor: anchor, top: rect.minY, bottom: rect.maxY)
+            }
+            anchorBandsDirty = false
+            anchorBandsWidth = width
+        }
+
+        private func resolveHover(at point: CGPoint, in tv: NSTextView) {
+            guard let scroll = tv.enclosingScrollView else { return }
+            guard !messageAnchors.isEmpty else {
+                scheduleHoverHide()
+                return
+            }
+            rebuildAnchorBandsIfNeeded(in: tv)
+            let visibleHeight = scroll.contentView.bounds.height
+            let scrollY = scroll.contentView.bounds.origin.y
+            guard point.x >= 0, point.x <= tv.bounds.width, point.y >= 0, point.y <= tv.bounds.height else {
+                scheduleHoverHide()
+                return
+            }
+            let hit = anchorBands.first(where: { point.y >= $0.top - 2 && point.y <= $0.bottom + 2 })
+            guard let band = hit else {
+                scheduleHoverHide()
+                return
+            }
+            let visibleTop = band.top - scrollY
+            let visibleBottom = band.bottom - scrollY
+            guard visibleBottom > 18, visibleTop < visibleHeight - 12 else {
+                scheduleHoverHide()
+                return
+            }
+            cancelPendingHoverHide()
+            let anchor = band.anchor
+            let clampedTop = min(max(6, visibleTop + 2), max(6, visibleHeight - 44))
+            reportHover(MessageHoverState(
+                id: anchor.id,
+                index: anchor.index,
+                role: anchor.role,
+                anchorY: clampedTop,
+                canRegenerate: anchor.canRegenerate,
+                versionIndex: anchor.versionIndex,
+                versionCount: anchor.versionCount
+            ))
+        }
+
+        func handleHoverMouseExited() {
+            pointerExitedHoverArea()
+        }
+
+        /// 用户从「回到最新」按钮触发：恢复贴底跟随并立即定位，不使用隐式滚动动画。
+        func jumpToBottom() {
+            guard let tv = textView, let scroll = tv.enclosingScrollView else { return }
+            stickToBottom = true
+            scrollToBottom(textView: tv, scrollView: scroll, animated: false)
+            cancelPendingHoverHide()
+            reportHover(nil)
+            DispatchQueue.main.async { [weak self] in
+                self?.viewport?.isAtBottom = true
+            }
         }
 
         /// 合并同一轮主循环里的多次宽度/滚动同步，推迟到当前布局/约束 pass 结束后再执行。
@@ -293,6 +520,9 @@ struct NativeReadingView: NSViewRepresentable {
             previousVersionIndex = last?.versionIndex ?? 0
 
             let attr = NSMutableAttributedString()
+            messageAnchors.removeAll(keepingCapacity: true)
+            anchorBands.removeAll(keepingCapacity: true)
+            anchorBandsDirty = true
             let bodyFont: NSFont = view.useSerifFont
                 ? (NSFont(name: "Songti SC", size: view.fontSize) ?? NSFont(name: "Times New Roman", size: view.fontSize) ?? .systemFont(ofSize: view.fontSize))
                 : .systemFont(ofSize: view.fontSize, weight: .regular)
@@ -313,6 +543,7 @@ struct NativeReadingView: NSViewRepresentable {
                 ]))
             } else {
                 for (idx, msg) in view.messages.enumerated() {
+                    let msgStart = attr.length
                     let isUser = msg.role == "user"
                     let isIllustration = msg.excludeFromContext
                     let assistantName: String
@@ -380,6 +611,16 @@ struct NativeReadingView: NSViewRepresentable {
                         }
                     }
 
+                    messageAnchors.append(MessageAnchor(
+                        id: msg.id,
+                        index: idx,
+                        role: msg.role,
+                        range: NSRange(location: msgStart, length: max(0, attr.length - msgStart)),
+                        canRegenerate: msg.role == "assistant" && !isIllustration,
+                        versionIndex: msg.versionIndex,
+                        versionCount: msg.versionCount
+                    ))
+
                     if idx < view.messages.count - 1 || view.isGenerating {
                         let sep = NSMutableParagraphStyle()
                         sep.paragraphSpacingBefore = 10
@@ -436,6 +677,11 @@ struct NativeReadingView: NSViewRepresentable {
 
             tv.textStorage?.setAttributedString(attr)
             tv.typingAttributes = [.font: bodyFont, .foregroundColor: NSColor.labelColor]
+
+            if let hovered = lastHoverState, !messageAnchors.contains(where: { $0.id == hovered.id }) {
+                lastHoverState = nil
+                DispatchQueue.main.async { [weak self] in self?.onMessageHover?(nil) }
+            }
 
             let wantsBottom = stickToBottom && (!view.messages.isEmpty || view.isGenerating)
             // 布局尺寸与滚动统一合并到下一拍执行：不在 SwiftUI updateNSView（render pass）内改 NSTextView frame。

@@ -37,9 +37,9 @@ struct InspectorPanelView: View {
     }
 
     private var tabHeader: some View {
-        HStack(spacing: 4) {
-            ForEach([InspectorTab.status, InspectorTab.session, InspectorTab.diagnostics, InspectorTab.background, InspectorTab.tools], id: \.self) { tab in
-                let selected = store.inspectorTab == tab
+        HStack(spacing: 2) {
+            ForEach(InspectorTab.primaryTabs, id: \.self) { tab in
+                let selected = store.inspectorTab == tab && store.activeToolPanel == nil
                 let hovered = hoveredTab == tab
                 Button {
                     store.activeToolPanel = nil
@@ -49,6 +49,7 @@ struct InspectorPanelView: View {
                         Text(tab.rawValue)
                             .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
                             .foregroundStyle(selected ? Color.primary : (hovered ? Color.primary.opacity(0.82) : Color.secondary))
+                            .lineLimit(1)
                         ZStack {
                             if selected {
                                 LamplitTabUnderline(height: 2)
@@ -56,7 +57,7 @@ struct InspectorPanelView: View {
                         }
                         .frame(height: 2)
                     }
-                    .frame(minWidth: tab == .tools ? 34 : 50)
+                    .frame(minWidth: 62)
                     .padding(.top, 4)
                     .background(
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -69,6 +70,40 @@ struct InspectorPanelView: View {
                 }
                 .animation(reduceMotion ? nil : Motion.hover, value: hovered)
             }
+
+            // 诊断 / 后台 / 工具统一收纳到「更多」，避免 5 个页签挤在窄栏里截断文字。
+            let moreSelected = store.activeToolPanel == nil && !store.inspectorTab.isPrimary
+            Menu {
+                ForEach(InspectorTab.moreTabs, id: \.self) { tab in
+                    Button {
+                        store.activeToolPanel = nil
+                        store.inspectorTab = tab
+                    } label: {
+                        Label(tab.rawValue, systemImage: store.inspectorTab == tab ? "checkmark" : tab.symbolName)
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(moreSelected ? store.inspectorTab.compactLabel : "更多")
+                        .font(.system(size: 12.5, weight: moreSelected ? .semibold : .regular))
+                        .foregroundStyle(moreSelected ? Brand.accent : Color.secondary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7.5, weight: .semibold))
+                        .foregroundStyle(moreSelected ? Brand.accent.opacity(0.9) : Color.secondary.opacity(0.65))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(moreSelected ? Brand.accent.opacity(0.11) : Color.clear)
+                )
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize(horizontal: true, vertical: false)
+            .help("提示词诊断、后台任务与工具面板")
+
             Spacer(minLength: 2)
             Button {
                 store.showInspector = false
@@ -77,9 +112,9 @@ struct InspectorPanelView: View {
                     .font(.system(size: 9.5, weight: .semibold))
             }
             .lmCircleButton(.neutral, diameter: 24)
-            .help("收起右侧栏 (⌘⌥V)")
+            .help("收起右侧栏 (⌥⌘V)")
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .padding(.top, 8)
         .padding(.bottom, 2)
         .frame(height: 40)
@@ -91,6 +126,22 @@ struct CardDetailPanel: View {
     let card: CharacterCard
     @State private var expandedInfo: Bool = true
     @State private var expandedGreetings: Bool = true
+
+    private var ownSession: SessionItem? {
+        store.sessionForCharacter(card)
+    }
+
+    private var greetingCount: Int {
+        card.allGreetings.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
+    }
+
+    private var sessionCount: Int {
+        (store.sessionsByCharacter[card.id] ?? []).count
+    }
+
+    private var heroImage: NSImage? {
+        store.cachedImage(for: card.portraitURL ?? card.avatarURL, maxPixel: 720)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -122,156 +173,290 @@ struct CardDetailPanel: View {
             Divider()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(alignment: .top, spacing: 12) {
-                        Group {
-                            if let img = store.cachedImage(for: card.portraitURL ?? card.avatarURL, maxPixel: 360) {
-                                Image(nsImage: img).resizable().scaledToFill()
-                            } else {
-                                RoundedRectangle(cornerRadius: 8)
-                                    .fill(Color.secondary.opacity(0.15))
-                                    .overlay(Image(systemName: "person").font(.title))
-                            }
-                        }
-                        .frame(width: 78, height: 104)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(card.name)
-                                .font(.title3.bold())
-                            Text("内嵌世界书 · \(card.worldBookTitle)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            if !card.tags.isEmpty {
-                                FlowTags(tags: Array(card.tags.prefix(3)))
-                            }
-                            let ownSession = store.sessionForCharacter(card)
-
-                            Button {
-                                if let own = ownSession {
-                                    store.cardDetailId = nil
-                                    store.selectSession(own)
-                                    store.mainTab = .chat
-                                }
-                            } label: {
-                                Label(ownSession == nil ? "暂无磁盘会话" : "打开会话", systemImage: "play.fill")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .lmButton(.primary, size: .small)
-                            .disabled(ownSession == nil)
-                            .help(ownSession == nil ? "只读模式不新建会话" : "打开该角色在磁盘上的会话")
-                        }
-                    }
-                    .padding(10)
-                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
-
-                    HStack(spacing: 8) {
-                        Button("导出 JSON…") { store.exportCardJSON(card) }
-                        Button("查看世界书（\(card.loreEntries.count) 条）…") {
-                            store.settingsTab = "memory"
-                            openNativeSettingsWindow()
-                        }
-                    }
-                    .buttonStyle(LamplitButtonStyle(kind: .secondary, size: .small))
-
-                    GroupBox {
-                        DisclosureGroup(isExpanded: $expandedInfo) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                if !card.description.isEmpty {
-                                    Text("角色描述")
-                                        .font(.caption.bold())
-                                        .foregroundStyle(.secondary)
-                                    Text(card.description)
-                                        .font(.caption)
-                                        .lineLimit(8)
-                                        .textSelection(.enabled)
-                                }
-                                if !card.personality.isEmpty {
-                                    Text("性格")
-                                        .font(.caption.bold())
-                                        .foregroundStyle(.secondary)
-                                    Text(card.personality)
-                                        .font(.caption)
-                                        .lineLimit(5)
-                                        .textSelection(.enabled)
-                                }
-                                if card.description.isEmpty && card.personality.isEmpty && card.scenario.isEmpty && card.creatorNotes.isEmpty {
-                                    Text("该人物卡未填写描述字段")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                if !card.creatorNotes.isEmpty {
-                                    Text("创作者说明")
-                                        .font(.caption.bold())
-                                        .foregroundStyle(.secondary)
-                                    Text(card.creatorNotes)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(5)
-                                        .textSelection(.enabled)
-                                }
-                                if !card.scenario.isEmpty {
-                                    Text("背景场景")
-                                        .font(.caption.bold())
-                                        .foregroundStyle(.secondary)
-                                    Text(card.scenario)
-                                        .font(.caption)
-                                        .lineLimit(6)
-                                        .textSelection(.enabled)
-                                }
-                            }
-                            .padding(.top, 8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        } label: {
-                            Label("基本信息", systemImage: "info.circle")
-                                .font(.callout.weight(.medium))
-                        }
-                    }
-
-                    GroupBox {
-                        DisclosureGroup(isExpanded: $expandedGreetings) {
-                            VStack(alignment: .leading, spacing: 10) {
-                                ForEach(Array(card.allGreetings.enumerated()), id: \.offset) { idx, g in
-                                    let own = store.sessionForCharacter(card)
-                                    let canReuseEmpty = own != nil && own?.isArchived == false && own?.messages.isEmpty == true
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        HStack {
-                                            Text(idx == 0 ? "默认开场白" : "备选开场白 #\(idx)")
-                                                .font(.caption.weight(.semibold))
-                                            Spacer()
-                                            Button(canReuseEmpty || own == nil ? "用此开场白开始" : "新建会话使用") {
-                                                if store.startWithGreeting(g, for: card) {
-                                                    store.cardDetailId = nil
-                                                    store.mainTab = .chat
-                                                }
-                                            }
-                                            .lmButton(.soft, size: .mini)
-                                            .font(.caption)
-                                            .help(canReuseEmpty || own == nil
-                                                  ? "把这段开场白写入这个角色的会话并开始对话"
-                                                  : "保留当前会话在进行中列表，新建一个以这段开场白开始的会话")
-                                        }
-                                        let shownGreeting = MessageTextSanitizer.displayText(g)
-                                        Text(String(shownGreeting.prefix(140)) + (shownGreeting.count > 140 ? "…" : ""))
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(4)
-                                            .textSelection(.enabled)
-                                    }
-                                    .padding(8)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
-                                }
-                            }
-                            .padding(.top, 8)
-                        } label: {
-                            Label("开场白 \(card.allGreetings.count)", systemImage: "text.quote")
-                                .font(.callout.weight(.medium))
-                        }
-                    }
+                VStack(alignment: .leading, spacing: 12) {
+                    heroHeader
+                    actionRow
+                    infoSection
+                    greetingsSection
                 }
                 .padding(12)
             }
+        }
+    }
+
+    // MARK: 封面与元信息
+
+    private var heroHeader: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ZStack(alignment: .bottomLeading) {
+                if let img = heroImage {
+                    Image(nsImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 168)
+                        .clipped()
+                } else {
+                    ZStack {
+                        LinearGradient(colors: [Brand.nightTop, Brand.nightBottom], startPoint: .topLeading, endPoint: .bottomTrailing)
+                        Image(systemName: "flame.fill")
+                            .font(.system(size: 38, weight: .semibold))
+                            .foregroundStyle(Brand.emberLight.opacity(0.85))
+                    }
+                    .frame(height: 168)
+                }
+                LinearGradient(colors: [.black.opacity(0), .black.opacity(0.72)], startPoint: .center, endPoint: .bottom)
+                    .frame(height: 92)
+                    .frame(maxWidth: .infinity, alignment: .bottom)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(card.name)
+                        .font(.system(size: 19, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .shadow(color: .black.opacity(0.45), radius: 4, y: 1)
+                    if !card.tags.isEmpty {
+                        Text(card.tags.prefix(4).map { "#\($0)" }.joined(separator: "  "))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.82))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 168)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75)
+            )
+
+            HStack(spacing: 5) {
+                metaChip("\(sessionCount) 游玩", symbol: "bubble.left.and.bubble.right")
+                metaChip("\(greetingCount) 开场", symbol: "text.quote")
+                if !card.loreEntries.isEmpty {
+                    metaChip("\(card.loreEntries.count) 词条", symbol: "books.vertical")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !card.description.isEmpty {
+                Text(card.description)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            Button {
+                startOrContinue()
+            } label: {
+                Label(ownSession == nil ? "开始游玩" : "继续游玩", systemImage: "play.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .lmButton(.primary, size: .small)
+            .help(ownSession == nil ? "用默认开场白创建会话并开始" : "打开该角色在磁盘上的会话")
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.72))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.32), lineWidth: 0.75)
+        )
+    }
+
+    private func metaChip(_ text: String, symbol: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: symbol)
+                .font(.system(size: 8.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Text(text)
+                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(.primary.opacity(0.82))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3.5)
+        .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.055)))
+        .overlay(Capsule(style: .continuous).strokeBorder(Color(nsColor: .separatorColor).opacity(0.30), lineWidth: 0.6))
+    }
+
+    private var actionRow: some View {
+        HStack(spacing: 6) {
+            Button {
+                store.cardEditorId = card.id
+                store.showCardEditor = true
+            } label: {
+                Label("编辑", systemImage: "pencil")
+                    .frame(maxWidth: .infinity)
+            }
+            .lmButton(.ghost, size: .mini)
+            .help("编辑人物卡")
+
+            Button {
+                store.exportCardJSON(card)
+            } label: {
+                Label("导出", systemImage: "square.and.arrow.up")
+                    .frame(maxWidth: .infinity)
+            }
+            .lmButton(.ghost, size: .mini)
+            .help("导出人物卡 JSON")
+
+            Button {
+                store.settingsTab = "memory"
+                openNativeSettingsWindow()
+            } label: {
+                Label("世界书", systemImage: "books.vertical")
+                    .frame(maxWidth: .infinity)
+            }
+            .lmButton(.ghost, size: .mini)
+            .help("在设置中查看世界书与记忆（\(card.loreEntries.count) 条内嵌词条）")
+        }
+    }
+
+    // MARK: 基本信息（折叠卡）
+
+    private var infoSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            DisclosureGroup(isExpanded: $expandedInfo) {
+                VStack(alignment: .leading, spacing: 9) {
+                    infoBlock("角色描述", text: card.description, lineLimit: 8)
+                    infoBlock("性格", text: card.personality, lineLimit: 5)
+                    infoBlock("背景场景", text: card.scenario, lineLimit: 6)
+                    infoBlock("创作者说明", text: card.creatorNotes, lineLimit: 5, secondary: true)
+                    if card.description.isEmpty && card.personality.isEmpty && card.scenario.isEmpty && card.creatorNotes.isEmpty {
+                        Text("该人物卡未填写描述字段")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.top, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } label: {
+                sectionLabel("基本信息", symbol: "info.circle")
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.72))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.32), lineWidth: 0.75)
+        )
+    }
+
+    @ViewBuilder
+    private func infoBlock(_ title: String, text: String, lineLimit: Int, secondary: Bool = false) -> some View {
+        if !text.isEmpty {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text(text)
+                    .font(.caption)
+                    .foregroundStyle(secondary ? Color.secondary : Color.primary.opacity(0.86))
+                    .lineLimit(lineLimit)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    private func sectionLabel(_ title: String, symbol: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+            Text(title)
+                .font(.system(size: 12.5, weight: .semibold))
+        }
+    }
+
+    // MARK: 开场白列表
+
+    private var greetingsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            DisclosureGroup(isExpanded: $expandedGreetings) {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(card.allGreetings.enumerated()), id: \.offset) { idx, g in
+                        let own = ownSession
+                        let canReuseEmpty = own != nil && own?.isArchived == false && own?.messages.isEmpty == true
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 6) {
+                                Text(idx == 0 ? "默认开场白" : "备选开场白 #\(idx)")
+                                    .font(.caption.weight(.semibold))
+                                Spacer(minLength: 2)
+                                Button(canReuseEmpty || own == nil ? "用此开场白开始" : "新建会话使用") {
+                                    if store.startWithGreeting(g, for: card) {
+                                        store.cardDetailId = nil
+                                        store.mainTab = .chat
+                                    }
+                                }
+                                .lmButton(.soft, size: .mini)
+                                .font(.caption)
+                                .help(canReuseEmpty || own == nil
+                                      ? "把这段开场白写入这个角色的会话并开始对话"
+                                      : "保留当前会话在进行中列表，新建一个以这段开场白开始的会话")
+                            }
+                            let shownGreeting = MessageTextSanitizer.displayText(g)
+                            Text(String(shownGreeting.prefix(140)) + (shownGreeting.count > 140 ? "…" : ""))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(4)
+                                .textSelection(.enabled)
+                        }
+                        .padding(9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.25), lineWidth: 0.6)
+                        )
+                    }
+                }
+                .padding(.top, 8)
+            } label: {
+                HStack(spacing: 5) {
+                    sectionLabel("开场白", symbol: "text.quote")
+                    Text("\(greetingCount)")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Color.primary.opacity(0.055)))
+                }
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.72))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.32), lineWidth: 0.75)
+        )
+    }
+
+    private func startOrContinue() {
+        if let own = ownSession, !own.isArchived {
+            store.cardDetailId = nil
+            store.selectSession(own)
+            store.mainTab = .chat
+            return
+        }
+        let greeting = card.allGreetings.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? card.firstMessage
+        if store.startWithGreeting(greeting, for: card) {
+            store.cardDetailId = nil
+            store.mainTab = .chat
         }
     }
 }
@@ -299,150 +484,307 @@ struct StatusContextForm: View {
     @State private var showMvuEditor: Bool = false
 
     var body: some View {
-        Form {
-            if let card = store.currentCharacter {
-                Section("当前档案") {
-                    HStack(spacing: 10) {
-                        Group {
-                            if let img = store.cachedImage(for: card.avatarURL, maxPixel: 120) {
-                                Image(nsImage: img).resizable().scaledToFill()
-                            } else {
-                                RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.2))
-                            }
-                        }
-                        .frame(width: 42, height: 50)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(card.name).font(.callout.weight(.semibold))
-                            if let s = store.currentSession {
-                                Text("\(s.timeLabel) 开局 · \(s.messages.count) 条消息")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                Text("尚无会话").font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        Spacer()
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                if let card = store.currentCharacter {
+                    archiveCard(card)
+                }
+                roleStatusCard
+                worldBookCard
+            }
+            .padding(12)
+        }
+        .sheet(isPresented: $showMvuEditor) {
+            if let key = store.currentSession?.key {
+                MvuVariableEditorSheet(sessionKey: key).environmentObject(store)
+            }
+        }
+    }
+
+    // MARK: 当前档案（卡册头部）
+
+    private func archiveCard(_ card: CharacterCard) -> some View {
+        let session = store.currentSession
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                Group {
+                    if let img = store.cachedImage(for: card.portraitURL ?? card.avatarURL, maxPixel: 220) {
+                        Image(nsImage: img).resizable().scaledToFill()
+                    } else {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(LinearGradient(colors: [Brand.nightTop, Brand.nightBottom], startPoint: .topLeading, endPoint: .bottomTrailing))
+                            .overlay(
+                                Text(String(card.name.prefix(1)))
+                                    .font(.system(size: 26, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(Brand.emberLight.opacity(0.9))
+                            )
                     }
-                    Button("打开人物卡 ↗") { store.openCardDetail(card) }
-                        .lmButton(.soft, size: .mini)
-                        .font(.callout)
-                        .padding(.top, 2)
+                }
+                .frame(width: 66, height: 84)
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75)
+                )
+                .shadow(color: .black.opacity(0.16), radius: 6, y: 3)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(card.name)
+                        .font(.system(size: 16, weight: .semibold))
+                        .lineLimit(2)
+                    if let s = session {
+                        HStack(spacing: 4) {
+                            statusChip("\(s.messages.count) 条消息", symbol: "bubble.left.and.bubble.right")
+                            statusChip(s.isArchived ? "历史归档" : "进行中", symbol: s.isArchived ? "archivebox" : "circle.fill", tint: s.isArchived ? nil : Brand.accent)
+                        }
+                        Text("\(s.timeLabel) 开局")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("尚无会话 · 选择一张开场白开始")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if !card.tags.isEmpty {
+                        Text(card.tags.prefix(2).map { "#\($0)" }.joined(separator: "  ")
+                             + (card.tags.count > 2 ? "  +\(card.tags.count - 2)" : ""))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+            .padding(.bottom, 4)
+
+            HStack(spacing: 8) {
+                Button {
+                    store.openCardDetail(card)
+                } label: {
+                    Label("打开人物卡", systemImage: "person.text.rectangle")
+                }
+                .lmButton(.soft, size: .small)
+                Button {
+                    store.settingsTab = "memory"
+                    openNativeSettingsWindow()
+                } label: {
+                    Label("世界书", systemImage: "books.vertical")
+                }
+                .lmButton(.ghost, size: .small)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 12)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Brand.accent.opacity(0.12), Color(nsColor: .controlBackgroundColor).opacity(0.76)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+        )
+        .overlay(alignment: .topTrailing) {
+            Image(systemName: "circle.grid.3x3.fill")
+                .font(.system(size: 48))
+                .foregroundStyle(Brand.accent.opacity(0.11))
+                .padding(10)
+                .allowsHitTesting(false)
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(Brand.accent.opacity(0.20), lineWidth: 0.75)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+    }
+
+    private func statusChip(_ text: String, symbol: String, tint: Color? = nil) -> some View {
+        let neutral = tint == nil
+        let resolved = tint ?? .primary
+        return HStack(spacing: 3) {
+            Image(systemName: symbol)
+                .font(.system(size: 7.5, weight: .semibold))
+                .foregroundStyle(neutral ? Color.secondary : resolved)
+            Text(text)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(neutral ? Color.secondary : Color.primary.opacity(0.86))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(Capsule(style: .continuous).fill((neutral ? Color.primary : resolved).opacity(0.075)))
+        .overlay(Capsule(style: .continuous).strokeBorder(Color(nsColor: .separatorColor).opacity(0.32), lineWidth: 0.6))
+    }
+
+    // MARK: 角色状态（分组折叠卡）
+
+    @ViewBuilder
+    private var roleStatusCard: some View {
+        let rawMvuReceipts = store.currentSession?.mvuReceipts ?? []
+        let mvuDshExt = store.currentCharacter?.parsedDshTavernExtension()
+        let mvuVM = MvuEngine.buildStatusViewModel(
+            statData: MvuRules.maskForDisplay(effectiveMvu, external: mvuDshExt),
+            receipts: MvuRules.maskReceipts(rawMvuReceipts, statData: effectiveMvu, external: mvuDshExt)
+        )
+        let mvuCardDetected = store.cardUsesMvu(store.currentCharacter)
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Label("角色状态", systemImage: "chart.bar.doc.horizontal")
+                    .font(.system(size: 13, weight: .semibold))
+                Text(effectiveMvu.isEmpty ? "未初始化" : "已就绪")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(effectiveMvu.isEmpty ? Color.secondary : Brand.accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill((effectiveMvu.isEmpty ? Color.secondary : Brand.accent).opacity(0.11)))
+                Spacer(minLength: 4)
+                if !effectiveMvu.isEmpty, let key = store.currentSession?.key {
+                    Button("编辑") { showMvuEditor = true }
+                        .lmButton(.ghost, size: .mini)
+                        .help("手动编辑状态变量（隐藏字段与只读字段不可改，受 limits 约束）")
+                    Button("重读") { store.resetMvuState(sessionKey: key) }
+                        .lmButton(.ghost, size: .mini)
+                        .help("清除当前状态变量，并从开场白 / [InitVar] 重新读取")
                 }
             }
 
-            let rawMvuReceipts = store.currentSession?.mvuReceipts ?? []
-            let mvuDshExt = store.currentCharacter?.parsedDshTavernExtension()
-            let mvuVM = MvuEngine.buildStatusViewModel(statData: MvuRules.maskForDisplay(effectiveMvu, external: mvuDshExt), receipts: MvuRules.maskReceipts(rawMvuReceipts, statData: effectiveMvu, external: mvuDshExt))
-            let mvuCardDetected = store.cardUsesMvu(store.currentCharacter)
-            Section {
-                if effectiveMvu.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(mvuCardDetected
-                             ? "检测到这张角色卡声明了 MVU 状态变量，但开场白和 [InitVar] 世界书里暂未读到可初始化的数据。"
-                             : "当前会话尚无已结算的状态变量。开场白里的 <UpdateVariable>/<JSONPatch>、<initvar> 或 [InitVar] 世界书会在载入时自动初始化。")
+            if effectiveMvu.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(mvuCardDetected
+                         ? "检测到这张角色卡声明了 MVU 状态变量，但开场白和 [InitVar] 世界书里暂未读到可初始化的数据。"
+                         : "当前会话尚无已结算的状态变量。开场白里的 <UpdateVariable>/<JSONPatch>、<initvar> 或 [InitVar] 世界书会在载入时自动初始化。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if mvuCardDetected, let key = store.currentSession?.key {
+                        Button("从开场白重新读取") { store.resetMvuState(sessionKey: key) }
+                            .lmButton(.soft, size: .mini)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if mvuCardDetected, let key = store.currentSession?.key {
-                            Button("从开场白重新读取") { store.resetMvuState(sessionKey: key) }
-                                .lmButton(.soft, size: .mini)
-                                .font(.caption)
-                        }
-                    }
-                } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 6) {
-                            Label(mvuVM.timeSummary, systemImage: "clock")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-                            Spacer(minLength: 4)
-                            if mvuVM.changedCount > 0 {
-                                Text("最近变更 \(mvuVM.changedCount) 项")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(Brand.accent)
-                            }
-                        }
-                        if !mvuVM.tags.isEmpty {
-                            Text(mvuVM.tags.map { "#\($0)" }.joined(separator: "  "))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        if let latest = store.currentSession?.mvuReceipts.last(where: { !$0.analysis.isEmpty }) {
-                            Text(latest.analysis)
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(4)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        if let notice = store.mvuNotice, !notice.isEmpty {
-                            Text(notice)
-                                .font(.caption2)
-                                .foregroundStyle(notice.contains("失败") ? .orange : .secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    if mvuVM.groups.isEmpty {
-                        Text("变量树为空对象，等待下一次规则结算。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(mvuVM.groups) { group in
-                        MvuGroupView(group: group)
                     }
                 }
-            } header: {
-                HStack(spacing: 6) {
-                    Text("角色状态")
-                    Text(effectiveMvu.isEmpty ? "未初始化" : "已就绪")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(effectiveMvu.isEmpty ? Color.secondary : Brand.accent)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Label(mvuVM.timeSummary, systemImage: "clock")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        if mvuVM.changedCount > 0 {
+                            Text("最近变更 \(mvuVM.changedCount) 项")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Brand.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Brand.accent.opacity(0.10)))
+                        }
+                    }
+                    if !mvuVM.tags.isEmpty {
+                        FlowTags(tags: mvuVM.tags.map { "#\($0)" })
+                    }
+                    if let latest = store.currentSession?.mvuReceipts.last(where: { !$0.analysis.isEmpty }) {
+                        Text(latest.analysis)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(4)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let notice = store.mvuNotice, !notice.isEmpty {
+                        Text(notice)
+                            .font(.caption2)
+                            .foregroundStyle(notice.contains("失败") ? .orange : .secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.28), lineWidth: 0.6)
+                )
+
+                if mvuVM.groups.isEmpty {
+                    Text("变量树为空对象，等待下一次规则结算。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    VStack(spacing: 7) {
+                        ForEach(mvuVM.groups) { group in
+                            MvuGroupView(group: group)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.72))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.34), lineWidth: 0.75)
+        )
+    }
+
+    // MARK: 世界书与词条
+
+    private var worldBookCard: some View {
+        let entries = store.currentCharacter?.loreEntries ?? []
+        let enabledCount = entries.filter(\.enabled).count
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Label("世界书与词条", systemImage: "books.vertical")
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                if !entries.isEmpty {
+                    Text("\(enabledCount)/\(entries.count)")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(Capsule().fill((effectiveMvu.isEmpty ? Color.secondary : Brand.accent).opacity(0.12)))
-                    Spacer(minLength: 4)
-                    if !effectiveMvu.isEmpty, let key = store.currentSession?.key {
-                        Button("编辑") { showMvuEditor = true }
-                            .buttonStyle(.plain)
-                            .font(.caption2)
-                            .foregroundStyle(Brand.accent)
-                            .help("手动编辑状态变量（隐藏字段与只读字段不可改，受 limits 约束）")
-                        Button("重读") { store.resetMvuState(sessionKey: key) }
-                            .buttonStyle(.plain)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .help("清除当前状态变量，并从开场白 / [InitVar] 重新读取")
-                    }
+                        .background(Capsule().fill(Color.primary.opacity(0.06)))
                 }
-            }
-
-            Section("世界书与词条") {
-                Button("打开世界书与记忆 ↗") {
+                Spacer(minLength: 4)
+                Button("打开 ↗") {
                     store.settingsTab = "memory"
                     openNativeSettingsWindow()
                 }
-                .lmButton(.soft, size: .mini)
-                .font(.callout)
-                DisclosureGroup("内嵌世界书（\(store.currentCharacter?.loreEntries.count ?? 0) 条）", isExpanded: $loreExpanded) {
-                    ForEach(Array((store.currentCharacter?.loreEntries ?? []).prefix(8))) { entry in
-                        LabeledContent {
-                            Text(entry.enabled ? "启用" : "停用")
-                                .font(.caption2)
-                                .foregroundStyle(entry.enabled ? .green : .secondary)
-                        } label: {
-                            VStack(alignment: .leading) {
+                .lmButton(.ghost, size: .mini)
+                .help("在设置中打开世界书与记忆")
+            }
+
+            DisclosureGroup(isExpanded: $loreExpanded) {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(entries.prefix(8))) { entry in
+                        HStack(alignment: .top, spacing: 6) {
+                            VStack(alignment: .leading, spacing: 2) {
                                 Text(entry.title).font(.caption).lineLimit(1)
                                 if !entry.keys.isEmpty {
                                     Text(entry.keys.prefix(3).joined(separator: ", "))
                                         .font(.caption2)
                                         .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
                                 }
                             }
+                            Spacer(minLength: 4)
+                            Text(entry.enabled ? "启用" : "停用")
+                                .font(.caption2)
+                                .foregroundStyle(entry.enabled ? Brand.accent : .secondary)
                         }
+                        .padding(.vertical, 5)
+                        if entry.id != entries.prefix(8).last?.id { Divider().opacity(0.5) }
                     }
                     if let card = store.currentCharacter, card.loreEntries.count > 8 {
                         Button("在设置中查看全部 \(card.loreEntries.count) 条…") {
@@ -451,17 +793,26 @@ struct StatusContextForm: View {
                         }
                         .lmButton(.soft, size: .mini)
                         .font(.caption)
+                        .padding(.top, 6)
                     }
                 }
+                .padding(.top, 6)
+            } label: {
+                Text("内嵌世界书（\(entries.count) 条）")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary.opacity(0.85))
             }
         }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-        .sheet(isPresented: $showMvuEditor) {
-            if let key = store.currentSession?.key {
-                MvuVariableEditorSheet(sessionKey: key).environmentObject(store)
-            }
-        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.72))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.34), lineWidth: 0.75)
+        )
     }
 
     private var effectiveMvu: [String: Any] {
@@ -495,6 +846,7 @@ struct MvuGroupView: View {
                 }
             }
             .padding(.vertical, 2)
+            .padding(.horizontal, 8)
         } label: {
             HStack(spacing: 5) {
                 Text(group.icon).font(.caption)
@@ -504,8 +856,19 @@ struct MvuGroupView: View {
                 Text("\(group.rows.count + group.subgroups.reduce(0) { $0 + $1.rows.count })")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color.primary.opacity(0.055)))
             }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
         }
+        .padding(.vertical, 1)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.24), lineWidth: 0.6)
+        )
     }
 }
 
