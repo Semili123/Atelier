@@ -2698,6 +2698,7 @@ enum SelfTest {
         var stInstallOK = false
         var stBeforeOK = false
         var stAfterOK = false
+        var stListenerStatsOK = false
         var stDetail = ""
         do {
             let installed = try STExtensionInstaller.install(from: stFixtureDir, dataDirectory: stFixtureData)
@@ -2718,6 +2719,7 @@ enum SelfTest {
                 "characterName": "阿雨", "userName": "龙飞", "characterId": 0, "maxContext": 4096
             ])
             stAfterOK = after.error == nil && after.text == "原始回复 [ST]"
+            stListenerStatsOK = (STExtensionRuntime.shared.currentListenerStats(installed.id)?.total ?? 0) >= 1
             stDetail = [loadErr, before.error, after.error].compactMap { $0 }.joined(separator: " | ")
             if !(stInstallOK && stBeforeOK && stAfterOK) {
                 stDetail += " install=\(stInstallOK) before=\(stBeforeOK) after=\(stAfterOK) prompts=\(before.prompts) afterText=\(after.text ?? "nil")"
@@ -2727,7 +2729,24 @@ enum SelfTest {
             stDetail = error.localizedDescription
         }
         let stAllOK = stInstallOK && stBeforeOK && stAfterOK
-        check(stAllOK, "酒馆扩展目录导入、activate/file 钩子、setExtensionPrompt 注入与 MESSAGE_RECEIVED 改写回复\(stAllOK || stDetail.isEmpty ? "" : "（\(stDetail)）")")
+        check(stAllOK && stListenerStatsOK, "酒馆扩展目录导入、activate/file 钩子、setExtensionPrompt 注入、MESSAGE_RECEIVED 改写与监听数诊断\(stAllOK && stListenerStatsOK || stDetail.isEmpty ? "" : "（\(stDetail) stats=\(stListenerStatsOK)）")")
+
+        // 错误格式诊断：酒馆助手脚本 JSON / 单独 manifest.json / 旧版 JSON 扩展各给出明确指引
+        let wrongScriptJSON = stFixtureDir.appendingPathComponent("twintail-like.json")
+        try? "{\"type\":\"script\",\"name\":\"测试脚本\",\"id\":\"x\",\"content\":\"1+1\"}".write(to: wrongScriptJSON, atomically: true, encoding: .utf8)
+        var wrongScriptRejected = false
+        do {
+            _ = try STExtensionInstaller.install(from: wrongScriptJSON, dataDirectory: stFixtureData)
+        } catch {
+            wrongScriptRejected = error.localizedDescription.contains("酒馆助手") && error.localizedDescription.contains("script")
+        }
+        var bareManifestRejected = false
+        do {
+            _ = try STExtensionInstaller.install(from: stFixtureDir.appendingPathComponent("manifest.json"), dataDirectory: stFixtureData)
+        } catch {
+            bareManifestRejected = error.localizedDescription.contains("manifest.json")
+        }
+        check(wrongScriptRejected && bareManifestRejected, "0.8.27 扩展导入诊断：酒馆助手 type=script JSON 与单独 manifest.json 给出明确原因")
 
         // 0.8.19：API Key 改为本机 0600 文件存储，完全不再读取系统钥匙串
         let secretDir = tmpRoot.appendingPathComponent("local-secret-test", isDirectory: true)
@@ -3605,6 +3624,28 @@ enum SelfTest {
             let thirdPartyPlugins = pStore.plugins.filter { !$0.builtin }
             check(builtinPlugins.count == 3 && thirdPartyPlugins.isEmpty && builtinPlugins.allSatisfy({ $0.manifest.group == "插件" }),
                   "0.8.24 插件分类：内置插件（命运之骰 / 叙事阻尼器 / 剧情罗盘 + 原生侧边导演）不混入酒馆插件列表")
+
+            // 0.8.27 扩展与插件分离：跨格式拦截、死权限标签清理、重扫不清空内存状态
+            let stWrongDir = plugDir.appendingPathComponent("st-format-in-zip")
+            try? FileManager.default.createDirectory(at: stWrongDir, withIntermediateDirectories: true)
+            try? "{\"display_name\":\"测试酒馆扩展\",\"js\":\"index.js\",\"version\":\"1.0.0\"}".write(to: stWrongDir.appendingPathComponent("manifest.json"), atomically: true, encoding: .utf8)
+            try? "console.log('st');".write(to: stWrongDir.appendingPathComponent("index.js"), atomically: true, encoding: .utf8)
+            var stRejectedAsNative = false
+            do {
+                _ = try pm.installFromExtractedFolder(stWrongDir, sourceURL: "selftest")
+            } catch {
+                stRejectedAsNative = error.localizedDescription.contains("SillyTavern 扩展") && error.localizedDescription.contains("扩展与插件")
+            }
+            let deadModelChipHidden = !PluginPermissions.parse(["modelCall": true, "storage": true]).summaryChips.contains("调用模型")
+            let scriptJSONForLocal = plugDir.appendingPathComponent("helper-script.json")
+            try? "{\"type\":\"script\",\"name\":\"助手脚本\",\"content\":\"return 1\"}".write(to: scriptJSONForLocal, atomically: true, encoding: .utf8)
+            let localRejected = !pStore.importExtension(from: scriptJSONForLocal) && (pStore.extensionRuntimeNotice?.contains("酒馆助手") == true)
+            let pluginCountBeforeRescan = pStore.plugins.count
+            pStore.personaName = "内存未保存的名字标记"
+            pStore.reloadExtensionsFromDisk()
+            let rescanNonDestructive = pStore.plugins.count == pluginCountBeforeRescan && pStore.personaName == "内存未保存的名字标记"
+            check(stRejectedAsNative && deadModelChipHidden && localRejected && rescanNonDestructive,
+                  "0.8.27 扩展与插件分离：原生插件安装器识别 SillyTavern 清单并给出指引、未实现 modelCall 不再显示标签、本地导入拦截酒馆助手脚本、重扫扩展目录不破坏插件状态")
 
             // 改卡记忆：保存前快照 + 一键恢复
             let memBefore = isoStore.cardMemories["char-iso-test"]?.count ?? 0

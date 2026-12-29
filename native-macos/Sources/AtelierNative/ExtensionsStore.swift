@@ -139,6 +139,12 @@ extension Store {
             guard let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 throw CardToolsError.invalidFile("扩展 JSON 不是对象。")
             }
+            if (raw["type"] as? String) == "script" || (raw["content"] != nil && raw["display_name"] == nil) {
+                throw CardToolsError.invalidFile("这是酒馆助手脚本库 JSON（type=script），依赖酒馆助手网页环境，灯下扩展系统无法直接导入。")
+            }
+            if raw["display_name"] != nil || raw["js"] != nil {
+                throw CardToolsError.invalidFile("这是 SillyTavern 扩展 manifest，请使用「SillyTavern 扩展」导入目录或 .zip。")
+            }
             let id = JSONField.string(raw["id"])
             let name = JSONField.string(raw["name"])
             guard JSONField.int(raw["version"], default: 1) == 1, !id.isEmpty, !name.isEmpty else {
@@ -176,7 +182,10 @@ extension Store {
                         extensionRuntimeNotice = "已启用扩展「\(extensions[i].name)」，但脚本加载失败：\(err)"
                     } else {
                         extensionErrors.removeValue(forKey: id)
-                        extensionRuntimeNotice = "已启用扩展「\(extensions[i].name)」，酒馆兼容脚本已加载。"
+                        let total = STExtensionRuntime.shared.currentListenerStats(extensions[i].id)?.total ?? 0
+                        extensionRuntimeNotice = total > 0
+                            ? "已启用扩展「\(extensions[i].name)」（注册 \(total) 个事件监听；界面与 CSS 不生效）。"
+                            : "已启用扩展「\(extensions[i].name)」，但未检测到事件监听，兼容沙盒内可能不会生效。"
                     }
                 } else {
                     STExtensionRuntime.shared.unload(id)
@@ -235,7 +244,28 @@ extension Store {
 
     func reloadExtensionsFromDisk() {
         STExtensionRuntime.shared.unloadAll()
-        loadFromDisk()
+        // 只刷新扩展目录与扩展列表，不调用 loadFromDisk() 重载整个数据库，避免覆盖内存中的会话与角色修改。
+        if let dirs = try? FileManager.default.contentsOfDirectory(at: stExtensionsDirectory(), includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            for dir in dirs {
+                let isDir = (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                guard isDir, let manifest = try? STExtensionInstaller.readManifest(root: dir) else { continue }
+                let folder = dir.lastPathComponent
+                let id = "st-\(STExtensionInstaller.sanitizeFolderName(folder).lowercased())"
+                guard let idx = extensions.firstIndex(where: { $0.id == id || $0.installFolder == folder }) else { continue }
+                var ext = extensions[idx]
+                ext.name = manifest.displayName.isEmpty ? folder : manifest.displayName
+                ext.version = manifest.version
+                ext.author = manifest.author
+                ext.entryJS = manifest.js
+                ext.entryCSS = manifest.css
+                ext.loadingOrder = manifest.loadingOrder
+                ext.manifestHooks = manifest.hooks
+                ext.stRequires = manifest.requiresList
+                ext.stOptional = manifest.optionalList
+                ext.stDependencies = manifest.dependencies
+                extensions[idx] = ext
+            }
+        }
         let scanned = scanSillyTavernExtensionsOnDisk()
         var errors = 0
         for ext in extensions where ext.isSillyTavern && ext.enabled && !ext.entryJS.isEmpty {
@@ -246,6 +276,8 @@ extension Store {
                 extensionErrors.removeValue(forKey: ext.id)
             }
         }
-        extensionRuntimeNotice = "已重新读取磁盘：当前 \(extensions.count) 个扩展（新发现 \(scanned) 个酒馆扩展）\(errors > 0 ? "，\(errors) 个脚本加载失败" : "")、\(textRules.count) 条正则规则。"
+        _ = persistLibrary()
+        let stCount = extensions.filter { $0.isSillyTavern }.count
+        extensionRuntimeNotice = "已重新扫描扩展目录：\(stCount) 个 SillyTavern 扩展（新发现 \(scanned) 个）\(errors > 0 ? "，\(errors) 个脚本加载失败" : "")。"
     }
 }

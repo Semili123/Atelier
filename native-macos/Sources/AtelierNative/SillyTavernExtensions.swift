@@ -147,8 +147,21 @@ enum STExtensionInstaller {
             }
             sourceRoot = root
         } else {
-            guard url.pathExtension.lowercased() == "zip" else {
-                throw STExtensionInstallerError.notFound("请选择 SillyTavern 扩展目录或 .zip 压缩包。")
+            let extLower = url.pathExtension.lowercased()
+            guard extLower == "zip" else {
+                if extLower == "json", let d = try? Data(contentsOf: url),
+                   let dict = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                    if (dict["type"] as? String) == "script" || (dict["content"] != nil && dict["display_name"] == nil && dict["js"] == nil) {
+                        throw STExtensionInstallerError.invalidManifest("这是酒馆助手（JS-Slash-Runner）脚本库导出的脚本 JSON（type=script），依赖酒馆助手的网页运行环境，不能作为独立扩展导入。")
+                    }
+                    if dict["display_name"] != nil || dict["js"] != nil {
+                        throw STExtensionInstallerError.invalidManifest("这是单独的 manifest.json 文件，请连同脚本一起放在文件夹或打包为 .zip 后导入。")
+                    }
+                    if dict["id"] != nil && dict["version"] != nil {
+                        throw STExtensionInstallerError.invalidManifest("这是旧版 JSON 扩展文件，请通过「旧版 JSON 扩展」入口导入。")
+                    }
+                }
+                throw STExtensionInstallerError.notFound("请选择 SillyTavern 扩展目录或 .zip 压缩包（也可选 .json 文件诊断格式）。")
             }
             let entries = try zipEntryNames(url)
             for entry in entries {
@@ -165,6 +178,9 @@ enum STExtensionInstaller {
         }
 
         let manifest = try readManifest(root: sourceRoot)
+        if manifest.js.hasPrefix("/") || manifest.js.contains("..") {
+            throw STExtensionInstallerError.invalidManifest("js 路径不合法：\(manifest.js)")
+        }
         if !manifest.js.isEmpty {
             let jsURL = sourceRoot.appendingPathComponent(manifest.js)
             guard fm.fileExists(atPath: jsURL.path) else {
@@ -244,6 +260,18 @@ final class STExtensionInstance {
     }
 
     var errorMessage: String? { loadError }
+
+    func listenerStats() -> (total: Int, events: [String: Int])? {
+        guard loaded, let js = context,
+              let raw = js.evaluateScript("globalThis.__stListenerStats ? globalThis.__stListenerStats() : null;")?.toString(),
+              let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        var events: [String: Int] = [:]
+        for (k, v) in (obj["events"] as? [String: Any]) ?? [:] {
+            events[k] = (v as? NSNumber)?.intValue ?? Int("\(v)") ?? 0
+        }
+        return ((obj["total"] as? NSNumber)?.intValue ?? events.values.reduce(0, +), events)
+    }
 
     private func makeContext() -> JSContext? {
         guard let js = JSContext() else { return nil }
@@ -348,6 +376,10 @@ final class STExtensionRuntime {
         instances.removeValue(forKey: ext.id)
         let inst = instance(for: ext, dataDirectory: dataDirectory)
         return inst.errorMessage
+    }
+
+    func currentListenerStats(_ id: String) -> (total: Int, events: [String: Int])? {
+        instances[id]?.listenerStats()
     }
 
     func unload(_ id: String) { instances.removeValue(forKey: id) }
@@ -813,6 +845,14 @@ enum STExtensionJSRuntime {
         if (Object.prototype.hasOwnProperty.call(global, name)) return global[name];
         return chain;
       };
+      global.__stListenerStats = function() {
+        const ev = {};
+        let total = 0;
+        for (const k in listeners) {
+          if (listeners[k] && listeners[k].length) { ev[k] = listeners[k].length; total += listeners[k].length; }
+        }
+        return JSON.stringify({ total: total, events: ev });
+      };
       global.__stSetEvents = function(obj) {
         if (typeof obj === 'string') { try { obj = JSON.parse(obj); } catch (e) { obj = {}; } }
         global.event_types = obj || {};
@@ -891,10 +931,17 @@ extension Store {
             if let idx = extensions.firstIndex(where: { $0.id == info.id }) { extensions[idx] = info } else { extensions.append(info) }
             if let err {
                 extensionErrors[info.id] = err
-                extensionRuntimeNotice = "已导入酒馆扩展「\(info.name)」，但脚本兼容加载失败：\(err)"
+                extensionRuntimeNotice = "已导入扩展「\(info.name)」，但脚本加载失败：\(err)"
             } else {
                 extensionErrors.removeValue(forKey: info.id)
-                extensionRuntimeNotice = "已导入酒馆扩展「\(info.name)」（SillyTavern manifest.json 兼容），脚本已加载。"
+                let stats = STExtensionRuntime.shared.currentListenerStats(info.id)
+                let hooksInfo = info.manifestHooks.isEmpty ? "" : "，声明 \(info.manifestHooks.count) 个钩子"
+                let listenerInfo = stats.map { "，注册 \($0.total) 个事件监听" } ?? ""
+                if let stats, stats.total == 0, info.manifestHooks.isEmpty {
+                    extensionRuntimeNotice = "已导入「\(info.name)」：脚本语法通过，但未检测到事件监听或钩子（可能依赖网页界面/未兼容 API），在兼容沙盒内很可能不会生效。"
+                } else {
+                    extensionRuntimeNotice = "已导入酒馆扩展「\(info.name)」\(hooksInfo)\(listenerInfo)。仅提示词注入与回复文本改写会生效，界面/CSS 不会显示。"
+                }
             }
             _ = persistLibrary()
             return true
@@ -912,10 +959,11 @@ extension Store {
                 extensionRuntimeNotice = "扩展「\(ext.name)」脚本加载失败：\(err)"
             } else {
                 extensionErrors.removeValue(forKey: id)
-                extensionRuntimeNotice = "已重新加载扩展「\(ext.name)」的脚本。"
+                let total = STExtensionRuntime.shared.currentListenerStats(ext.id)?.total ?? 0
+                extensionRuntimeNotice = "已重载扩展「\(ext.name)」（\(total) 个事件监听）。仅提示词注入与文本改写生效。"
             }
         } else {
-            extensionRuntimeNotice = "已重新载入扩展「\(ext.name)」。"
+            extensionRuntimeNotice = "已重新载入旧版 JSON 扩展「\(ext.name)」。"
         }
     }
 

@@ -2,21 +2,34 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - 设置页「酒馆插件」（插件安装器 / 生命周期 / 权限审计）
+// MARK: - 原生插件管理（灯下 SDK / manifest v2；独立于 SillyTavern 扩展）
 
 struct PluginSettingsPane: View {
+    var body: some View {
+        SettingsPageScaffold("原生插件", subtitle: "安装并管理使用灯下插件格式（manifest v2）的第三方原生插件。它们不是 SillyTavern 扩展。") {
+            PluginManagementCards(onOpenSillyTavern: nil)
+        }
+        .onDisappear { _ = store.persistLibrary() }
+    }
+
+    @EnvironmentObject private var store: Store
+}
+
+struct PluginManagementCards: View {
     @EnvironmentObject var store: Store
+    /// 嵌入「扩展与插件」页面时用于跳转到 SillyTavern 扩展分段；独立页面传 nil。
+    var onOpenSillyTavern: (() -> Void)? = nil
+
     @State private var repoURL = ""
     @State private var isInstalling = false
     @State private var isChecking = false
 
-    /// 酒馆插件页只管理第三方安装的插件；内置插件（命运之骰 / 叙事阻尼器 / 剧情罗盘 / 侧边导演）随应用内置，不在此列表。
     private var thirdPartyPlugins: [InstalledPlugin] {
         store.plugins.filter { !$0.builtin }
     }
 
     var body: some View {
-        SettingsPageScaffold("酒馆插件", subtitle: "安装并管理运行在本机的第三方酒馆插件：粘贴 GitHub 仓库地址或上传 ZIP 包；插件在 JavaScriptCore 沙盒中运行，只能使用清单声明的权限（存储、提示词注入、写入、网络白名单）并留下审计记录。内置插件（侧边导演、命运之骰、叙事阻尼器、剧情罗盘）随应用内置，不在本页管理，请从右侧「工具 → 内置插件」打开。") {
+        VStack(alignment: .leading, spacing: 14) {
             installCard
             listCard
             auditCard
@@ -24,13 +37,11 @@ struct PluginSettingsPane: View {
         .onDisappear { _ = store.persistLibrary() }
     }
 
-    // MARK: 安装与更新
-
     private var installCard: some View {
-        SettingsCard("插件获取", subtitle: "有 Release 时自动安装最新 Release，否则安装默认分支（main / master）；连不上 GitHub 时可在仓库页面下载 ZIP 后用「上传 ZIP」安装。", icon: "square.and.arrow.down.on.square.fill") {
+        SettingsCard("安装原生插件（GitHub / ZIP）", subtitle: "有 Release 时下载最新 Release，否则依次尝试 main / master 分支。识别到 SillyTavern 扩展格式会直接给出原因并指引到正确入口。", icon: "square.and.arrow.down.on.square.fill") {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    TextField("粘贴插件的 GitHub 地址，例如 https://github.com/作者/仓库", text: $repoURL)
+                    TextField("原生插件的 GitHub 地址，例如 https://github.com/作者/仓库", text: $repoURL)
                         .textFieldStyle(.plain)
                         .settingsFieldBackground()
                         .onSubmit { startGitHubInstall() }
@@ -46,13 +57,9 @@ struct PluginSettingsPane: View {
                     .lmButton(.primary, size: .small)
                     .disabled(isInstalling || repoURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                    Button {
-                        uploadZip()
-                    } label: {
-                        Text("上传 ZIP")
-                    }
-                    .lmButton(.secondary, size: .small)
-                    .disabled(isInstalling)
+                    Button("上传 ZIP") { uploadZip() }
+                        .lmButton(.secondary, size: .small)
+                        .disabled(isInstalling)
                 }
 
                 HStack(spacing: 8) {
@@ -62,7 +69,7 @@ struct PluginSettingsPane: View {
                         Label(isChecking ? "正在检查更新…" : "检查更新", systemImage: "arrow.triangle.2.circlepath")
                     }
                     .lmButton(.secondary, size: .small)
-                    .disabled(isChecking || store.plugins.filter { $0.sourceURL.hasPrefix("https://github.com/") }.isEmpty)
+                    .disabled(isChecking || thirdPartyPlugins.isEmpty)
                     Button {
                         store.pluginManager.reloadAll()
                     } label: {
@@ -70,30 +77,43 @@ struct PluginSettingsPane: View {
                     }
                     .lmButton(.secondary, size: .small)
                     Spacer()
-                    Text("共 \(thirdPartyPlugins.count) 个酒馆插件 · 启用 \(thirdPartyPlugins.filter { $0.enabled }.count) 个")
+                    Text("共 \(thirdPartyPlugins.count) 个原生插件 · 启用 \(thirdPartyPlugins.filter { $0.enabled }.count) 个")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
 
-                Text("安全提示：插件脚本运行在你的电脑上，请只安装你信任的作者发布的插件。清单声明的权限会在下方插件条目里列出；未授权操作（如白名单外的网络请求）会被拒绝并记录在审计日志。")
+                HStack(spacing: 6) {
+                    Text("与 SillyTavern 扩展不同：原生插件使用 id/name/version/entry 清单和 Atelier SDK 沙盒，可生成 SwiftUI 面板，但不能直接安装 SillyTavern 扩展包。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let onOpenSillyTavern {
+                        Button("去 SillyTavern 扩展") { onOpenSillyTavern() }
+                            .lmButton(.soft, size: .mini)
+                    }
+                }
+
+                Text("安全提示：只安装你信任的作者发布的脚本。权限标签只展示实际生效的权限（本地存储、提示词注入、写入指引、网络白名单），所有网络请求和指引写入都会记录在下方审计日志。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
                 if let notice = store.pluginNotice, !notice.isEmpty {
-                    SettingsNotice(text: notice, isError: notice.contains("失败") || notice.contains("无效") || notice.contains("错误") || notice.contains("不可用") || notice.contains("不能覆盖"))
+                    SettingsNotice(text: notice, isError: isPluginErrorNotice(notice))
                 }
             }
         }
     }
 
-    // MARK: 已安装插件
+    private func isPluginErrorNotice(_ notice: String) -> Bool {
+        ["失败", "无效", "错误", "不可用", "不能覆盖", "请改到", "不是原生插件", "未安装"].contains(where: { notice.contains($0) })
+    }
 
     private var listCard: some View {
-        SettingsCard("已安装的酒馆插件", subtitle: "启停、重载或卸载第三方酒馆插件。内置插件随应用更新，不属于酒馆插件。", icon: "puzzlepiece.extension.fill") {
+        SettingsCard("已安装的原生插件", subtitle: "启停、重载或卸载第三方原生插件。内置插件（命运之骰、叙事阻尼器、剧情罗盘、侧边导演）随应用更新，请在右侧「工具 → 内置插件」使用。", icon: "puzzlepiece.extension.fill") {
             VStack(alignment: .leading, spacing: 8) {
                 if thirdPartyPlugins.isEmpty {
-                    Text("还没有安装第三方酒馆插件。安装 GitHub 仓库或上传 ZIP 后会出现在这里。")
+                    Text("还没有安装第三方原生插件。安装原生插件 GitHub 仓库或上传 ZIP 后会出现在这里。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
@@ -124,9 +144,6 @@ struct PluginSettingsPane: View {
                     .lineLimit(1)
                 SettingsTag(text: "v\(m.version)", color: .secondary)
                 SettingsTag(text: plugin.enabled ? "已启用" : "已停用", color: plugin.enabled ? .green : .secondary)
-                if plugin.builtin {
-                    SettingsTag(text: "内置插件", color: .teal)
-                }
                 if !m.author.isEmpty {
                     Text(m.author).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -139,10 +156,8 @@ struct PluginSettingsPane: View {
                 }
                 Button("重载") { store.pluginManager.reload(plugin.id) }
                     .lmButton(.soft, size: .mini)
-                if !plugin.builtin {
-                    Button("删除", role: .destructive) { store.pluginManager.uninstall(plugin.id) }
-                        .lmButton(.danger, size: .mini)
-                }
+                Button("删除", role: .destructive) { store.pluginManager.uninstall(plugin.id) }
+                    .lmButton(.danger, size: .mini)
             }
             if !m.detail.isEmpty {
                 Text(m.detail)
@@ -182,11 +197,9 @@ struct PluginSettingsPane: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 4)
-                    Button("打开面板") {
-                        store.openToolPanel("plugin:\(plugin.id)")
-                    }
-                    .lmButton(.soft, size: .mini)
-                    .disabled(!plugin.enabled)
+                    Button("打开面板") { store.openToolPanel("plugin:\(plugin.id)") }
+                        .lmButton(.soft, size: .mini)
+                        .disabled(!plugin.enabled)
                 }
             }
         }
@@ -195,10 +208,8 @@ struct PluginSettingsPane: View {
         .opacity(plugin.enabled ? 1 : 0.65)
     }
 
-    // MARK: 权限审计
-
     private var auditCard: some View {
-        SettingsCard("权限审计", subtitle: "记录插件对宿主敏感接口的调用：未授权请求（拒绝）与写入 / 网络请求（允许）。", icon: "checkmark.shield.fill") {
+        SettingsCard("权限审计", subtitle: "记录原生插件对宿主敏感接口的调用：未授权请求（拒绝）与写入 / 网络请求（允许）。", icon: "checkmark.shield.fill") {
             VStack(alignment: .leading, spacing: 6) {
                 if store.pluginAudit.isEmpty {
                     Text("暂无审计记录。")
@@ -227,8 +238,6 @@ struct PluginSettingsPane: View {
         }
     }
 
-    // MARK: 动作
-
     private func startGitHubInstall() {
         let url = repoURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !url.isEmpty, !isInstalling else { return }
@@ -251,8 +260,8 @@ struct PluginSettingsPane: View {
 
     private func uploadZip() {
         let panel = NSOpenPanel()
-        panel.title = "选择插件 ZIP 压缩包"
-        panel.message = "选择包含 manifest.json（v2 插件清单）的 .zip 安装包"
+        panel.title = "选择原生插件 ZIP 压缩包"
+        panel.message = "选择包含原生插件 manifest.json（id/name/version/entry）的 .zip 安装包"
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = false

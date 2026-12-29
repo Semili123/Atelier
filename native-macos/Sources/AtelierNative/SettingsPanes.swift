@@ -24,8 +24,7 @@ struct NativeSettingsRootView: View {
         ("体验", [
             SettingsNavItem(id: "appearance", title: "外观与阅读", icon: "paintbrush.fill"),
             SettingsNavItem(id: "tts", title: "语音朗读", icon: "speaker.wave.2.fill"),
-            SettingsNavItem(id: "extensions", title: "扩展系统", icon: "puzzlepiece.extension.fill"),
-            SettingsNavItem(id: "plugins", title: "酒馆插件", icon: "shippingbox.fill"),
+            SettingsNavItem(id: "extensions", title: "扩展与插件", icon: "puzzlepiece.extension.fill"),
             SettingsNavItem(id: "regex", title: "正则文本", icon: "curlybraces")
         ]),
         ("本机", [
@@ -45,8 +44,7 @@ struct NativeSettingsRootView: View {
                 case "appearance": AppearanceSettingsPane()
                 case "groups": GroupChatSettingsPane()
                 case "tts": TTSSettingsPane()
-                case "extensions", "extras": ExtensionSettingsPane()
-                case "plugins": PluginSettingsPane()
+                case "extensions", "extras", "plugins": ExtensionSettingsPane()
                 case "regex": RegexSettingsPane()
                 case "data": DataSettingsPane()
                 default: ModelSettingsPane()
@@ -85,7 +83,7 @@ struct NativeSettingsRootView: View {
                                 .padding(.horizontal, 10)
                                 .padding(.bottom, 3)
                             ForEach(group.1) { item in
-                                SettingsNavRow(item: item, selected: store.settingsTab == item.id) {
+                                SettingsNavRow(item: item, selected: store.settingsTab == item.id || (item.id == "extensions" && store.settingsTab == "plugins")) {
                                     Motion.animate(Motion.snappy) { store.settingsTab = item.id }
                                 }
                             }

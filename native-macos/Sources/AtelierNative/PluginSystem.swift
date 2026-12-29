@@ -36,8 +36,7 @@ struct PluginPermissions: Equatable {
         var out: [String] = []
         out.append(storage ? "存储" : "禁存储")
         out.append(promptInject ? "提示词注入" : "禁注入")
-        if writeData { out.append("写入数据") }
-        if modelCall { out.append("调用模型") }
+        if writeData { out.append("写入指引") }
         out.append(network.isEmpty ? "禁网络" : "网络: " + network.joined(separator: ","))
         return out
     }
@@ -109,6 +108,11 @@ struct PluginManifest: Equatable {
         guard !id.isEmpty, id.count <= 64 else { return false }
         let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
         return id.unicodeScalars.allSatisfy { allowed.contains($0) } && !id.hasPrefix(".")
+    }
+
+    /// 识别 SillyTavern 扩展清单（display_name / js），用于给出跨格式安装指引。
+    static func looksLikeSillyTavernManifest(_ dict: [String: Any]) -> Bool {
+        dict["id"] == nil && (dict["display_name"] != nil || dict["js"] != nil)
     }
 
     static func parse(_ raw: Any?) -> PluginManifest? {
@@ -587,7 +591,7 @@ final class PluginManager {
     func uninstall(_ id: String) {
         guard let store, let i = store.plugins.firstIndex(where: { $0.id == id }) else { return }
         guard !store.plugins[i].builtin else {
-            store.pluginNotice = "内置插件随灯下更新，不可删除（不属于酒馆插件）。"
+            store.pluginNotice = "内置插件随应用更新，不可删除。"
             return
         }
         instances.removeValue(forKey: id)
@@ -598,7 +602,7 @@ final class PluginManager {
         store.plugins.remove(at: i)
         store.pluginUpdates.removeValue(forKey: id)
         writeRegistry()
-        store.pluginNotice = "已卸载插件「\(id)」。"
+        store.pluginNotice = "已卸载原生插件「\(id)」。"
     }
 
     // MARK: 宿主操作与沙盒审计
@@ -878,8 +882,13 @@ final class PluginManager {
         guard let store, let pluginsRoot else { throw PluginInstallError.message("数据目录不可用") }
         let manifestURL = root.appendingPathComponent("manifest.json")
         guard let data = try? Data(contentsOf: manifestURL),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let manifest = PluginManifest.parse(dict) else {
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw PluginInstallError.message("无法读取 manifest.json")
+        }
+        guard let manifest = PluginManifest.parse(dict) else {
+            if PluginManifest.looksLikeSillyTavernManifest(dict) {
+                throw PluginInstallError.message("这是 SillyTavern 扩展清单（display_name / js），不是原生插件清单（id / name / version / entry），无法安装到原生插件沙盒。请改到「设置 → 扩展与插件 → SillyTavern 扩展」导入（仅限事件/文本类轻量扩展）。")
+            }
             throw PluginInstallError.message("manifest.json 无效：需要 id、name、version（以及 entry 脚本）")
         }
         let entryURL = root.appendingPathComponent(manifest.entry)
@@ -922,9 +931,9 @@ final class PluginManager {
             loadPluginIntoStore(at: idx)
             store.pluginUpdates.removeValue(forKey: manifest.id)
             if let err = store.plugins[idx].loadError {
-                store.pluginNotice = "已安装插件「\(manifest.name)」v\(manifest.version)，但加载出现错误：\(err)"
+                store.pluginNotice = "已安装原生插件「\(manifest.name)」v\(manifest.version)，但加载出现错误：\(err)"
             } else {
-                store.pluginNotice = "已安装插件「\(manifest.name)」v\(manifest.version)。"
+                store.pluginNotice = "已安装原生插件「\(manifest.name)」v\(manifest.version)。"
             }
             return store.plugins[idx]
         }
@@ -979,24 +988,32 @@ final class PluginManager {
         let tmp = fm.temporaryDirectory.appendingPathComponent("atelier-plugin-dl-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: tmp) }
         var attempts: [String] = []
+        var formatErrors: [String] = []
         // 1) 最新 Release（zipball_url）
         if let releaseZip = await PluginManager.fetchLatestReleaseZip(owner: owner, repo: repo) {
-            if let plugin = await downloadAndInstall(zipURL: releaseZip, to: tmp, sourceURL: normalized) {
-                return .success(plugin)
-            }
-            attempts.append("Release 包安装失败")
+            let r = await downloadAndInstall(zipURL: releaseZip, to: tmp, sourceURL: normalized)
+            if let plugin = r.plugin { return .success(plugin) }
+            let err = r.error ?? "未知错误"
+            attempts.append("Release 包：\(err)")
+            if !err.hasPrefix("HTTP ") && !err.hasPrefix("网络请求失败") { formatErrors.append(err) }
         } else {
-            attempts.append("没有可用 Release")
+            attempts.append("无 Release")
         }
-        // 2) 默认分支 main / master
+        // 2) 分支 main / master
         for branch in ["main", "master"] {
-            if let url = URL(string: "https://codeload.github.com/\(owner)/\(repo)/zip/refs/heads/\(branch)"),
-               let plugin = await downloadAndInstall(zipURL: url, to: tmp, sourceURL: normalized) {
-                return .success(plugin)
-            }
-            attempts.append("分支 \(branch) 不可用")
+            guard let url = URL(string: "https://codeload.github.com/\(owner)/\(repo)/zip/refs/heads/\(branch)") else { continue }
+            let r = await downloadAndInstall(zipURL: url, to: tmp, sourceURL: normalized)
+            if let plugin = r.plugin { return .success(plugin) }
+            let err = r.error ?? "下载失败"
+            attempts.append("分支 \(branch)：\(err)")
+            if !err.hasPrefix("HTTP ") && !err.hasPrefix("网络请求失败") { formatErrors.append(err) }
         }
-        let e = PluginInstallError.message("GitHub 安装失败（\(attempts.joined(separator: "、"))）。可能网络无法访问 GitHub，或在仓库页面下载 ZIP 后用「上传 ZIP」安装。")
+        if !formatErrors.isEmpty {
+            let e = PluginInstallError.message("GitHub 安装失败：\(formatErrors.first!)")
+            store.pluginNotice = e.localizedDescription
+            return .failure(e)
+        }
+        let e = PluginInstallError.message("GitHub 下载失败（\(attempts.joined(separator: "；"))）。可能网络无法访问 GitHub、仓库默认分支不是 main/master，或仓库为空。")
         store.pluginNotice = e.localizedDescription
         return .failure(e)
     }
@@ -1016,17 +1033,27 @@ final class PluginManager {
         return nil
     }
 
-    private func downloadAndInstall(zipURL: URL, to tmp: URL, sourceURL: String) async -> InstalledPlugin? {
+    private func downloadAndInstall(zipURL: URL, to tmp: URL, sourceURL: String) async -> (plugin: InstalledPlugin?, error: String?) {
         var req = URLRequest(url: zipURL, timeoutInterval: 25)
         req.setValue("Atelier", forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode), !data.isEmpty else { return nil }
+        guard let (data, resp) = try? await URLSession.shared.data(for: req) else {
+            return (nil, "网络请求失败（无法连接 GitHub 下载服务器）")
+        }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code) else { return (nil, "HTTP \(code)") }
+        guard !data.isEmpty else { return (nil, "下载内容为空") }
         let zipFile = tmp.appendingPathComponent("pkg-\(UUID().uuidString).zip")
-        try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)
-        guard (try? data.write(to: zipFile)) != nil else { return nil }
+        do { try fm.createDirectory(at: tmp, withIntermediateDirectories: true) } catch { return (nil, error.localizedDescription) }
+        guard (try? data.write(to: zipFile)) != nil else { return (nil, "写入临时文件失败") }
         let extractDir = tmp.appendingPathComponent("x-\(UUID().uuidString)", isDirectory: true)
-        guard (try? unzip(zipFile, to: extractDir)) != nil, let root = findPluginRoot(extractDir) else { return nil }
-        return try? installFromExtractedFolder(root, sourceURL: sourceURL, replaceBuiltin: false)
+        do {
+            try unzip(zipFile, to: extractDir)
+            guard let root = findPluginRoot(extractDir) else { return (nil, "压缩包内找不到 manifest.json") }
+            let plugin = try installFromExtractedFolder(root, sourceURL: sourceURL, replaceBuiltin: false)
+            return (plugin, nil)
+        } catch {
+            return (nil, error.localizedDescription)
+        }
     }
 
     /// 检查全部已安装插件的更新（GitHub 来源查询最新 Release tag）。
@@ -1034,7 +1061,7 @@ final class PluginManager {
         guard let store else { return }
         let candidates = store.plugins.filter { PluginManager.parseGitHubRepo($0.sourceURL) != nil }
         if candidates.isEmpty {
-            store.pluginNotice = "没有可从 GitHub 检查更新的第三方酒馆插件（内置插件随灯下更新）。"
+            store.pluginNotice = "没有可从 GitHub 检查更新的第三方原生插件（内置插件随应用更新）。"
             return
         }
         var found = 0

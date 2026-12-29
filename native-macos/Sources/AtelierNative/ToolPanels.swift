@@ -56,10 +56,11 @@ struct ToolPanelHomeView: View {
                 id: "plugin:\(p.id)",
                 title: p.panel?.title ?? p.manifest.name,
                 icon: p.panel?.icon ?? p.manifest.icon,
-                detail: "v\(p.manifest.version) 第三方酒馆插件"
+                detail: "v\(p.manifest.version) 原生插件"
             ))
         }
-        items.append(ToolPanelCardItem(id: "settings:plugins", title: "管理酒馆插件", icon: "puzzlepiece.extension.fill", detail: "安装、更新与卸载第三方插件"))
+        items.append(ToolPanelCardItem(id: "settings:plugins", title: "管理原生插件", icon: "puzzlepiece.extension.fill", detail: "安装、更新与卸载灯下 SDK 插件"))
+        items.append(ToolPanelCardItem(id: "settings:extensions", title: "SillyTavern 扩展", icon: "square.stack.3d.up.fill", detail: "酒馆扩展导入与兼容状态（\(store.extensions.filter { $0.isSillyTavern }.count) 个已安装）"))
         return items
     }
 
@@ -86,10 +87,10 @@ struct ToolPanelHomeView: View {
                     }
                     Spacer(minLength: 0)
                 }
-                section("内置插件", caption: "随应用内置，免安装，不属于酒馆插件", items: builtinItems)
+                section("内置插件", caption: "随应用内置，免安装", items: builtinItems)
                 section("叙事资料", caption: nil, items: libraryItems)
                 section("后台与诊断", caption: nil, items: coreItems)
-                section("酒馆插件", caption: "第三方安装的插件扩展", items: tavernPluginItems)
+                section("插件与扩展", caption: "原生插件与 SillyTavern 扩展分开管理", items: tavernPluginItems)
                 section("数据", caption: nil, items: dataItems)
             }
             .padding(14)
