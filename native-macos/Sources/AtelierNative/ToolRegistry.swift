@@ -586,23 +586,22 @@ extension Store {
             return lines.joined(separator: "\n")
 
         case "search_history":
-            guard let session = toolSession(sessionKey) else { return "__ERROR__当前没有会话" }
+            guard let session = currentSession else { return "当前没有打开的会话。" }
             let query = JSONField.string(args["query"]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !query.isEmpty else { return "__ERROR__query 不能为空" }
-            let limit = max(1, min(12, JSONField.int(args["limit"], default: 6)))
-            let active = activeHistoryMessages(for: session)
-            var hits: [String] = []
-            for (i, m) in active.enumerated() {
-                let text = MessageTextSanitizer.displayText(m.content)
-                guard let range = text.range(of: query, options: [.caseInsensitive]) else { continue }
-                let lo = text.index(range.lowerBound, offsetBy: -60, limitedBy: text.startIndex) ?? text.startIndex
-                let hi = text.index(range.upperBound, offsetBy: 80, limitedBy: text.endIndex) ?? text.endIndex
-                let snippet = text[lo..<hi].replacingOccurrences(of: "\n", with: " ")
-                let who = m.role == "user" ? "玩家" : "角色"
-                hits.append("消息 #\(i + 1)（\(who)）：…\(snippet)…")
-                if hits.count >= limit { break }
+            guard !query.isEmpty else { return "请提供检索关键词 query。" }
+            let limit = max(1, min(20, JSONField.int(args["limit"], default: 8)))
+            let hits = MemoryUpgradeEngine.searchLongTermHistory(query: query, messages: session.messages, limit: limit)
+            guard !hits.isEmpty else { return "未检索到与「\(query)」相关的历史消息（已检索全部 \(session.messages.count) 条未删除消息，含压缩折叠部分）。" }
+            let compactedIds = Set(activeHistoryMessages(for: session).map { $0.id })
+            let lines = hits.map { item -> String in
+                let m = item.message
+                let idx = session.messages.firstIndex(where: { $0.id == m.id }).map { $0 + 1 } ?? 0
+                let folded = compactedIds.contains(m.id) ? "已折叠进摘要，原文可追溯" : "近期上下文内"
+                let preview = MessageTextSanitizer.displayText(m.content).replacingOccurrences(of: "\n", with: " ").prefix(220)
+                return "[\(idx)] \(m.role == "user" ? "玩家" : "角色") · BM25 得分 \(String(format: "%.2f", item.score)) · \(folded) · id=\(m.id)\n  \(preview)"
             }
-            return hits.isEmpty ? "未找到包含「\(query)」的历史消息。" : hits.joined(separator: "\n")
+            return "长局全文检索「\(query)」命中 \(hits.count) 条（含已被上下文压缩折叠的历史原文）：\n" + lines.joined(separator: "\n")
+
 
         case "get_vars":
             guard let session = toolSession(sessionKey) else { return "__ERROR__当前没有会话" }

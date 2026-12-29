@@ -86,7 +86,7 @@ enum AgentLoop {
         trace box: TraceBox
     ) async throws -> AgentRunResult {
         let proto = config.provider.protocolName.lowercased()
-        let supportsNativeTools = (proto == "openai" || proto.isEmpty)
+        let supportsNativeTools = (proto == "openai" || proto.isEmpty || proto == "deepseek" || proto == "openrouter")
         if supportsNativeTools {
             do {
                 return try await runNative(config: config, systemPrompt: systemPrompt, history: history, sessionKey: sessionKey, sink: sink, store: store, trace: box)

@@ -110,6 +110,8 @@ extension Store {
         settings["embeddingModel"] = embeddingModel
         settings["quickReplies"] = quickReplies.map { $0.toDict() }
         settings["quickReplyBarVisible"] = quickReplyBarVisible
+        settings["preSendGate"] = preSendGateSettings.toDict()
+        settings["candidateDisplayMode"] = candidateDisplayMode
         settings["loreScanDepth"] = loreScanDepth
         settings["loreBudgetRatio"] = loreBudgetRatio
         settings["loreMaxEntries"] = loreMaxEntries

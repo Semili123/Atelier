@@ -139,7 +139,9 @@ extension Store {
                     guard let self else { return }
                     guard let idx = self.sessions.firstIndex(where: { $0.key == key }) else { self.isMemoryBusy = false; return }
                     let existing = self.sessions[idx].memoryBook
-                    let newFacts = MemoryEngine.parseFacts(raw, existing: existing)
+                    self.recordMemorySnapshot(sessionKey: key, label: "记忆提取前自动快照", force: true)
+                    let parsedNew = MemoryEngine.parseFacts(raw, existing: existing)
+                    let newFacts = MemoryUpgradeEngine.assignSourceMessageIds(facts: parsedNew, in: self.sessions[idx].messages)
                     self.sessions[idx].memoryBook = MemoryEngine.deduplicateFacts(existing + newFacts)
                     self.sessions[idx].updatedAt = isoNowString()
                     _ = self.persistSession(key: key)

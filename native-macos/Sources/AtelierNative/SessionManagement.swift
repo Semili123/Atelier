@@ -62,6 +62,7 @@ extension Store {
             selectedSessionKey = nil
             sidebarSelection = nil
         }
+        syncStructuredCandidatesForCurrentSession()
     }
 
     // MARK: - 会话身份宏（{{user}} / <user> / {{char}}）
@@ -107,7 +108,11 @@ extension Store {
         copyMessages: [ChatMessage]? = nil,
         copyMemorySummary: String = "",
         copyMemoryBook: [MemoryFact] = [],
-        presetId overridePreset: String? = nil
+        presetId overridePreset: String? = nil,
+        copyScriptState: ScriptSessionState? = nil,
+        copyCompassState: CompassState? = nil,
+        copyFatePoints: Int? = nil,
+        copyMemorySnapshots: [MemoryRoundSnapshot]? = nil
     ) -> String? {
         ShardIO.lock.lock()
         defer { ShardIO.lock.unlock() }
@@ -143,6 +148,10 @@ extension Store {
         if !title.isEmpty { current["title"] = title }
         if !copyMemorySummary.isEmpty { current["memorySummary"] = copyMemorySummary }
         if !copyMemoryBook.isEmpty { current["memoryBook"] = ShardParsing.memoryBookDicts(copyMemoryBook) }
+        if let ss = copyScriptState { current["scriptState"] = ss.toDict() }
+        if let cs = copyCompassState, !cs.routes.isEmpty { current["compassState"] = cs.toDict() }
+        if let fp = copyFatePoints { current["fatePoints"] = fp }
+        if let ms = copyMemorySnapshots, !ms.isEmpty { current["memorySnapshots"] = ms.map { $0.toDict() } }
         file["current"] = current
         guard writeSessionShard(file, for: characterId) else { return nil }
         let key = "\(characterId):\(sid)"
@@ -176,7 +185,11 @@ extension Store {
             copyMessages: prefix,
             copyMemorySummary: session.memorySummary,
             copyMemoryBook: session.memoryBook,
-            presetId: session.presetId
+            presetId: session.presetId,
+            copyScriptState: session.scriptState,
+            copyCompassState: session.compassState,
+            copyFatePoints: session.fatePoints,
+            copyMemorySnapshots: session.memorySnapshots
         )
     }
 
@@ -200,7 +213,11 @@ extension Store {
             copyMessages: prefix,
             copyMemorySummary: session.memorySummary,
             copyMemoryBook: session.memoryBook,
-            presetId: session.presetId
+            presetId: session.presetId,
+            copyScriptState: session.scriptState,
+            copyCompassState: session.compassState,
+            copyFatePoints: session.fatePoints,
+            copyMemorySnapshots: session.memorySnapshots
         )
     }
 
@@ -439,7 +456,9 @@ extension Store {
             mvuSnapshotJSON: mvuSnapshotJSON(of: session),
             guideQueue: session.guideQueue,
             compactedThroughMessageId: session.compactedThroughMessageId,
-            autoCheckResults: session.autoCheckResults
+            autoCheckResults: session.autoCheckResults,
+            scriptState: session.scriptState,
+            compassState: session.compassState
         )
     }
 
@@ -509,6 +528,8 @@ extension Store {
         s.guideQueue = target.guideQueue
         s.compactedThroughMessageId = target.compactedThroughMessageId
         s.autoCheckResults = target.autoCheckResults
+        s.scriptState = target.scriptState
+        s.compassState = target.compassState
         if let mvuJSON = target.mvuSnapshotJSON {
             _ = restoreMvuSnapshotJSON(mvuJSON, into: &s)
         } else {
@@ -544,6 +565,8 @@ extension Store {
         s.guideQueue = undo.guideQueue
         s.compactedThroughMessageId = undo.compactedThroughMessageId
         s.autoCheckResults = undo.autoCheckResults
+        s.scriptState = undo.scriptState
+        s.compassState = undo.compassState
         if let mvuJSON = undo.mvuSnapshotJSON {
             _ = restoreMvuSnapshotJSON(mvuJSON, into: &s)
         } else {

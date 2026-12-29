@@ -15,6 +15,8 @@ struct BackgroundTasksView: View {
                 engineSection
                 tasksSection
                 autoCheckSection
+                PreSendGateSettingsCard()
+
                 compactionSection
                 guideSection
             }

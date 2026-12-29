@@ -34,7 +34,10 @@ struct ToolPanelHomeView: View {
             ToolPanelCardItem(id: "cardMemories", title: "改卡记忆", icon: "clock.arrow.circlepath", detail: "角色卡保存快照与一键恢复"),
             ToolPanelCardItem(id: "guide", title: "Guide 库", icon: "text.bubble.fill", detail: "剧情指引模板与当前队列"),
             ToolPanelCardItem(id: "regex", title: "正则库", icon: "curlybraces", detail: "显示与提示词清洗规则模板"),
-            ToolPanelCardItem(id: "skill", title: "Skill 库", icon: "books.vertical.fill", detail: "内置写作指南与自定义 Skill")
+            ToolPanelCardItem(id: "skill", title: "Skill 库", icon: "books.vertical.fill", detail: "内置写作指南与自定义 Skill"),
+            ToolPanelCardItem(id: "script", title: "剧本模式", icon: "book.closed", detail: "小说按章/按量切片、逐拍推进与偏离度报告"),
+            ToolPanelCardItem(id: "compass", title: "剧情罗盘", icon: "safari", detail: "明线暗线、盲盒暗线不泄底、候选角标与分叉试玩"),
+            ToolPanelCardItem(id: "cardFoundry", title: "造卡与 MVU", icon: "person.text.rectangle", detail: "小说/想法自动拆卡、卡转 MVU 变量与状态栏")
         ]
     }
 
@@ -194,6 +197,9 @@ struct ToolPanelDetailView: View {
                 case "cardMemories": CardMemoryPanel()
                 case "regex": RegexLibraryPanel()
                 case "skill": SkillLibraryPanel()
+            case "script": ScriptModePanel()
+            case "compass": StoryCompassPanel()
+            case "cardFoundry": CardFoundryPanel()
                 case "director": SideDirectorPanel()
                 default:
                     if let id = store.activeToolPanel, id.hasPrefix("plugin:") {

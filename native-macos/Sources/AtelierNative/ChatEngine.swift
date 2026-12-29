@@ -73,7 +73,7 @@ enum ChatEngineError: LocalizedError {
         case .missingBaseURL: return "当前接口未配置 Base URL，请检查 meta.json 或设置页。"
         case .missingModel: return "当前没有可用模型。"
         case .missingAPIKey: return "未找到接口密钥。请打开设置 → 模型与 API 填入 API Key。"
-        case .unsupportedProtocol(let p): return "当前原生对话暂不支持协议「\(p)」，请使用 OpenAI 兼容 / Ollama / Anthropic 接口。"
+        case .unsupportedProtocol(let p): return "当前原生对话暂不支持协议「\(p)」，请使用 OpenAI 兼容 / DeepSeek / OpenRouter / Azure / Gemini / Vertex / Ollama / Anthropic 接口。"
         case .invalidURL(let raw): return "接口地址无效：\(raw)"
         case .http(let status, let body):
             let cleaned = body.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
@@ -343,6 +343,10 @@ enum ChatEngine {
                         try await streamOllama(config: config, messages: messages) { continuation.yield($0) }
                     case "anthropic":
                         try await streamAnthropic(config: config, messages: messages) { continuation.yield($0) }
+                    case "deepseek", "openrouter", "azure":
+                        try await ProviderAdapters.streamOpenAICompatible(config: config, messages: messages) { continuation.yield($0) }
+                    case "gemini", "vertex":
+                        try await ProviderAdapters.streamGemini(config: config, messages: messages) { continuation.yield($0) }
                     default:
                         throw ChatEngineError.unsupportedProtocol(config.provider.protocolName)
                     }
@@ -490,6 +494,10 @@ enum ChatEngine {
             return try await completeOllama(config: config, messages: messages)
         case "anthropic":
             return try await completeAnthropic(config: config, messages: messages)
+        case "deepseek", "openrouter", "azure":
+            return try await ProviderAdapters.completeOpenAICompatible(config: config, messages: messages)
+        case "gemini", "vertex":
+            return try await ProviderAdapters.completeGemini(config: config, messages: messages)
         default:
             throw ChatEngineError.unsupportedProtocol(config.provider.protocolName)
         }
@@ -515,8 +523,12 @@ enum ChatEngine {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         var urlString = base + "/models"
         switch proto {
-        case "openai", "":
+        case "openai", "", "deepseek", "openrouter":
             break
+        case "azure":
+            if let u = ProviderAdapters.azureModelsURL(base: base) { urlString = u.absoluteString } else { urlString = base + "/models" }
+        case "gemini", "vertex":
+            return try await ProviderAdapters.fetchGeminiModels(base: base, apiKey: key)
         case "ollama":
             urlString = base + "/api/tags"
         case "anthropic":
@@ -532,6 +544,8 @@ enum ChatEngine {
         if proto == "anthropic" {
             req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
             if !key.isEmpty { req.setValue(key, forHTTPHeaderField: "x-api-key") }
+        } else if proto == "azure" {
+            if !key.isEmpty { req.setValue(key, forHTTPHeaderField: "api-key") }
         } else if !key.isEmpty {
             req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
@@ -551,7 +565,8 @@ enum ChatEngine {
             } else {
                 name = ""
             }
-            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            var trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if proto == "gemini" || proto == "vertex", trimmed.hasPrefix("models/") { trimmed = String(trimmed.dropFirst("models/".count)) }
             if !trimmed.isEmpty && !result.contains(trimmed) { result.append(trimmed) }
         }
         guard !result.isEmpty else {

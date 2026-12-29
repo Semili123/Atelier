@@ -1110,6 +1110,7 @@ struct MemoryRAGSettingsBody: View {
                     }
                 }
             }
+            MemoryUpgradePanel()
             HStack(spacing: 8) {
                 TextField("手动添加一条记忆事实", text: $newFact)
                     .textFieldStyle(.plain)

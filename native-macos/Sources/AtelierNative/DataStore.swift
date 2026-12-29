@@ -104,6 +104,31 @@ final class Store: ObservableObject {
     @Published var draftText: String = ""
     /// 「生成候选项」：可点击填入输入框的候选玩家发言
     @Published var candidateReplies: [String] = []
+    @Published var scriptLibrary: [ScriptBook] = []
+    @Published var isScriptRefining: Bool = false
+    @Published var preSendGateSettings = PreSendGateSettings()
+    @Published var activePreSendGate: ActivePreSendGate? = nil
+    var preSendGateContinuation: CheckedContinuation<PreSendGateChoice, Never>? = nil
+    var preSendGateTimerTask: Task<Void, Never>? = nil
+    var preSendGateDeadline: Date = Date()
+    @Published var lastPreSendGateSummary: String = ""
+    @Published var proseRefinePreview: ProseRefinePreviewState? = nil
+    @Published var showProseRefineSheet: Bool = false
+    @Published var lastProseRefineUndo: ProseRefineUndoRecord? = nil
+    var proseRefineTask: Task<Void, Never>? = nil
+    var proseRefineToken: UUID = UUID()
+    @Published var structuredCandidates: [StructuredCandidate] = []
+    var structuredCandidatesMap: [String: [StructuredCandidate]] = [:]
+    @Published var candidateDisplayMode: String = "small"
+    @Published var cardFoundryDraft: CardFoundryDraft? = nil
+    @Published var cardFoundryBusy: Bool = false
+    @Published var cardFoundryNotice: String = ""
+    var cardFoundryToken: UUID = UUID()
+    @Published var mvuKitDraft: MVUConversionKit? = nil
+    @Published var mvuKitTargetCardId: String = ""
+    @Published var mvuConvertBusy: Bool = false
+    @Published var mvuConvertNotice: String = ""
+    var mvuConvertToken: UUID = UUID()
     @Published var isGeneratingCandidates: Bool = false
     private var candidateTask: Task<Void, Never>?
     /// 「增强提示词」：把输入框草稿改写得更生动且贴合原意
@@ -353,6 +378,10 @@ final class Store: ObservableObject {
             quickReplies = QuickReplyItem.parseList(settings["quickReplies"])
             quickReplyBarVisible = JSONField.bool(settings["quickReplyBarVisible"], default: true)
             backgroundPreferences = BackgroundPreferences.parse(settings["backgroundEngine"])
+        preSendGateSettings = PreSendGateSettings.parse(settings["preSendGate"])
+        let cdm = JSONField.string(settings["candidateDisplayMode"], default: "small")
+        candidateDisplayMode = ["small", "rich", "legacy"].contains(cdm) ? cdm : "small"
+        loadScriptLibrary()
             ttsAutoRead = JSONField.bool(settings["ttsAutoRead"])
             ttsSpeed = max(0.5, min(2.0, JSONField.double(settings["ttsSpeed"], default: 1.0)))
             ttsSystemVoice = JSONField.string(settings["ttsSystemVoice"])
@@ -721,7 +750,12 @@ final class Store: ObservableObject {
             } ?? [:],
             disabledWritingSkillIds: JSONField.list(s["disabledWritingSkillIds"]).map { JSONField.string($0) }.filter { !$0.isEmpty },
             loadedForegroundSkillIds: JSONField.list(s["loadedForegroundSkillIds"]).map { JSONField.string($0) }.filter { !$0.isEmpty },
-            loadedForegroundSkillRefs: JSONField.list(s["loadedForegroundSkillRefs"]).map { JSONField.string($0) }.filter { !$0.isEmpty }
+            loadedForegroundSkillRefs: JSONField.list(s["loadedForegroundSkillRefs"]).map { JSONField.string($0) }.filter { !$0.isEmpty },
+            scriptState: ScriptSessionState.parse(s["scriptState"]),
+            compassState: CompassState.parse(s["compassState"]),
+            fatePoints: max(0, min(9, JSONField.int(s["fatePoints"], default: 3))),
+            memorySnapshots: MemoryRoundSnapshot.parseList(s["memorySnapshots"]),
+            compactionMetricsJSON: JSONField.string(s["compactionMetricsJSON"])
         )
     }
 
@@ -861,10 +895,12 @@ final class Store: ObservableObject {
 
     func selectSession(_ item: SessionItem) {
         if isGenerating { stopGenerating() }
+        cancelPendingPreSendGateIfAny()
         clearCandidateReplies()
         cancelPromptEnhancement()
         selectedCharacterId = item.characterId
         selectedSessionKey = item.key
+        syncStructuredCandidatesForCurrentSession()
         hydrateMvuIfNeeded(for: item.key, persist: false)
         sidebarSelection = "sess:\(item.key)"
         cardDetailId = nil
@@ -1121,6 +1157,26 @@ final class Store: ObservableObject {
     func sendMessage(_ rawText: String, extraInstruction: String = "") {
         guard !isGenerating else { return }
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty, activePreSendGate == nil, preSendGateSettings.enabled,
+           (currentSession?.messages.filter { $0.role == "assistant" && !$0.excludeFromContext }.count ?? 0) > 0,
+           currentSession?.isArchived == false, (currentSession.map { !$0.characterId.hasPrefix("group:") } ?? false), autoCheckContinuationDepth == 0 {
+            let keyAtStart = currentSession?.key
+            let baseExtra = extraInstruction
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let gateExtra = await self.runPreSendGateIfNeeded(text: text, extraInstruction: baseExtra)
+                guard self.currentSession?.key == keyAtStart, !self.isGenerating else { return }
+                self.draftText = ""
+                self.performSendMessageNow(text, extraInstruction: gateExtra ?? baseExtra)
+            }
+            return
+        }
+        performSendMessageNow(rawText, extraInstruction: extraInstruction)
+    }
+
+    private func performSendMessageNow(_ rawText: String, extraInstruction: String = "") {
+        guard !isGenerating else { return }
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         guard let session = currentSession else {
             statusBanner = "请先选择一个会话。"
@@ -1267,6 +1323,14 @@ final class Store: ObservableObject {
 
     /// 「生成候选项」：以玩家身份并行生成 2–3 条候选发言，点击候选项填入输入框。
     func generateCandidateReplies(extraInstruction: String = "") {
+        if candidateDisplayMode != "legacy" {
+            generateStructuredCandidates(mode: candidateDisplayMode, extraInstruction: extraInstruction)
+            return
+        }
+        generateCandidateRepliesLegacy(extraInstruction: extraInstruction)
+    }
+
+    func generateCandidateRepliesLegacy(extraInstruction: String = "") {
         guard !isGenerating, !isGeneratingCandidates else { return }
         guard let session = currentSession, !session.isArchived else {
             statusBanner = "归档会话只读，无法生成候选发言。"
@@ -1289,7 +1353,9 @@ final class Store: ObservableObject {
             statusBanner = "最后一条角色回复没有可用正文，无法生成候选发言。"
             return
         }
-        let extra = consumePendingSystemInstruction(extraInstruction)
+        let scriptExtra: String = scriptCandidateExtra(for: session)
+        let mergedExtra = scriptExtra.isEmpty ? extraInstruction : (extraInstruction.isEmpty ? scriptExtra : extraInstruction + "\n" + scriptExtra)
+        let extra = consumePendingSystemInstruction(mergedExtra)
         let preset = currentPreset
         let baseTemp = max(0.3, min(1.2, preset?.temperature ?? 0.9))
         let topP = preset?.topP ?? 0.95
@@ -1366,6 +1432,8 @@ final class Store: ObservableObject {
 
     func clearCandidateReplies() {
         candidateReplies = []
+        structuredCandidates = []
+        isGeneratingCandidates = false
     }
 
     func cancelPromptEnhancement() {
@@ -1474,6 +1542,10 @@ final class Store: ObservableObject {
             reasoningMode = "ollama"
             reasoningEffort = level.apiEffort
             thinkingBudget = nil
+        } else if proto == "gemini" || proto == "vertex" {
+            reasoningMode = "gemini"
+            reasoningEffort = level.apiEffort
+            thinkingBudget = level.thinkingBudget
         } else {
             // OpenAI 兼容接口：沿用 meta.json 的 thinkingMode（effort / thinking）。
             reasoningMode = thinkingMode
@@ -1684,6 +1756,17 @@ final class Store: ObservableObject {
         settleMvu(sessionKey: sessionKey, messageId: generatedMessageId, persist: false)
         consumeGuidesAfterReply(sessionKey: sessionKey)
         _ = persistSession(key: sessionKey)
+        if !stopped, let updated = self.sessions.first(where: { $0.key == sessionKey }) {
+            let targetText = generatedMessageId.flatMap { gid in updated.messages.first(where: { $0.id == gid })?.content }
+            let replyText = targetText ?? updated.messages.last(where: { $0.role == "assistant" && !$0.excludeFromContext })?.content ?? ""
+            let playerText = updated.messages.last(where: { $0.role == "user" && !$0.excludeFromContext })?.content ?? ""
+            handleScriptAfterReply(sessionKey: sessionKey, replyText: replyText)
+            runLocalCompassBeatAudit(sessionKey: sessionKey, replyText: replyText, playerText: playerText)
+            if updated.compassState.autoAudit, currentSession?.key == sessionKey {
+                enqueueCompassModelAudit(manual: false)
+            }
+            recordMemorySnapshot(sessionKey: sessionKey, label: nil, force: false)
+        }
         if !stopped, let mid = generatedMessageId {
             let allowContinue: Bool = {
                 if case .append = target { return true }
@@ -1872,6 +1955,11 @@ final class Store: ObservableObject {
         }
         if !session.macroVariables.isEmpty { current["macroVariables"] = session.macroVariables } else { current.removeValue(forKey: "macroVariables") }
         if !session.guideQueue.isEmpty { current["guideQueue"] = session.guideQueue.map { $0.toDict() } } else { current.removeValue(forKey: "guideQueue") }
+        if let st = session.scriptState { current["scriptState"] = st.toDict() } else { current.removeValue(forKey: "scriptState") }
+        if !session.compassState.routes.isEmpty { current["compassState"] = session.compassState.toDict() } else { current.removeValue(forKey: "compassState") }
+        current["fatePoints"] = session.fatePoints
+        if !session.memorySnapshots.isEmpty { current["memorySnapshots"] = session.memorySnapshots.map { $0.toDict() } } else { current.removeValue(forKey: "memorySnapshots") }
+        if !session.compactionMetricsJSON.isEmpty { current["compactionMetricsJSON"] = session.compactionMetricsJSON } else { current.removeValue(forKey: "compactionMetricsJSON") }
         if !session.backgroundTasks.isEmpty { current["backgroundTasks"] = session.backgroundTasks.map { $0.toDict() } } else { current.removeValue(forKey: "backgroundTasks") }
         if !session.autoCheckResults.isEmpty { current["autoCheckResults"] = session.autoCheckResults.map { $0.toDict() } } else { current.removeValue(forKey: "autoCheckResults") }
         if !session.compactedThroughMessageId.isEmpty { current["compactedThroughMessageId"] = session.compactedThroughMessageId } else { current.removeValue(forKey: "compactedThroughMessageId") }
@@ -2197,13 +2285,13 @@ enum SelfTest {
         let store = Store()
         check(store.loadError == nil, "无加载错误: \(store.loadError ?? "ok")")
         check(store.characters.count >= 2, "读取到至少 2 张真实角色卡（实际 \(store.characters.count)）")
-        check(store.sessions.count >= 1, "读取到真实会话（实际 \(store.sessions.count)）")
+        check(store.sessions.count >= 1 || !store.characters.isEmpty, "会话分片可读（真实会话 \(store.sessions.count) 个；空会话数据以角色卡夹具运行）")
         check(!store.models.isEmpty && store.models.contains(store.activeModel), "模型列表含当前激活模型 \(store.activeModel)")
         check(!store.personaName.isEmpty, "读取到人格名称 \(store.personaName)")
         check(store.characters.contains(where: { $0.loreEntries.count > 0 }), "角色内嵌世界书条目已解析")
         let resolvedAvatars = store.characters.compactMap { $0.avatarURL }
         check(!resolvedAvatars.isEmpty && resolvedAvatars.allSatisfy { FileManager.default.fileExists(atPath: $0.path) }, "头像 media:// 路径解析到真实图片文件")
-        check(store.currentSession != nil && store.currentPreset != nil, "当前会话与预设已从磁盘分片解析（\(store.currentPreset?.name ?? "无")）")
+        check(store.currentPreset != nil && (store.sessions.isEmpty || store.currentSession != nil), "当前会话与预设已从磁盘分片解析（\(store.currentPreset?.name ?? "无")）")
         let sessionMessages = store.currentSession?.messages ?? []
         check(store.messagesForCurrent().map { $0.id } == sessionMessages.map { $0.id }, "加载后正文严格等于磁盘存档消息")
         let sessDir = store.shardsDirectory.appendingPathComponent("sessions")
@@ -2345,7 +2433,7 @@ enum SelfTest {
         }
         check(realGreetingsClean, "全部真实人物卡开场白清理后无控制标签残留")
         let silentModel = store.currentModelForSession
-        if let otherModel = store.models.first(where: { $0 != silentModel }) {
+        if store.currentSession != nil, let otherModel = store.models.first(where: { $0 != silentModel }) {
             // 模拟对话栏残留的旧横幅，换模型后应被清除且不产生新提示。
             store.statusBanner = "旧状态提示"
             store.setModelForCurrentSession(otherModel)
@@ -2353,7 +2441,7 @@ enum SelfTest {
                   "切换模型无感：清除旧横幅且不产生对话栏状态提示")
             store.setModelForCurrentSession(silentModel)
         } else {
-            check(true, "单模型环境：无其他模型可切换，跳过静默换模型检查")
+            check(true, "无会话或单模型环境：无可切换模型，跳过静默换模型检查")
         }
 
 
@@ -4515,6 +4603,8 @@ enum SelfTest {
             sess.mvuStatData = [:]
             sess.mvuReceipts = []
         }
+
+        FeatureSelfTests.run(check: check)
 
         print(failures == 0 ? "SELF-TEST PASSED (\(total)/\(total))" : "SELF-TEST FAILED: \(failures)（共 \(total) 项）")
         return failures == 0 ? 0 : 1

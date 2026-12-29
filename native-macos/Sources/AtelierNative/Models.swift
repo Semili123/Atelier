@@ -239,6 +239,8 @@ struct TimelineCheckpoint: Identifiable, Hashable {
     var guideQueue: [GuideItem] = []
     var compactedThroughMessageId: String = ""
     var autoCheckResults: [AutoCheckResult] = []
+    var scriptState: ScriptSessionState? = nil
+    var compassState: CompassState = CompassState()
 }
 
 struct SessionTimeline: Hashable {
@@ -282,6 +284,16 @@ struct SessionItem: Identifiable, Hashable {
     var loadedForegroundSkillIds: [String] = []
     /// 已读取的前台 Skill 参考文件，格式 "<skillId>|<references/xxx.md>"
     var loadedForegroundSkillRefs: [String] = []
+    /// A1 剧本模式会话进度
+    var scriptState: ScriptSessionState? = nil
+    /// A2 剧情罗盘 2.0 路线与核对状态
+    var compassState: CompassState = CompassState()
+    /// A3 本局命运点（用于发前闸门重投）
+    var fatePoints: Int = 3
+    /// A6 记忆簿按轮快照（最近 30 条）
+    var memorySnapshots: [MemoryRoundSnapshot] = []
+    /// A6 最近一次上下文压缩质量指标 JSON
+    var compactionMetricsJSON: String = ""
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)

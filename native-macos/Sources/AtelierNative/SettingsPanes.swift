@@ -240,7 +240,7 @@ struct ModelSettingsPane: View {
             Divider()
             Menu {
                 Section("常用云端") {
-                    ForEach(ProviderTemplate.all.filter { ["deepseek", "openai", "anthropic", "openrouter", "gemini", "siliconflow"].contains($0.id) }) { t in
+                    ForEach(ProviderTemplate.all.filter { ["deepseek", "openai", "anthropic", "openrouter", "gemini", "azure", "vertex", "siliconflow"].contains($0.id) }) { t in
                         Button { beginNew(template: t) } label: { Label(t.name, systemImage: t.symbol) }
                     }
                 }
@@ -424,7 +424,7 @@ struct ModelSettingsPane: View {
     }
 
     private var connectionCard: some View {
-        SettingsCard("连接配置", subtitle: "兼容 OpenAI / Anthropic / Ollama。API Key 保存在本机数据目录的 native-api-keys.json（权限 0600，仅当前用户可读），不读取 macOS 钥匙串，也不随备份导出。", icon: "link") {
+        SettingsCard("连接配置", subtitle: "原生支持 OpenAI 兼容 / DeepSeek / OpenRouter / Anthropic / Azure / Gemini / Vertex / Ollama。API Key 保存在本机数据目录的 native-api-keys.json（权限 0600，仅当前用户可读），不读取 macOS 钥匙串，也不随备份导出。", icon: "link") {
             VStack(alignment: .leading, spacing: 10) {
                 fieldRow("显示名称") {
                     TextField("", text: $draftName, prompt: Text("如 DeepSeek / 公司中转 / Ollama"))
@@ -433,13 +433,13 @@ struct ModelSettingsPane: View {
                 }
                 fieldRow("协议") {
                     Picker("协议", selection: $draftProtocol) {
-                        Text("OpenAI 兼容").tag("openai")
-                        Text("Anthropic").tag("anthropic")
-                        Text("Ollama").tag("ollama")
+                        ForEach(ProviderAdapters.allProtocolIds, id: \.self) { pid in
+                            Text(ProviderAdapters.protocolLabel(pid)).tag(pid)
+                        }
                     }
                     .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 300, alignment: .leading)
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: 240, alignment: .leading)
                 }
                 fieldRow("Base URL") {
                     TextField("", text: $draftBaseURL, prompt: Text(baseURLPlaceholder))
@@ -756,10 +756,12 @@ struct ModelSettingsPane: View {
     }
 
     private var baseURLPlaceholder: String {
+        let preset = ProviderAdapters.defaultBaseURL(for: draftProtocol)
+        if !preset.isEmpty { return preset }
         switch draftProtocol {
         case "anthropic": return "https://api.anthropic.com"
         case "ollama": return "http://localhost:11434"
-        default: return "https://api.deepseek.com/v1"
+        default: return "https://api.openai.com/v1"
         }
     }
 
@@ -799,12 +801,7 @@ struct ModelSettingsPane: View {
     }
 
     private func protocolLabel(_ raw: String) -> String {
-        switch raw.lowercased() {
-        case "openai", "": return "OpenAI 兼容"
-        case "anthropic": return "Anthropic"
-        case "ollama": return "Ollama"
-        default: return raw
-        }
+        ProviderAdapters.protocolLabel(raw)
     }
 
     /// 去重时保持 API 返回/用户维护的原始顺序，不做排序。

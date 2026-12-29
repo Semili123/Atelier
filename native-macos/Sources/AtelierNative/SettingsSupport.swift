@@ -187,11 +187,13 @@ struct ProviderTemplate: Identifiable, Hashable {
     let hint: String
 
     static let all: [ProviderTemplate] = [
-        ProviderTemplate(id: "deepseek", name: "DeepSeek", protocolName: "openai", baseURL: "https://api.deepseek.com/v1", models: ["deepseek-chat", "deepseek-reasoner"], symbol: "sparkle", hint: "OpenAI 兼容"),
+        ProviderTemplate(id: "deepseek", name: "DeepSeek", protocolName: "deepseek", baseURL: "https://api.deepseek.com/v1", models: ["deepseek-chat", "deepseek-reasoner"], symbol: "sparkle", hint: "DeepSeek 官方直连"),
+        ProviderTemplate(id: "azure", name: "Azure OpenAI", protocolName: "azure", baseURL: "https://your-resource.openai.azure.com", models: ["gpt-4o", "gpt-4.1"], symbol: "cloud.fill", hint: "Azure 部署与 api-key 认证"),
+        ProviderTemplate(id: "vertex", name: "Google Vertex AI", protocolName: "vertex", baseURL: "https://aiplatform.googleapis.com/v1/publishers/google", models: ["gemini-2.5-pro", "gemini-2.5-flash"], symbol: "triangle.fill", hint: "Vertex AI Express / Gemini 接口"),
         ProviderTemplate(id: "openai", name: "OpenAI", protocolName: "openai", baseURL: "https://api.openai.com/v1", models: ["gpt-4.1", "gpt-4.1-mini", "gpt-4o"], symbol: "circle.hexagongrid.fill", hint: "官方 OpenAI 接口"),
         ProviderTemplate(id: "anthropic", name: "Anthropic", protocolName: "anthropic", baseURL: "https://api.anthropic.com", models: ["claude-sonnet-4-5", "claude-haiku-4-5"], symbol: "a.circle.fill", hint: "Claude 原生协议"),
-        ProviderTemplate(id: "openrouter", name: "OpenRouter", protocolName: "openai", baseURL: "https://openrouter.ai/api/v1", models: ["openai/gpt-4o-mini", "anthropic/claude-3.5-sonnet"], symbol: "arrow.triangle.branch", hint: "聚合多家模型"),
-        ProviderTemplate(id: "gemini", name: "Google Gemini", protocolName: "openai", baseURL: "https://generativelanguage.googleapis.com/v1beta/openai", models: ["gemini-2.0-flash", "gemini-2.5-pro"], symbol: "diamond.fill", hint: "OpenAI 兼容端点"),
+        ProviderTemplate(id: "openrouter", name: "OpenRouter", protocolName: "openrouter", baseURL: "https://openrouter.ai/api/v1", models: ["openai/gpt-4o-mini", "anthropic/claude-3.5-sonnet", "deepseek/deepseek-chat"], symbol: "arrow.triangle.branch", hint: "聚合多家模型（带归属头）"),
+        ProviderTemplate(id: "gemini", name: "Google Gemini", protocolName: "gemini", baseURL: "https://generativelanguage.googleapis.com/v1beta", models: ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"], symbol: "diamond.fill", hint: "Gemini 原生 generateContent 协议"),
         ProviderTemplate(id: "siliconflow", name: "硅基流动", protocolName: "openai", baseURL: "https://api.siliconflow.cn/v1", models: ["deepseek-ai/DeepSeek-V3", "Qwen/Qwen2.5-72B-Instruct"], symbol: "bolt.fill", hint: "国内 OpenAI 兼容"),
         ProviderTemplate(id: "ollama", name: "Ollama", protocolName: "ollama", baseURL: "http://localhost:11434", models: ["qwen2.5:7b", "llama3.1:8b"], symbol: "desktopcomputer", hint: "本地推理，无需 Key"),
         ProviderTemplate(id: "lmstudio", name: "LM Studio", protocolName: "openai", baseURL: "http://localhost:1234/v1", models: [], symbol: "cube.transparent.fill", hint: "本地 OpenAI 兼容"),
@@ -206,7 +208,8 @@ enum ProviderBranding {
         if n.contains("deepseek") { return "sparkle" }
         if n.contains("anthropic") || n.contains("claude") { return "a.circle.fill" }
         if n.contains("openrouter") { return "arrow.triangle.branch" }
-        if n.contains("gemini") || n.contains("google") { return "diamond.fill" }
+        if n.contains("gemini") || n.contains("google") || n.contains("vertex") { return "diamond.fill" }
+        if n.contains("azure") { return "cloud.fill" }
         if n.contains("openai") { return "circle.hexagongrid.fill" }
         if n.contains("硅基") || n.contains("siliconflow") { return "bolt.fill" }
         if protocolName.lowercased() == "ollama" || u.contains("11434") { return "desktopcomputer" }

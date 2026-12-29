@@ -270,6 +270,10 @@ struct MainContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .clipped()
         .background(LamplitAmbientBackground())
+        .sheet(isPresented: $store.showProseRefineSheet) {
+            ProseRefineSheet()
+                .environmentObject(store)
+        }
     }
 
     // DSH 式下划线双页签：对话 / 画廊；右侧保留当前人物卡入口
@@ -888,7 +892,9 @@ struct ComposerFooter: View {
             CharacterOptionsBar()
             QuickReplyBarView()
             messageActionBar
-            candidateBar
+            PreSendGateBanner()
+            FeatureQuickBar()
+            StructuredCandidatePanel()
 
             VStack(spacing: 0) {
                 ZStack(alignment: .topLeading) {

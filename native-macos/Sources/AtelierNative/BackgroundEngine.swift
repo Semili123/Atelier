@@ -22,6 +22,8 @@ enum BackgroundTaskKind: String, Codable, CaseIterable {
     case contextCompaction
     case autoCheck
     case custom
+    case compassAudit
+    case candidateGen
 
     var label: String {
         switch self {
@@ -29,6 +31,8 @@ enum BackgroundTaskKind: String, Codable, CaseIterable {
         case .contextCompaction: return "上下文压缩"
         case .autoCheck: return "自动检定"
         case .custom: return "自定义"
+        case .compassAudit: return "罗盘节拍核对"
+        case .candidateGen: return "结构化候选"
         }
     }
 }
@@ -664,6 +668,10 @@ extension Store {
                 }
                 self.activeBackgroundRuns.removeValue(forKey: recordId)
                 _ = self.persistSession(key: sessionKey)
+                if kind == .candidateGen {
+                    self.isGeneratingCandidates = false
+                    if self.currentSession?.key == sessionKey { self.statusBanner = summary }
+                }
                 let rec = self.findBackgroundTask(recordId)?.record
                 if kind == .autoCheck, let rec, rec.continueAfter,
                    !self.isGenerating, self.autoCheckContinuationDepth == 0,
@@ -676,12 +684,14 @@ extension Store {
                     }
                 }
             } catch is CancellationError {
+                if kind == .candidateGen { self.isGeneratingCandidates = false }
                 self.updateBackgroundRecord(recordId, sessionKey: sessionKey) { r in
                     if r.status == .running { r.status = .cancelled; r.error = r.error.isEmpty ? "已取消" : r.error; r.updatedAt = isoNowString() }
                 }
                 self.activeBackgroundRuns.removeValue(forKey: recordId)
                 _ = self.persistSession(key: sessionKey)
             } catch {
+                if kind == .candidateGen { self.isGeneratingCandidates = false }
                 let isTimeout: Bool = {
                     if case BackgroundEngineError.timeout = error { return true }
                     return false
@@ -724,6 +734,11 @@ extension Store {
             return try await performContextCompaction(sessionKey: sessionKey)
         case .autoCheck:
             return try await performAutoCheck(sessionKey: sessionKey, messageId: messageId)
+        case .compassAudit:
+            return try await performCompassAuditTask(sessionKey: sessionKey)
+        case .candidateGen:
+            let detail = (self.sessions.first(where: { $0.key == sessionKey })?.backgroundTasks.first(where: { $0.id == recordId })?.detail) ?? "small"
+            return try await performCandidateGenTask(sessionKey: sessionKey, mode: detail)
         case .custom:
             throw BackgroundEngineError.skipped("没有可执行的自定义任务")
         }
@@ -863,11 +878,16 @@ extension Store {
         guard let idx = sessions.firstIndex(where: { $0.key == sessionKey }), !sessions[idx].isArchived else {
             throw BackgroundEngineError.skipped("会话已归档或已删除")
         }
+        let previousSummary = sessions[idx].memorySummary
+        let metrics = MemoryUpgradeEngine.evaluateCompaction(compactable: compactable, keptCount: keep, previousSummary: previousSummary, newSummary: summary)
         sessions[idx].memorySummary = summary
         sessions[idx].compactedThroughMessageId = cutoff.id
         sessions[idx].updatedAt = isoNowString()
+        if let data = try? JSONSerialization.data(withJSONObject: metrics.toDict()) {
+            sessions[idx].compactionMetricsJSON = String(data: data, encoding: .utf8) ?? ""
+        }
         _ = persistSession(key: sessionKey)
-        return "已压缩 \(compactable.count) 条较早消息进剧情摘要（\(summary.count) 字），保留最近 \(keep) 条原文"
+        return "已压缩 \(compactable.count) 条较早消息进剧情摘要（\(summary.count) 字），保留最近 \(keep) 条原文。质量指标：\(metrics.summaryLine)"
     }
 
     // MARK: 自动检定
@@ -1033,6 +1053,8 @@ extension Store {
                 ))
             }
         }
+        out.append(contentsOf: scriptPromptInjections(for: session))
+        out.append(contentsOf: compassPromptInjections(for: session))
         return out
     }
 

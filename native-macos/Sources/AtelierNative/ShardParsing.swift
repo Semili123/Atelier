@@ -189,7 +189,9 @@ enum ShardParsing {
                 mvuSnapshotJSON: { let m = JSONField.string(d["mvuSnapshotJSON"]); return m.isEmpty ? nil : m }(),
                 guideQueue: GuideItem.parseList(d["guideQueue"]),
                 compactedThroughMessageId: JSONField.string(d["compactedThroughMessageId"]),
-                autoCheckResults: AutoCheckResult.parseList(d["autoCheckResults"])
+                autoCheckResults: AutoCheckResult.parseList(d["autoCheckResults"]),
+                scriptState: ScriptSessionState.parse(d["scriptState"]),
+                compassState: CompassState.parse(d["compassState"])
             )
         }
         let cps = JSONField.list(t["checkpoints"]).compactMap { checkpoint($0) }
@@ -215,6 +217,8 @@ enum ShardParsing {
             if !c.guideQueue.isEmpty { d["guideQueue"] = c.guideQueue.map { $0.toDict() } }
             if !c.compactedThroughMessageId.isEmpty { d["compactedThroughMessageId"] = c.compactedThroughMessageId }
             if !c.autoCheckResults.isEmpty { d["autoCheckResults"] = c.autoCheckResults.map { $0.toDict() } }
+            if let ss = c.scriptState { d["scriptState"] = ss.toDict() }
+            if !c.compassState.routes.isEmpty { d["compassState"] = c.compassState.toDict() }
             return d
         }
         var d: [String: Any] = ["branchId": t.branchId, "revision": t.revision, "lastStoryChangeRevision": t.lastStoryChangeRevision, "checkpoints": t.checkpoints.map(cp)]
