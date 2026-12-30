@@ -280,8 +280,15 @@ final class STExtensionInstance {
             _ = js.atelierEvaluate("__stSetEvents(\(eventsLiteral));")
         }
         // 宿主桥：JS 端 `__atelierHost(op, argsJSON)` 同步调用 Swift，用于 TavernHelper / 变量 / 消息 / 世界书 / 斜杠 / 正则。
+        let extId = extensionId
         let hostBlock: @convention(block) (String, String) -> String = { op, args in
-            STExtensionRuntime.shared.hostHandler?(op, args) ?? "{}"
+            if op == "slash.register" || op == "slash.unregister",
+               let data = args.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let name = obj["name"] as? String {
+                STExtensionRuntime.shared.noteSlash(name, owner: extId, registered: op == "slash.register")
+            }
+            return STExtensionRuntime.shared.hostHandler?(op, args) ?? "{}"
         }
         js.setObject(unsafeBitCast(hostBlock, to: AnyObject.self), forKeyedSubscript: "__stNativeHost" as NSString)
         return js
@@ -333,6 +340,23 @@ final class STExtensionInstance {
         return jsLiteral("{}")
     }
 
+    func invokeSlash(name: String, argsJSON: String) -> (ok: Bool, output: String, error: String?) {
+        if let err = loadError { return (false, "", err) }
+        guard loaded, let js = context else { return (false, "", "扩展脚本尚未加载") }
+        var exceptionText: String?
+        js.exceptionHandler = { _, value in exceptionText = value?.toString() ?? "JavaScript 异常" }
+        let lit = jsLiteral(argsJSON)
+        guard let result = js.atelierEvaluate("__stRunSlash(\(jsLiteral(name)), \(lit))"),
+              let json = result.toString(),
+              let data = json.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (false, "", exceptionText ?? "斜杠命令返回格式无效")
+        }
+        if let err = exceptionText, !err.isEmpty { return (false, "", err) }
+        let ok = (obj["ok"] as? Bool) ?? false
+        return (ok, obj["output"] as? String ?? "", obj["error"] as? String)
+    }
+
     func dispatch(event: String, payload: [String: Any]) -> STExtensionDispatchResult {
         if let err = loadError { return STExtensionDispatchResult(error: err) }
         guard loaded, let js = context else {
@@ -375,6 +399,7 @@ final class STExtensionRuntime {
 
     func reload(ext: ExtensionInfo, dataDirectory: URL) -> String? {
         instances.removeValue(forKey: ext.id)
+        clearSlash(for: ext.id)
         let inst = instance(for: ext, dataDirectory: dataDirectory)
         return inst.errorMessage
     }
@@ -383,8 +408,32 @@ final class STExtensionRuntime {
         instances[id]?.listenerStats()
     }
 
-    func unload(_ id: String) { instances.removeValue(forKey: id) }
-    func unloadAll() { instances.removeAll() }
+    // P1-11：记录各扩展通过 registerSlashCommand 注册的斜杠命令名（按扩展归属）。
+    private var slashOwners: [String: Set<String>] = [:]
+    var registeredSlashNames: Set<String> { Set(slashOwners.keys) }
+
+    func noteSlash(_ name: String, owner: String, registered: Bool) {
+        let n = name.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !n.isEmpty else { return }
+        var owners = slashOwners[n] ?? []
+        if registered { owners.insert(owner) } else { owners.remove(owner) }
+        if owners.isEmpty { slashOwners.removeValue(forKey: n) } else { slashOwners[n] = owners }
+    }
+
+    func clearSlash(for id: String) {
+        for (name, owners) in slashOwners {
+            var o = owners
+            o.remove(id)
+            if o.isEmpty { slashOwners.removeValue(forKey: name) } else { slashOwners[name] = o }
+        }
+    }
+
+    func invokeSlash(_ ext: ExtensionInfo, dataDirectory: URL, name: String, argsJSON: String) -> (ok: Bool, output: String, error: String?) {
+        instance(for: ext, dataDirectory: dataDirectory).invokeSlash(name: name, argsJSON: argsJSON)
+    }
+
+    func unload(_ id: String) { instances.removeValue(forKey: id); clearSlash(for: id) }
+    func unloadAll() { instances.removeAll(); slashOwners.removeAll() }
 
     func dispatch(_ ext: ExtensionInfo, dataDirectory: URL, event: String, payload: [String: Any]) -> STExtensionDispatchResult {
         let inst = instance(for: ext, dataDirectory: dataDirectory)
@@ -635,6 +684,7 @@ enum STExtensionJSRuntime {
       const logs = [];
       const listeners = {};
       const helperEmitter = {};
+      const slashCallbacks = {};
       const injected = {};
       const extensionSettings = {};
       const settings = { power_user: {}, world_info: {}, extension_settings: extensionSettings, user_avatar: 'user' };
@@ -728,9 +778,32 @@ enum STExtensionJSRuntime {
         getRequestHeaders: function() { return { 'Content-Type': 'application/json' }; },
         callPopup: function() { return Promise.resolve(1); },
         callGenericPopup: function() { return Promise.resolve(1); },
-        registerSlashCommand: unsupported('registerSlashCommand'), unregisterSlashCommand: unsupported('unregisterSlashCommand'),
-        generateQuietPrompt: unsupported('generateQuietPrompt', Promise.resolve('')),
-        generateRaw: unsupported('generateRaw', Promise.resolve('')),
+        registerSlashCommand: function(name, callback, options) {
+          const n = String(name == null ? '' : name).replace(/^\/+/, '').trim();
+          if (!n || typeof callback !== 'function') return;
+          slashCallbacks[n] = callback;
+          stHost('slash.register', { name: n, options: options || {} });
+        },
+        unregisterSlashCommand: function(name) {
+          const n = String(name == null ? '' : name).replace(/^\/+/, '').trim();
+          if (!n) return;
+          delete slashCallbacks[n];
+          stHost('slash.unregister', { name: n });
+        },
+        generateQuietPrompt: function(prompt) {
+          // P1-11：真实走宿主模型通道（非流式），返回 Promise<string>。
+          const r = stHost('generate.quiet', { prompt: String(prompt == null ? '' : prompt) });
+          if (r && r.ok) return Promise.resolve(String(r.text == null ? '' : r.text));
+          capture('error', ['generateQuietPrompt: ' + ((r && r.error) || '生成失败')]);
+          return Promise.resolve('');
+        },
+        generateRaw: function(options) {
+          const o = (options && typeof options === 'object') ? options : { prompt: String(options == null ? '' : options) };
+          const r = stHost('generate.raw', o);
+          if (r && r.ok) return Promise.resolve(String(r.text == null ? '' : r.text));
+          capture('error', ['generateRaw: ' + ((r && r.error) || '生成失败')]);
+          return Promise.resolve('');
+        },
         sendSystemMessage: unsupported('sendSystemMessage'), sendMessageAsUser: unsupported('sendMessageAsUser'),
         reloadCurrentChat: unsupported('reloadCurrentChat'), sendChatInput: unsupported('sendChatInput'),
         getCharacters: function() { return contextObj.characters; },
@@ -1017,6 +1090,23 @@ enum STExtensionJSRuntime {
       global.eventOff = helperOff;
       global.eventEmit = helperEmit;
       global.__stHost = stHost;
+      // P1-11：执行已注册的酒馆扩展斜杠命令（argsJSON 为参数数组 JSON）。
+      global.__stRunSlash = function(name, argsJSON) {
+        const fn = slashCallbacks[String(name || '').replace(/^\/+/, '')];
+        if (!fn) return JSON.stringify({ ok: false, error: '未注册的命令' });
+        let args = [];
+        try { const p = JSON.parse(argsJSON || '[]'); args = Array.isArray(p) ? p : [p]; } catch (e) { args = argsJSON ? [String(argsJSON)] : []; }
+        try {
+          const ret = fn.call(contextObj, args, args[0] == null ? '' : args[0]);
+          if (ret && typeof ret.then === 'function') {
+            ret.catch(function(e) { logs.push('slash ' + name + ': ' + String(e && e.message ? e.message : e)); });
+            return JSON.stringify({ ok: true, output: '' });
+          }
+          return JSON.stringify({ ok: true, output: ret == null ? '' : String(ret) });
+        } catch (e) {
+          return JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) });
+        }
+      };
 
       global.__stDispatch = function(event, payloadJSON) {
         const payload = JSON.parse(payloadJSON || '{}');

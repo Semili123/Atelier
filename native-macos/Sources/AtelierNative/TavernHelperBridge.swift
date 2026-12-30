@@ -5,14 +5,14 @@ import Foundation
 // 正则与斜杠命令能力。所有写操作都直接作用于当前会话并落盘，避免"显示成功实际没保存"。
 
 extension Store {
-    private func stJSONString(_ obj: Any) -> String {
+    func stJSONString(_ obj: Any) -> String {
         guard JSONSerialization.isValidJSONObject(obj),
               let data = try? JSONSerialization.data(withJSONObject: obj, options: []),
               let s = String(data: data, encoding: .utf8) else { return "{}" }
         return s
     }
 
-    private func stErrorPayload(_ message: String) -> String {
+    func stErrorPayload(_ message: String) -> String {
         stJSONString(["ok": false, "error": message])
     }
 
@@ -74,6 +74,14 @@ extension Store {
             return stJSONString(["ok": true, "text": resolveSTMacros(text)])
         case "char.data":
             return stJSONString(["ok": true, "char": stCharDataDict(), "userName": personaName, "charName": currentCharacter?.name ?? ""])
+        case "generate.raw", "generate.quiet":
+            return stGenerateSync(args)
+        case "slash.register":
+            let n = (args["name"] as? String ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+            if let n = Optional(n), !n.isEmpty { stExtensionSlashNotice = "ST 扩展已注册斜杠命令 /\(n)" }
+            return stJSONString(["ok": true])
+        case "slash.unregister":
+            return stJSONString(["ok": true])
         default:
             return stErrorPayload("未知宿主操作：\(op)")
         }
