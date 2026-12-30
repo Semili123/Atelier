@@ -442,6 +442,8 @@ final class Store: ObservableObject {
     }
 
     func loadFromDisk() {
+        // 重新读盘前等待后台写盘队列排空，避免读到旧文件或半写状态。
+        ShardIO.flushPendingWrites()
         loadError = nil
         do {
             let metaURL = shardsDirectory.appendingPathComponent("meta.json")
@@ -843,6 +845,7 @@ final class Store: ObservableObject {
             rawFileDicts = newRawFiles
             sessionFilePathByKey = newSessionPaths
             sessionFileMtimes = newMtimes
+            ShardIO.seedMtimes(newMtimes)
             sessions = loadedSessions.sorted { $0.createdAt > $1.createdAt }
             hydrateAllMvuIfNeeded()
 
@@ -2170,6 +2173,8 @@ final class Store: ObservableObject {
 
     @discardableResult
     func persistSession(key: String) -> Bool {
+        // 先排空之前排队中的写盘：既保证 mtime 校验读取到最新磁盘状态，也能捕获外部修改冲突。
+        ShardIO.flushPendingWrites()
         ShardIO.lock.lock()
         defer { ShardIO.lock.unlock() }
         guard let idx = sessions.firstIndex(where: { $0.key == key }), let session = Optional(sessions[idx]), !session.isArchived else { return false }
@@ -2193,7 +2198,7 @@ final class Store: ObservableObject {
         }
         // 外部修改保护：写前核对文件 mtime，若被其他进程/备份编辑改动则拒绝覆盖。
         let fm = FileManager.default
-        if let tracked = sessionFileMtimes[path],
+        if let tracked = ShardIO.recordedMtime(path: path) ?? sessionFileMtimes[path],
            let attrs = try? fm.attributesOfItem(atPath: path),
            let diskMtime = attrs[.modificationDate] as? Date,
            abs(diskMtime.timeIntervalSince(tracked)) > 0.05 {
@@ -2253,20 +2258,13 @@ final class Store: ObservableObject {
         } else {
             fileDict["current"] = current
         }
-        do {
-            let data = try JSONSerialization.data(withJSONObject: fileDict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-            let fileURL = URL(fileURLWithPath: path)
-            try data.write(to: fileURL, options: .atomic)
-            rawFileDicts[path] = fileDict
-            if let attrs = try? fm.attributesOfItem(atPath: path), let mt = attrs[.modificationDate] as? Date {
-                sessionFileMtimes[path] = mt
-            }
-            sessions[idx].updatedAt = now
-            return true
-        } catch {
-            statusBanner = "存档写入失败（\(error.localizedDescription)），本次消息仍保留在内存中。"
-            return false
+        // P2-04：主线程只更新内存快照；JSON 编码 + 原子整文件写盘在串行后台队列执行，长对话不再阻塞 UI。
+        rawFileDicts[path] = fileDict
+        sessions[idx].updatedAt = now
+        ShardIO.enqueueWrite(path: path, dict: fileDict) { [weak self] msg in
+            self?.statusBanner = "存档写入失败（\(msg)），本次消息仍保留在内存中。"
         }
+        return true
     }
 
     // MARK: - API 绘画与画廊

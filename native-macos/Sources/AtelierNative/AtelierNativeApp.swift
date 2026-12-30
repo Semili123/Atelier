@@ -24,6 +24,10 @@ struct AtelierNativeApp: App {
                 .frame(minWidth: 1060, minHeight: 680)
                 .background(WindowConfigurator())
                 .tint(Brand.accent)
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    // P2-04：退出前落盘所有后台排队中的会话分片。
+                    ShardIO.flushPendingWrites()
+                }
         }
         .windowToolbarStyle(.unifiedCompact(showsTitle: true))
         .defaultSize(width: 1280, height: 800)

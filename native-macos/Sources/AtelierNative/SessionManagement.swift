@@ -3,6 +3,67 @@ import Foundation
 
 enum ShardIO {
     static let lock = NSRecursiveLock()
+    /// P2-04：会话分片的 JSON 编码与整文件写盘统一放到串行后台队列，避免长对话保存阻塞主线程。
+    static let writeQueue = DispatchQueue(label: "com.atelier.shard.write", qos: .utility)
+    private static let metaLock = NSLock()
+    private static var pendingTokens: [String: UUID] = [:]
+    private static var latestMtimes: [String: Date] = [:]
+
+    /// 等待所有已排队的后台写盘完成（重载/备份/导入/退出前调用，保证读取到最新落盘数据）。
+    static func flushPendingWrites() {
+        writeQueue.sync {}
+    }
+
+    static func beginWrite(path: String) -> UUID {
+        let token = UUID()
+        metaLock.lock(); pendingTokens[path] = token; metaLock.unlock()
+        return token
+    }
+
+    static func completeWrite(path: String, token: UUID, mtime: Date?) {
+        metaLock.lock()
+        if pendingTokens[path] == token {
+            pendingTokens.removeValue(forKey: path)
+            if let mtime { latestMtimes[path] = mtime }
+        }
+        metaLock.unlock()
+    }
+
+    static func isPending(path: String) -> Bool {
+        metaLock.lock(); defer { metaLock.unlock() }
+        return pendingTokens[path] != nil
+    }
+
+    static func recordedMtime(path: String) -> Date? {
+        metaLock.lock(); defer { metaLock.unlock() }
+        return latestMtimes[path]
+    }
+
+    /// 重新读盘/导入后，用磁盘真实 mtime 覆盖缓存，避免把外部修改误判为本次会话写入。
+    static func seedMtimes(_ mtimes: [String: Date]) {
+        metaLock.lock()
+        latestMtimes = mtimes
+        pendingTokens.removeAll()
+        metaLock.unlock()
+    }
+
+    /// 后台编码并原子写入；完成后记录新 mtime 并清理 pending 标记。
+    static func enqueueWrite(path: String, dict: [String: Any], onError: @escaping @MainActor (String) -> Void) {
+        let token = beginWrite(path: path)
+        writeQueue.async {
+            do {
+                let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+                let url = URL(fileURLWithPath: path)
+                try data.write(to: url, options: .atomic)
+                let mt = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate]) as? Date
+                completeWrite(path: path, token: token, mtime: mt)
+            } catch {
+                completeWrite(path: path, token: token, mtime: nil)
+                let msg = error.localizedDescription
+                Task { @MainActor in onError(msg) }
+            }
+        }
+    }
 }
 
 extension Store {
@@ -30,22 +91,22 @@ extension Store {
 
     func writeSessionShard(_ dict: [String: Any], for characterId: String) -> Bool {
         let url = sessionShardPath(for: characterId)
+        // P2-04：分片的编码与整文件写盘交给串行后台队列；此处仅同步更新内存字典并排队写入。
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-            try data.write(to: url, options: .atomic)
-            rawFileDicts[url.path] = dict
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path), let mt = attrs[.modificationDate] as? Date {
-                sessionFileMtimes[url.path] = mt
-            }
-            return true
         } catch {
             statusBanner = "会话分片写入失败：\(error.localizedDescription)"
             return false
         }
+        rawFileDicts[url.path] = dict
+        ShardIO.enqueueWrite(path: url.path, dict: dict) { [weak self] msg in
+            self?.statusBanner = "会话分片写入失败：\(msg)"
+        }
+        return true
     }
 
     func reloadKeepingSelection(_ key: String? = nil) {
+        ShardIO.flushPendingWrites()
         loadFromDisk()
         if let key, let s = sessions.first(where: { $0.key == key }) {
             selectedSessionKey = s.key
@@ -668,6 +729,8 @@ extension Store {
 
     @discardableResult
     func createLocalBackup(prefix: String = "manual", keepAuto: Int = 5, silent: Bool = false) -> URL? {
+        // 备份前先落盘所有排队中的会话分片。
+        ShardIO.flushPendingWrites()
         ShardIO.lock.lock()
         defer { ShardIO.lock.unlock() }
         let fm = FileManager.default
@@ -709,6 +772,7 @@ extension Store {
     }
 
     func buildBackupPackage() throws -> [String: Any] {
+        ShardIO.flushPendingWrites()
         let fm = FileManager.default
         var shards: [String: String] = [:]
         if fm.fileExists(atPath: shardsDirectory.path) {
