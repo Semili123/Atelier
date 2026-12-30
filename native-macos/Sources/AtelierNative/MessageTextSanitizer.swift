@@ -87,6 +87,74 @@ enum MessageTextSanitizer {
     /// 通常自闭合或为空的状态栏/前端占位标签。
     private static let placeholderTags = ["StatusPlaceHolderImpl"]
 
+    /// 角色卡前端脚本区块（开场页/状态栏/选项页）的识别逻辑，与旧版 renderRichText 保持一致。
+    private static func isCardFrontendBlock(language: String, body: String) -> Bool {
+        let normalized = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let htmlLike = normalized.isEmpty || ["html", "htm", "xml", "svg", "js", "javascript"].contains(normalized)
+        guard htmlLike else { return false }
+        if body.range(of: #"\$\s*\(\s*['"]body['"]\s*\)\.load\s*\("#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return true
+        }
+        if body.range(of: #"<script[^>]+\bsrc\s*=\s*['"]https?://"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return true
+        }
+        return body.range(of: "StatusPlaceHolderImpl", options: .caseInsensitive) != nil
+    }
+
+    private static func cardFrontendHosts(in body: String) -> [String] {
+        guard let re = try? NSRegularExpression(pattern: #"https?://([^/\s'"<>)]+)"#, options: [.caseInsensitive]) else {
+            return []
+        }
+        let ns = body as NSString
+        var seen = Set<String>()
+        var hosts: [String] = []
+        for match in re.matches(in: body, range: NSRange(location: 0, length: ns.length)) {
+            guard match.numberOfRanges >= 2 else { continue }
+            let host = ns.substring(with: match.range(at: 1))
+            guard !host.isEmpty, seen.insert(host).inserted else { continue }
+            hosts.append(host)
+            if hosts.count >= 2 { break }
+        }
+        return hosts
+    }
+
+    private static func cardFrontendPlaceholder(for body: String) -> String {
+        let hosts = cardFrontendHosts(in: body)
+        let hostNote = hosts.isEmpty ? "" : "（\(hosts.joined(separator: "、"))）"
+        return "【角色卡前端脚本未执行】\n此区块依赖 SillyTavern 前端脚本\(hostNote)渲染。灯下不会直接执行远程脚本，因此在这里以占位提示替代原始代码。"
+    }
+
+    /// 将角色卡常见的 HTML/JS 围栏区块（开场页、状态栏、选项页等）从正文中隐藏：
+    /// 阅读区显示可读占位提示，模型上下文与摘要直接移除，避免原始脚本代码泄漏到界面或提示词。
+    private static func replaceCardFrontendBlocks(in text: String, renderOptions: Bool) -> String {
+        let pattern = "(?:^|\\n)[ \\t]*(?:`{3,}|~{3,})[ \\t]*([A-Za-z]*)[ \\t]*\\n([\\s\\S]*?)\\n[ \\t]*(?:`{3,}|~{3,})[ \\t]*(?=\\n|$)"
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return text }
+        let ns = text as NSString
+        let matches = re.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        var rebuilt = text
+        for match in matches.reversed() {
+            guard match.numberOfRanges >= 3, let range = Range(match.range, in: rebuilt) else { continue }
+            let language = ns.substring(with: match.range(at: 1))
+            let body = ns.substring(with: match.range(at: 2))
+            guard isCardFrontendBlock(language: language, body: body) else { continue }
+            let matched = ns.substring(with: match.range)
+            let leadingNewline = matched.hasPrefix("\n") ? "\n" : ""
+            let replacement = leadingNewline + (renderOptions ? cardFrontendPlaceholder(for: body) : "")
+            rebuilt.replaceSubrange(range, with: replacement)
+        }
+        return rebuilt
+    }
+
+    @discardableResult
+    static func displayTextAfterRules(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        return replaceCardFrontendBlocks(in: normalized, renderOptions: true)
+    }
+
     /// 从消息里提取 `<options>选项1|选项2|...</options>` 的候选项（取最后一组）。
     static func options(in raw: String) -> [String] {
         guard !raw.isEmpty, let re = try? NSRegularExpression(
@@ -108,6 +176,7 @@ enum MessageTextSanitizer {
         var text = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
+        text = replaceCardFrontendBlocks(in: text, renderOptions: renderOptions)
         text = UpstreamNoiseFilter.strip(text)
         guard text.contains("<") else {
             return text.trimmingCharacters(in: .whitespacesAndNewlines)

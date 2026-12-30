@@ -249,7 +249,9 @@ struct PhoneSimulatorPanel: View {
         let identity = MacroEngine.resolveIdentity(raw, charName: charName, userName: store.personaName)
         let all = store.messagesForCurrent()
         let depth = max(0, all.count - 1 - (all.firstIndex(where: { $0.id == m.id }) ?? 0))
-        return RegexTextEngine.applyDisplay(identity, rules: store.resolvedRegexRules(for: store.currentSession), role: m.role, depth: depth, charName: charName, userName: store.personaName)
+        return MessageTextSanitizer.displayTextAfterRules(
+            RegexTextEngine.applyDisplay(identity, rules: store.resolvedRegexRules(for: store.currentSession), role: m.role, depth: depth, charName: charName, userName: store.personaName)
+        )
     }
 
     private static func cleanForBubble(_ text: String) -> String {

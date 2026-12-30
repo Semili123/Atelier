@@ -561,20 +561,17 @@ struct MainContentView: View {
             }
             .overlay(alignment: .topTrailing) {
                 if let hover = hoveredMessage {
-                    GeometryReader { geo in
-                        MessageHoverBar(hover: hover) { msg in
-                            messageHoverController.setBarHovered(false)
-                            hoveredMessage = nil
-                            editingMessage = msg
-                        }
-                        .padding(.trailing, 16)
-                        .offset(y: min(max(4, hover.anchorY), max(4, geo.size.height - 44)))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                        .onHover { inside in
-                            messageHoverController.setBarHovered(inside)
-                        }
+                    MessageHoverBar(hover: hover) { msg in
+                        messageHoverController.setBarHovered(false)
+                        hoveredMessage = nil
+                        editingMessage = msg
                     }
+                    .padding(.trailing, 16)
+                    .offset(y: max(4, hover.anchorY))
                     .transition(.opacity)
+                    .onHover { inside in
+                        messageHoverController.setBarHovered(inside)
+                    }
                 }
             }
             .overlay(alignment: .bottomTrailing) {

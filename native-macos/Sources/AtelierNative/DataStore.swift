@@ -2694,6 +2694,37 @@ enum SelfTest {
                 && !shown.contains("StatusPlaceHolderImpl") && !shown.contains("<Analysis>")
         }
         check(realGreetingsClean, "全部真实人物卡开场白清理后无控制标签残留")
+        let cardFrontendBlock = """
+        ```html
+        <body>
+          <script>
+            $('body').load('https://testingcf.jsdelivr.net/gh/emo-lsp/SillyTavern@refs/heads/main/Conquering_Mother/开场页.html')
+          </script>
+          </body>
+        ```
+        """
+        let frontendDisplay = MessageTextSanitizer.displayText("【开场】\n" + cardFrontendBlock, renderOptions: true)
+        check(frontendDisplay.contains("角色卡前端脚本未执行")
+              && frontendDisplay.contains("testingcf.jsdelivr.net")
+              && !frontendDisplay.contains("<script>")
+              && !frontendDisplay.contains("```"),
+              "角色卡开场页 HTML 脚本块降级为可读占位提示，不展示原始代码")
+        let frontendContext = MessageTextSanitizer.displayText(cardFrontendBlock)
+        check(frontendContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              "角色卡前端脚本块不进入模型上下文")
+        let ordinaryCodeBlock = "```html\n<div>普通示例</div>\n```"
+        check(MessageTextSanitizer.displayText(ordinaryCodeBlock) == ordinaryCodeBlock,
+              "普通 HTML 代码块不被误判为角色卡前端脚本")
+        let openingRule = TextRule(
+            id: "selftest-opening", name: "开场页", pattern: "【开场】", flags: "",
+            replacement: cardFrontendBlock, enabled: true, scope: "assistant",
+            runOnPrompt: false, runOnDisplay: true, minDepth: nil, maxDepth: nil,
+            placements: [1, 2]
+        )
+        let ruledOpening = RegexTextEngine.applyDisplay("【开场】", rules: [openingRule], role: "assistant", depth: 0)
+        let ruledShown = MessageTextSanitizer.displayTextAfterRules(ruledOpening)
+        check(ruledShown.contains("角色卡前端脚本未执行") && !ruledShown.contains("<script>") && !ruledShown.contains("```"),
+              "显示正则替换出的开场页 HTML 块在展示前降级为占位提示")
         let silentModel = store.currentModelForSession
         if store.currentSession != nil, let otherModel = store.models.first(where: { $0 != silentModel }) {
             // 模拟对话栏残留的旧横幅，换模型后应被清除且不产生新提示。
