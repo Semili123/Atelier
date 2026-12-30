@@ -312,6 +312,8 @@ final class Store: ObservableObject {
     @Published var launchDurationSeconds: Double = 0
     @Published var tempChatBackupSessionKey: String? = nil
     @Published var groupAutoChainRemaining: Int = 0
+    /// P1-18：Natural Order 被激活成员的待发言队列（按群聊 id 隔离，跨自动续写保留）。
+    var groupNaturalPendingSpeakerIds: [String: [String]] = [:]
     var generationStartTime: Date? = nil
     var generationFirstTokenTime: Date? = nil
     var currentGenerationModel: String = ""
@@ -498,9 +500,9 @@ final class Store: ObservableObject {
             }
             rawMetaDict = meta
             let settings = JSONField.dict(meta["settings"])
+            // P2-03：保留空字符串值，变量设为 "" 后重启仍是已定义的空值，而不是被当作未定义丢弃。
             globalMacroVariables = (meta["globalMacroVariables"] as? [String: Any])?.reduce(into: [:]) { out, pair in
-                let v = JSONField.string(pair.value)
-                if !v.isEmpty { out[pair.key] = v }
+                out[pair.key] = JSONField.string(pair.value)
             } ?? [:]
             groups = JSONField.list(meta["groups"]).compactMap { raw in
                 guard let g = raw as? [String: Any] else { return nil }
@@ -1557,7 +1559,7 @@ final class Store: ObservableObject {
         }
         let extra = consumePendingSystemInstruction(extraInstruction)
         if session.characterId.hasPrefix("group:") {
-            guard let group = currentGroup, let speaker = chooseGroupSpeaker(group, text: "", explicit: nil) else {
+            guard let group = currentGroup, let speaker = chooseGroupSpeaker(group, text: "", explicit: nil, queueNatural: true) else {
                 statusBanner = "群聊没有可用成员可触发回复。"
                 return
             }
@@ -2004,8 +2006,12 @@ final class Store: ObservableObject {
     private func finishGeneration(sessionKey: String, target: GenerationTarget, text: String, stopped: Bool, reasoning: String = "") {
         recordGenerationPerf(text: text)
         let speaker = pendingSpeakerName ?? ""
-        // P2-01：这条回复的 Token 用量（流式/非流式回调写入）。
+        // P2-01：这条回复的 Token 用量（流式/非流式回调写入），并用真实 prompt_tokens 校准该模型的估算系数。
         let usageTokens = lastUsageTokens
+        if let u = usageTokens, u.input > 0 {
+            let estimatedPrompt = TokenEstimator.estimate(currentGenerationPromptTurns, model: currentGenerationModel)
+            TokenEstimator.recordActualUsage(estimatedPromptTokens: estimatedPrompt, actualPromptTokens: u.input, model: currentGenerationModel)
+        }
         // P1-08：placement 6（思考/推理）正则在存储思考正文前应用。
         var reasoningText = reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
         if !reasoningText.isEmpty, let session = sessions.first(where: { $0.key == sessionKey }) {

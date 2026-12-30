@@ -338,6 +338,12 @@ extension Store {
         return false
     }
 
+    @discardableResult
+    func installPluginFromZipAsync(_ url: URL) async -> Bool {
+        if case .success = await pluginManager.installFromZipAsync(url) { return true }
+        return false
+    }
+
     func openToolPanel(_ id: String) {
         activeToolPanel = id
         showInspector = true

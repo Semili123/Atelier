@@ -1,3 +1,4 @@
+#if ATELIER_SELF_TEST
 import Foundation
 
 // MARK: - 0.8.39 强烈项（A1–A8）自检：全部使用纯函数与隔离临时 Store，不触碰真实用户数据
@@ -567,3 +568,4 @@ enum FeatureSelfTests {
     }
 
 }
+#endif

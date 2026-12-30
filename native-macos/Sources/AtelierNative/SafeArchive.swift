@@ -46,6 +46,15 @@ enum SafeArchive {
         return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
     }
 
+    /// P1-15：带超时与文件数上限的压缩包条目列表（替代无超时的同步 Process 读取）。
+    static func listEntries(zip: URL) throws -> [String] {
+        let r = try run("/usr/bin/unzip", ["-Z1", zip.path], timeout: timeout)
+        guard r.status == 0 else { throw ArchiveError(message: "无法读取压缩包目录") }
+        let entries = r.stdout.split(whereSeparator: { $0 == "\n" || $0 == "\r" }).map(String.init).filter { !$0.isEmpty }
+        if entries.count > maxFiles { throw ArchiveError(message: "压缩包文件数超过 \(maxFiles) 个上限，已拒绝解压") }
+        return entries
+    }
+
     static func unzip(zip: URL, to destination: URL) throws {
         let fm = FileManager.default
         // 1) 预检配额：解压后总大小、单文件大小、文件数、压缩比。

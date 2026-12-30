@@ -19,10 +19,12 @@ swift build -c release
 # 先跑数据解析与只读安全自检，不启动 GUI
 if [[ "${SKIP_SELF_TEST:-0}" != "1" ]]; then
   echo "==> self-test (hermetic fixture: prompt/SSE/storage checks)"
+  # P1-22：自检代码用 -D ATELIER_SELF_TEST 编译到独立 debug 二进制，release 发布包不包含任何自检代码。
+  swift build -Xswiftc -D -Xswiftc ATELIER_SELF_TEST
   # P0-02：自检完全隔离且不读取用户真实数据（不复制 shards/media/密钥），由程序写入最小夹具。
   SELFTEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/atelier-selftest.XXXXXX")"
   trap 'rm -rf "$SELFTEST_DIR"' EXIT
-  ATELIER_SELF_TEST_HERMETIC=1 ATELIER_DATA_DIR="$SELFTEST_DIR" "$BIN_DIR/AtelierNative" --self-test
+  ATELIER_SELF_TEST_HERMETIC=1 ATELIER_DATA_DIR="$SELFTEST_DIR" "$HERE/.build/debug/AtelierNative" --self-test
   rm -rf "$SELFTEST_DIR"
   trap - EXIT
 fi

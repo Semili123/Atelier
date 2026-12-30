@@ -366,6 +366,6 @@ struct PluginManagementCards: View {
             panel.allowedContentTypes = [zipType]
         }
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        _ = store.installPluginFromZip(url)
+        Task { _ = await store.installPluginFromZipAsync(url) }
     }
 }

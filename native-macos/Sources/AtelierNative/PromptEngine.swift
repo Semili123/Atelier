@@ -321,20 +321,25 @@ enum PromptEngine {
             let body = expand(inj.content).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !body.isEmpty else { continue }
             let maxChars = max(60, min(inj.maxTokens, 1200) * 2)
-            let capped = body.count > maxChars ? String(body.prefix(maxChars)) + "…" : body
+            let wasTruncated = body.count > maxChars
+            let capped = wasTruncated ? String(body.prefix(maxChars)) + "…" : body
+            // P2-10：截断不再静默发生，在诊断分段中明确标注原字数/上限/已截断。
+            let truncNote = wasTruncated ? " · 已按 maxTokens 截断（原 \(body.count) 字 → \(maxChars) 字）" : ""
             let secText = "[\(inj.title)]\n" + capped
             let cost = TokenEstimator.estimate(secText, model: model)
             if cost > injectionBudget {
-                addSection("injection-\(inj.id)", "注入 · \(inj.title)", secText, included: false, detail: "超出注入预算")
+                addSection("injection-\(inj.id)", "注入 · \(inj.title)", secText, included: false, detail: "超出注入预算（需 \(cost) / 余 \(injectionBudget) token）\(truncNote)")
                 continue
             }
             injectionBudget -= cost
             if inj.position == "depth" {
                 let role = inj.role.lowercased()
-                injectionDepthBlocks.append(InjectionBlock(content: secText, depth: max(0, inj.depth), role: (role == "user" || role == "assistant") ? role : "system", name: "注入 · \(inj.title)", regexPlacement: 5))
+                let normalizedRole: String = (role == "user" || role == "assistant") ? role : "system"
+                injectionDepthBlocks.append(InjectionBlock(content: secText, depth: max(0, inj.depth), role: normalizedRole, name: "注入 · \(inj.title)", regexPlacement: 5))
+                addSection("injection-\(inj.id)", "注入 · \(inj.title)", secText, detail: "depth \(max(0, inj.depth)) · \(normalizedRole) · 优先级 \(inj.priority)\(truncNote)")
             } else {
                 injectionSystemParts.append(secText)
-                addSection("injection-\(inj.id)", "注入 · \(inj.title)", secText, detail: "system · 优先级 \(inj.priority)")
+                addSection("injection-\(inj.id)", "注入 · \(inj.title)", secText, detail: "system · 优先级 \(inj.priority)\(truncNote)")
             }
         }
 

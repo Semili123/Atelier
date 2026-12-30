@@ -705,7 +705,7 @@ struct STCompatCards: View {
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        _ = store.importSillyTavernExtension(from: url)
+        Task { _ = await store.importSillyTavernExtensionAsync(from: url) }
     }
 
     // MARK: 酒馆助手前端脚本沙盒

@@ -49,6 +49,7 @@ extension Store {
         let related = sessions.filter { $0.characterId == cid }
         for s in related { _ = deleteSession(s) }
         groups.removeAll { $0.id == group.id }
+        groupNaturalPendingSpeakerIds.removeValue(forKey: group.id)
         _ = persistMetaSettings()
         statusBanner = "已删除群聊「\(group.name)」。"
     }
@@ -90,7 +91,7 @@ extension Store {
         return nil
     }
 
-    func chooseGroupSpeaker(_ group: GroupInfo, text: String, explicit: String?) -> CharacterCard? {
+    func chooseGroupSpeaker(_ group: GroupInfo, text: String, explicit: String?, queueNatural: Bool = false) -> CharacterCard? {
         let allMembers = groupMembers(group)
         // P1-18：静音成员不参与自动与点名选择。
         let members = allMembers.filter { !isMuted($0, in: group) }
@@ -129,14 +130,38 @@ extension Store {
             }
             return ordered[0]
         case "natural":
-            // 健谈度独立概率激活；无人激活时在可发言成员中随机兜底；默认避免连续自回复。
+            // P1-18：健谈度独立概率激活；被激活的多名成员按群成员顺序依次各回一轮（队列跨自动续写保留）；
+            // 无人激活时在可发言成员中随机兜底；默认避免连续自回复。
+            if queueNatural && !text.isEmpty {
+                groupNaturalPendingSpeakerIds[group.id] = []
+            }
+            if var pending = groupNaturalPendingSpeakerIds[group.id], !pending.isEmpty {
+                while !pending.isEmpty {
+                    let nextId = pending.removeFirst()
+                    groupNaturalPendingSpeakerIds[group.id] = pending
+                    if let m = members.first(where: { $0.id == nextId }) { return m }
+                }
+                groupNaturalPendingSpeakerIds[group.id] = []
+            }
             let base = members.filter { group.allowSelfResponses || $0.id != lastId }
             let candidates = base.isEmpty ? members : base
             let active = candidates.filter { m in
                 let t = talkativeness(m)
                 return t > 0 && Int.random(in: 0..<100) < t
             }
-            return weightedPick(active.isEmpty ? candidates : active)
+            let picks: [CharacterCard]
+            if active.isEmpty {
+                picks = [weightedPick(candidates)]
+            } else {
+                // 按 group.memberIds 顺序排队，保证“多人依次各回一轮”。
+                let byId = Dictionary(uniqueKeysWithValues: active.map { ($0.id, $0) })
+                let ordered = group.memberIds.compactMap { byId[$0] }
+                picks = ordered.isEmpty ? active : ordered
+            }
+            if queueNatural && picks.count > 1 {
+                groupNaturalPendingSpeakerIds[group.id] = Array(picks.dropFirst().map(\.id))
+            }
+            return picks[0]
         case "pooled":
             // 上次玩家消息后尚未发言的成员优先。
             let msgs = currentSession?.messages ?? []
@@ -244,6 +269,8 @@ extension Store {
                 if let extra = group.memberPersonas[m.id]?.trimmingCharacters(in: .whitespacesAndNewlines), !extra.isEmpty {
                     parts.append("群聊人设补充：" + extra)
                 }
+                let dp = m.depthPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !dp.isEmpty { parts.append("角色备注／深度提示（depth \(m.depthPromptDepth)，\(m.depthPromptRole)）：\n" + dp) }
                 let ex = m.exampleDialogues.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !ex.isEmpty { parts.append("示例对话：\n" + ex) }
                 if !parts.isEmpty { otherBlocks.append("【\(m.name)】\n" + parts.joined(separator: "\n")) }
@@ -315,7 +342,7 @@ extension Store {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, let session = currentSession, !session.isArchived, let group = currentGroup else { return }
         // P1-16：manual 模式允许文本 @点名；没有点名且没有 explicitSpeakerId 时只记录玩家消息。
-        let speaker = chooseGroupSpeaker(group, text: text, explicit: explicitSpeakerId)
+        let speaker = chooseGroupSpeaker(group, text: text, explicit: explicitSpeakerId, queueNatural: true)
         var validated: (ProviderConfig, String, String)?
         if speaker != nil {
             guard let v = validateProviderAndKey() else { return }

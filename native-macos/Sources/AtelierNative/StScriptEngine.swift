@@ -55,7 +55,9 @@ enum StScriptEngine {
         // P1-09：补齐常用 STScript 文本/逻辑/随机/时间/生成命令。
         "/true", "/false", "/not", "/and", "/or", "/length", "/uppercase", "/lowercase", "/trim", "/reverse",
         "/concat", "/replace", "/match", "/choose", "/random", "/roll", "/time", "/date", "/datetime",
-        "/stop", "/swipe", "/trigger", "/gen", "/generate"
+        "/stop", "/swipe", "/trigger", "/gen", "/generate",
+        // P1-09：与执行器保持一致；/continueas 明确报未实现而不是被吞掉；/help 输出当前支持子集。
+        "/continueas", "/help", "/upper-case", "/lower-case"
     ]
 
     /// 判断输入框文本是否属于可本地执行的 STScript 命令（避免把普通 /笑 等聊天文本误吞）。
@@ -506,9 +508,9 @@ enum StScriptEngine {
                     case "/length":
                         let t = raw.isEmpty ? pipe : stripQuotes(raw)
                         pipe = String(t.count)
-                    case "/uppercase":
+                    case "/uppercase", "/upper-case":
                         pipe = (raw.isEmpty ? pipe : stripQuotes(raw)).uppercased()
-                    case "/lowercase":
+                    case "/lowercase", "/lower-case":
                         pipe = (raw.isEmpty ? pipe : stripQuotes(raw)).lowercased()
                     case "/trim":
                         pipe = (raw.isEmpty ? pipe : stripQuotes(raw)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -549,6 +551,11 @@ enum StScriptEngine {
                         f.locale = Locale(identifier: "en_US_POSIX")
                         f.dateFormat = cmd == "/time" ? "HH:mm:ss" : (cmd == "/date" ? "yyyy-MM-dd" : "yyyy-MM-dd HH:mm:ss")
                         pipe = f.string(from: context.now)
+                    case "/help":
+                        // 明确列出本地可直接执行的命令子集；ST 全量约 457 个命令不会伪装已实现。
+                        let list = knownCommands.sorted().joined(separator: " ")
+                        pipe = "灯下 STScript 兼容子集（\(knownCommands.count) 个，按需实现；未列出的命令会明确报错，可由灯下插件 Atelier.command() 扩展）：\n" + list
+                        outputs.append(pipe)
                     case "/continueas":
                         // P1-09：不再静默伪装成 /continue；按 ST 语义明确报未实现，避免用户误以为切了角色。
                         throw ParseFailure(message: "/continueas 需要指定角色卡名，当前版本尚未实现；可先用 /impersonate 或直接续写")

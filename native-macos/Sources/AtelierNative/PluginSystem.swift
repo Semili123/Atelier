@@ -1227,6 +1227,30 @@ final class PluginManager {
         return p
     }
 
+    /// P1-15：UI 入口把 SafeArchive 解压（含 20 秒超时等待）放到后台线程，主线程只做清单校验与注册。
+    @discardableResult
+    func installFromZipAsync(_ zipURL: URL) async -> Result<InstalledPlugin, PluginInstallError> {
+        let tmp = fm.temporaryDirectory.appendingPathComponent("atelier-plugin-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        do {
+            let extractResult: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+                do { try SafeArchive.unzip(zip: zipURL, to: tmp); return .success(()) }
+                catch { return .failure(error) }
+            }.value
+            try extractResult.get()
+            guard let root = findPluginRoot(tmp) else { throw PluginInstallError.message("压缩包里没有找到 manifest.json") }
+            let plugin = try installFromExtractedFolder(root, sourceURL: "zip:\(zipURL.lastPathComponent)")
+            return .success(plugin)
+        } catch let e as PluginInstallError {
+            store?.pluginNotice = "安装失败：\(e.localizedDescription)"
+            return .failure(e)
+        } catch {
+            let e = PluginInstallError.message(error.localizedDescription)
+            store?.pluginNotice = "安装失败：\(error.localizedDescription)"
+            return .failure(e)
+        }
+    }
+
     @discardableResult
     func installFromZip(_ zipURL: URL) -> Result<InstalledPlugin, PluginInstallError> {
         let tmp = fm.temporaryDirectory.appendingPathComponent("atelier-plugin-\(UUID().uuidString)", isDirectory: true)

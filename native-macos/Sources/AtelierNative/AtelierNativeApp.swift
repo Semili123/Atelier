@@ -2,13 +2,33 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+// 统一触发菜单栏中 SwiftUI 官方生成的「设置… ⌘,」菜单项，确保与按 ⌘, 完全等价
+func openNativeSettingsWindow() {
+    func findSettingsItem(in menu: NSMenu) -> NSMenuItem? {
+        for item in menu.items {
+            if item.keyEquivalent == "," && item.keyEquivalentModifierMask.contains(.command) {
+                return item
+            }
+            if let sub = item.submenu, let hit = findSettingsItem(in: sub) {
+                return hit
+            }
+        }
+        return nil
+    }
+    if let main = NSApp.mainMenu, let item = findSettingsItem(in: main), let action = item.action {
+        NSApp.sendAction(action, to: item.target, from: item)
+    }
+}
+
 @main
 enum AtelierNativeEntry {
     static func main() {
+        #if ATELIER_SELF_TEST
         if CommandLine.arguments.contains("--self-test") {
             let code = MainActor.assumeIsolated { SelfTest.run() }
             exit(code)
         }
+        #endif
         AtelierNativeApp.main()
     }
 }

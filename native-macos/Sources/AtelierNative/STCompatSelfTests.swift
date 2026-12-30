@@ -1,3 +1,4 @@
+#if ATELIER_SELF_TEST
 import Foundation
 
 // MARK: - 0.8.45（P0/P1）酒馆兼容自检：模板引擎 / 宿主桥 / TavernHelper / 正则 / 脚本沙盒编解码
@@ -231,3 +232,4 @@ enum STCompatSelfTests {
               "STCompat 扩展注入：深度注入不会污染首条 system 基础提示词")
     }
 }
+#endif

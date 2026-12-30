@@ -1,3 +1,4 @@
+#if ATELIER_SELF_TEST
 import Foundation
 
 // MARK: - 0.8.40 中等项（B1–B12）自检：纯函数为主 + 隔离临时 Store，不触碰真实用户数据
@@ -770,3 +771,4 @@ enum MediumSelfTests {
         }
     }
 }
+#endif

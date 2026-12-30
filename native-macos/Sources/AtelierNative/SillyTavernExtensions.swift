@@ -88,18 +88,9 @@ enum STExtensionInstaller {
     }
 
     private static func zipEntryNames(_ zip: URL) throws -> [String] {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        p.arguments = ["-Z1", zip.path]
-        let out = Pipe(); let err = Pipe()
-        p.standardOutput = out; p.standardError = err
-        try p.run()
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        _ = err.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        guard p.terminationStatus == 0 else { throw STExtensionInstallerError.badArchive("unzip 无法读取压缩包") }
-        let text = String(data: data, encoding: .utf8) ?? ""
-        return text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }).map(String.init).filter { !$0.isEmpty }
+        // P1-15：改为 SafeArchive 带 20 秒超时与文件数上限的 unzip -Z1，避免无超时同步阻塞。
+        do { return try SafeArchive.listEntries(zip: zip) }
+        catch { throw STExtensionInstallerError.badArchive(error.localizedDescription) }
     }
 
     private static func extractZip(_ zip: URL, to destination: URL) throws {
@@ -1223,10 +1214,35 @@ extension Store {
         dataDirectory.appendingPathComponent("extensions", isDirectory: true)
     }
 
+    /// P1-15：UI 入口在后台线程解压与校验 ZIP，避免最长 20 秒的安全解压超时阻塞主线程。
+    @discardableResult
+    func importSillyTavernExtensionAsync(from url: URL) async -> Bool {
+        let dataDir = dataDirectory
+        do {
+            let info = try await Task.detached(priority: .userInitiated) {
+                try STExtensionInstaller.install(from: url, dataDirectory: dataDir)
+            }.value
+            return registerSillyTavernExtension(info)
+        } catch {
+            extensionRuntimeNotice = "导入酒馆扩展失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
     @discardableResult
     func importSillyTavernExtension(from url: URL) -> Bool {
         do {
             let info = try STExtensionInstaller.install(from: url, dataDirectory: dataDirectory)
+            return registerSillyTavernExtension(info)
+        } catch {
+            extensionRuntimeNotice = "导入酒馆扩展失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    @discardableResult
+    func registerSillyTavernExtension(_ info: ExtensionInfo) -> Bool {
+        do {
             let err = withSTHost { STExtensionRuntime.shared.reload(ext: info, dataDirectory: dataDirectory) }
             if let idx = extensions.firstIndex(where: { $0.id == info.id }) { extensions[idx] = info } else { extensions.append(info) }
             let missingDeps = Store.missingSTDependencies(for: info, installed: extensions)

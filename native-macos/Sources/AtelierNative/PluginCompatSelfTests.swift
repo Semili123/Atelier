@@ -1,3 +1,4 @@
+#if ATELIER_SELF_TEST
 import Foundation
 
 // MARK: - 0.8.46（#21）插件 SDK 与酒馆扩展兼容增强自检
@@ -310,3 +311,4 @@ enum PluginCompatSelfTests {
         else { UserDefaults.standard.removeObject(forKey: STScriptAutoRunner.enabledKey) }
     }
 }
+#endif

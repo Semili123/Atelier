@@ -608,8 +608,10 @@ extension Store {
         let gid = String(session.characterId.dropFirst("group:".count))
         guard let group = groups.first(where: { $0.id == gid }) else { return }
         let maxAuto = GroupChatEngine.autoChainCount(group)
-        guard maxAuto > 0 else { return }
-        if groupAutoChainRemaining <= 0 { groupAutoChainRemaining = maxAuto }
+        // P1-18：Natural 模式被激活的后续成员排队发言，不受 autoChain 开关限制。
+        let pendingNatural = group.speakingMode == "natural" ? (groupNaturalPendingSpeakerIds[group.id]?.count ?? 0) : 0
+        guard maxAuto > 0 || pendingNatural > 0 else { return }
+        if groupAutoChainRemaining <= 0 { groupAutoChainRemaining = pendingNatural > 0 ? pendingNatural : maxAuto }
         guard groupAutoChainRemaining > 0 else { return }
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 120_000_000)
@@ -623,7 +625,7 @@ extension Store {
         let gid = String(session.characterId.dropFirst("group:".count))
         guard let group = groups.first(where: { $0.id == gid }), let (provider, model, key) = validateProviderAndKey() else { groupAutoChainRemaining = 0; return }
         // P1-18：自动续写与手动/静音/发言策略统一走 chooseGroupSpeaker；roundRobin 不再被随机跳号。
-        guard let speaker = chooseGroupSpeaker(group, text: "", explicit: nil) else { groupAutoChainRemaining = 0; return }
+        guard let speaker = chooseGroupSpeaker(group, text: "", explicit: nil, queueNatural: true) else { groupAutoChainRemaining = 0; return }
         groupAutoChainRemaining -= 1
         var g = group
         g.currentSpeakerId = speaker.id

@@ -86,7 +86,10 @@ enum TokenEstimator {
         guard !text.isEmpty else { return 0 }
         guard let model, !model.isEmpty else { return baseCount(text) }
         let p = profile(for: model)
-        if p.factor == 1.0 && p.cjkFactor == 1.0 { return baseCount(text) }
+        let calibration = calibrationFactor(for: model)
+        if p.factor == 1.0 && p.cjkFactor == 1.0 {
+            return max(1, Int((Double(baseCount(text)) * calibration).rounded()))
+        }
         // 仅对 CJK 部分用 cjkFactor，其余用 factor，四舍五入至少 1
         var cjk = 0
         var rest = 0
@@ -97,8 +100,49 @@ enum TokenEstimator {
         let base = Double(baseCount(text))
         if base <= 0 { return 1 }
         let cjkShare = min(1.0, Double(cjk) / max(1.0, Double(cjk + rest)))
-        let adjusted = base * ((1.0 - cjkShare) * p.factor + cjkShare * p.cjkFactor * p.factor)
+        let adjusted = base * ((1.0 - cjkShare) * p.factor + cjkShare * p.cjkFactor * p.factor) * calibration
         return max(1, Int(adjusted.rounded()))
+    }
+
+    // MARK: - P2-01 真实用量校准
+
+    private static let calibrationLock = NSLock()
+    private static var calibrationCache: [String: Double] = [:]
+
+    private static func calibrationDefaultsKey(_ model: String) -> String {
+        "atelier.tokenCalibration.v1." + model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    /// 从历史真实 usage 学到的乘数（默认 1.0，限制在 0.5...2.0，避免单次异常响应带偏预算）。
+    static func calibrationFactor(for model: String) -> Double {
+        let key = calibrationDefaultsKey(model)
+        calibrationLock.lock(); defer { calibrationLock.unlock() }
+        if let cached = calibrationCache[key] { return cached }
+        let stored = UserDefaults.standard.object(forKey: key) as? Double ?? 1.0
+        let value = min(2.0, max(0.5, stored))
+        calibrationCache[key] = value
+        return value
+    }
+
+    /// 用一次真实请求的 prompt_tokens 与发送前估算值更新该模型的校准乘数（指数滑动平均）。
+    static func recordActualUsage(estimatedPromptTokens: Int, actualPromptTokens: Int, model: String?) {
+        guard let model, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              estimatedPromptTokens >= 64, actualPromptTokens >= 32 else { return }
+        let ratio = Double(actualPromptTokens) / Double(estimatedPromptTokens)
+        let clamped = min(2.0, max(0.5, ratio))
+        let key = calibrationDefaultsKey(model)
+        calibrationLock.lock(); defer { calibrationLock.unlock() }
+        let current = calibrationCache[key] ?? (UserDefaults.standard.object(forKey: key) as? Double ?? 1.0)
+        let blended = min(2.0, max(0.5, current * 0.7 + clamped * 0.3))
+        calibrationCache[key] = blended
+        UserDefaults.standard.set(blended, forKey: key)
+    }
+
+    /// 当前已学习的模型校准乘数（供诊断显示；未校准时为 1.0）。
+    static func calibrationSummary(for model: String?) -> String {
+        guard let model, !model.isEmpty else { return "未校准" }
+        let f = calibrationFactor(for: model)
+        return f == 1.0 ? "未校准" : String(format: "×%.2f（按真实 usage 校准）", f)
     }
 
     static func estimate(_ messages: [ChatTurnMessage]) -> Int {

@@ -36,7 +36,12 @@ extension Store {
     func applyExtensionBeforePrompt(_ result: PromptBuilder.Result, characterName: String, userName: String) -> PromptBuilder.Result {
         let scripts = extensions.filter { $0.enabled && $0.source != "sillytavern" && !$0.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         let stExts = extensions.filter { $0.enabled && $0.isSillyTavern && !$0.entryJS.isEmpty }
-        guard (!scripts.isEmpty || !stExts.isEmpty), var first = result.messages.first, first.role == "system" else { return result }
+        guard !scripts.isEmpty || !stExts.isEmpty else { return result }
+        // P2-10：首条消息不一定是 system（自定义预设可把首块设为 user/assistant）；优先改写首条 system，
+        // 没有 system 时在开头补一条 system 承载扩展钩子与注入，而不是静默跳过全部扩展。
+        let originalSystemIndex = result.messages.firstIndex(where: { $0.role == "system" })
+        let originalSystemContent = originalSystemIndex.map { result.messages[$0].content } ?? ""
+        var first = originalSystemIndex.map { result.messages[$0] } ?? ChatTurnMessage(role: "system", content: "")
         let chatMessages = (currentSession?.messages ?? []).map { ["role": $0.role, "content": MessageTextSanitizer.displayText($0.content)] }
         let world = extensions.filter { $0.enabled }.flatMap { $0.worldEntries }.map { loreToDict($0) }
         var logs: [String] = []
@@ -114,8 +119,10 @@ extension Store {
         }
         extensionRuntimeNotice = logs.isEmpty ? nil : logs.joined(separator: "；")
         var hookedMessages = result.messages
-        let systemChanged = first.content != result.messages.first?.content
-        if systemChanged { hookedMessages[0] = first }
+        let systemChanged = first.content != originalSystemContent
+        if systemChanged {
+            if let si = originalSystemIndex { hookedMessages[si] = first } else { hookedMessages.insert(first, at: 0) }
+        }
         if !depthInjects.isEmpty {
             // 深度大的先插入（更靠近历史前部）；相同深度按出现顺序追加在后。
             for inj in depthInjects.sorted(by: { $0.depth > $1.depth }) {
@@ -190,7 +197,7 @@ extension Store {
                 throw CardToolsError.invalidFile("这是酒馆助手脚本库 JSON（type=script），依赖酒馆助手网页环境，灯下扩展系统无法直接导入。")
             }
             if raw["display_name"] != nil || raw["js"] != nil {
-                throw CardToolsError.invalidFile("这是 SillyTavern 扩展 manifest；灯下已下线 SillyTavern 扩展兼容入口，请改用「设置 → 插件」安装灯下插件。")
+                throw CardToolsError.invalidFile("这是 SillyTavern 扩展 manifest，请通过「设置 → 插件 → 酒馆扩展」导入酒馆扩展目录或 ZIP（JavaScriptCore 兼容层；依赖真实 DOM 的界面扩展不会渲染）；灯下原生插件请用「设置 → 插件 → 灯下插件」的 ZIP 安装。")
             }
             let id = JSONField.string(raw["id"])
             let name = JSONField.string(raw["name"])

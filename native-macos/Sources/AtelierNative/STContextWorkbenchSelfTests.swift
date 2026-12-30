@@ -1,3 +1,4 @@
+#if ATELIER_SELF_TEST
 import Foundation
 
 enum STContextWorkbenchSelfTests {
@@ -212,3 +213,4 @@ enum STContextWorkbenchSelfTests {
               "卡片工作台：返回游玩恢复主界面模式且保留历史")
     }
 }
+#endif
