@@ -202,6 +202,9 @@ extension Store {
             lastMessage: MessageTextSanitizer.displayText(last?.content ?? ""),
             lastUserMessage: MessageTextSanitizer.displayText(lastUser?.content ?? ""),
             lastCharMessage: MessageTextSanitizer.displayText(lastChar?.content ?? ""),
+            messageCount: messages.count,
+            inputGetter: { [weak self] in self?.draftText ?? "" },
+            inputSetter: { [weak self] in self?.draftText = $0 },
             chatVariables: session?.macroVariables ?? [:],
             globalVariables: globalMacroVariables,
             pluginCommandHandler: { [weak self] name, raw in

@@ -770,6 +770,35 @@ enum STExtensionJSRuntime {
         stHost('chat.reload', {});
         return Promise.resolve(!!(r && r.ok));
       }
+      function stVarGet(scope, key) {
+        const r = stHost(scope === 'global' ? 'vars.global.get' : 'vars.get', {});
+        const vars = (r && r.ok && r.variables) ? r.variables : {};
+        const k = String(key);
+        if (!Object.prototype.hasOwnProperty.call(vars, k)) return undefined;
+        const v = vars[k];
+        if (typeof v === 'string') {
+          try { const parsed = JSON.parse(v); if (parsed !== null && typeof parsed === 'object') return parsed; } catch (e) {}
+        }
+        return v;
+      }
+      function stVarSet(scope, key, value) {
+        const obj = {};
+        obj[String(key)] = (value === undefined || value === null) ? null : value;
+        const r = stHost(scope === 'global' ? 'vars.global.set' : 'vars.set', { variables: obj });
+        return !!(r && r.ok);
+      }
+      function stVarDel(scope, key) { return stVarSet(scope, key, null); }
+      function stVarHas(scope, key) { return stVarGet(scope, key) !== undefined; }
+      function stVarAdd(scope, key, delta) {
+        const cur = Number(stVarGet(scope, key));
+        const base = isFinite(cur) ? cur : 0;
+        const d = Number(delta);
+        const next = base + (isFinite(d) ? d : 0);
+        stVarSet(scope, key, next);
+        return next;
+      }
+      const chatMetadata = {};
+      const extensionPrompts = {};
       const eventSource = {
         on: function(e, f) { if (typeof f === 'function') { (listeners[e] = listeners[e] || []).push(f); } return f; },
         once: function(e, f) { const w = function() { eventSource.removeListener(e, w); return f.apply(null, arguments); }; return eventSource.on(e, w); },
@@ -787,8 +816,9 @@ enum STExtensionJSRuntime {
       const contextObj = {
         chat: [], characters: [], groups: [], groupId: null, characterId: 0,
         name1: 'User', name2: 'Character', userName: 'User', characterName: 'Character',
-        chatId: 'atelier', chat_metadata: {}, extensionSettings: extensionSettings,
-        extension_settings: extensionSettings, extension_prompts: {},
+        chatId: 'atelier', chat_metadata: chatMetadata, chatMetadata: chatMetadata, extensionSettings: extensionSettings,
+        extension_settings: extensionSettings, extension_prompts: extensionPrompts, extensionPrompts: extensionPrompts,
+        eventTypes: {},
         eventSource: eventSource, event_types: {}, settings: settings,
         powerUserSettings: settings.power_user, world_info: {}, worldInfo: {},
         max_context: 4096, maxContext: 4096, main_api: 'openai', online_status: 'no_connection',
@@ -860,7 +890,167 @@ enum STExtensionJSRuntime {
         },
         updateMessageBlock: unsupported('updateMessageBlock'), addOneMessage: unsupported('addOneMessage'), printMessages: unsupported('printMessages'),
         saveReply: unsupported('saveReply'), deleteLastMessage: function() { return stDeleteLastMessage(); }, clearChat: unsupported('clearChat'),
-        showSwipeButtons: unsupported('showSwipeButtons'), hideSwipeButtons: unsupported('hideSwipeButtons')
+        showSwipeButtons: unsupported('showSwipeButtons'), hideSwipeButtons: unsupported('hideSwipeButtons'),
+        // P1-11：补齐 SillyTavern 1.20.1 getContext() 其余标准顶层键；能桥接宿主的接真实实现，不能桥接的显式记录 unsupported。
+        customProviders: { apiVersion: 0, register: unsupported('customProviders.register'), get: unsupported('customProviders.get'), list: function() { return []; }, select: unsupported('customProviders.select'), active: function() { return null; }, controls: {} },
+        providerRequests: { apiVersion: 0, send: unsupported('providerRequests.send', Promise.resolve({ ok: false, error: '当前版本不支持' })), hasKey: function() { return false; }, getKeyName: unsupported('providerRequests.getKeyName', ''), createKeyButton: unsupported('providerRequests.createKeyButton') },
+        accountStorage: makeStorage(true, 'account:'),
+        renameChat: unsupported('renameChat'),
+        onlineStatus: 'no_connection',
+        deleteMessage: function(id) {
+          const n = Number(id);
+          const r = stHost('chat.deleteMessages', { ids: [isFinite(n) ? n : 0] });
+          stHost('chat.reload', {});
+          return Promise.resolve(!!(r && r.ok));
+        },
+        generate: unsupported('generate', Promise.resolve('')),
+        sendStreamingRequest: unsupported('sendStreamingRequest', Promise.resolve()),
+        sendGenerationRequest: unsupported('sendGenerationRequest', Promise.resolve()),
+        stopGeneration: unsupported('stopGeneration'),
+        tokenizers: {},
+        getTextTokens: unsupported('getTextTokens', []),
+        getTokenCount: function(text) { return Math.max(0, Math.ceil(String(text == null ? '' : text).length / 4)); },
+        getTokenCountAsync: function(text) { return Promise.resolve(contextObj.getTokenCount(text)); },
+        updateChatMetadata: function(obj, save) { if (obj && typeof obj === 'object') Object.assign(chatMetadata, obj); if (save) stSaveChat(); },
+        saveChat: function() { return stSaveChat(); },
+        openCharacterChat: unsupported('openCharacterChat'),
+        openGroupChat: unsupported('openGroupChat'),
+        activateSendButtons: unsupported('activateSendButtons'),
+        deactivateSendButtons: unsupported('deactivateSendButtons'),
+        SlashCommandParser: {
+          addCommandObject: function(def) {
+            if (!def || !def.name) return def;
+            const name = String(def.name).replace(/^\/+/, '').trim();
+            const cb = def.callback;
+            if (name && typeof cb === 'function') {
+              slashCallbacks[name] = function(args, value) { return cb(args || {}, value == null ? '' : String(value)); };
+              stHost('slash.register', { name: name, options: {} });
+            }
+            return def;
+          },
+          removeCommandObject: function(defOrName) {
+            let name = typeof defOrName === 'string' ? defOrName : ((defOrName && defOrName.name) || '');
+            name = String(name).replace(/^\/+/, '').trim();
+            if (!name) return;
+            delete slashCallbacks[name];
+            stHost('slash.unregister', { name: name });
+          }
+        },
+        SlashCommand: { fromProps: function(p) { return p || {}; } },
+        SlashCommandArgument: { fromProps: function(p) { return p || {}; } },
+        SlashCommandNamedArgument: { fromProps: function(p) { return p || {}; } },
+        SlashCommandEnumValue: function(v, d) { return { value: v, description: d == null ? '' : String(d) }; },
+        ARGUMENT_TYPE: { STRING: 'string', NUMBER: 'number', BOOLEAN: 'boolean', ENUM: 'enum', CLOSURE: 'closure', LIST: 'list', RANGE: 'range', VARIABLE: 'variable' },
+        executeSlashCommandsWithOptions: function(text) {
+          const r = stHost('slash.run', { command: String(text == null ? '' : text) });
+          const pipe = r ? (r.pipe != null ? r.pipe : (r.output != null ? r.output : r.result)) : '';
+          return { pipe: pipe == null ? '' : String(pipe), isError: !!(r && r.error), error: (r && r.error) ? String(r.error) : '', stop: false };
+        },
+        executeSlashCommands: function(text) { return contextObj.executeSlashCommandsWithOptions(text); },
+        timestampToMoment: unsupported('timestampToMoment', null),
+        registerHelper: function() { capture('unsupported', ['registerHelper（已弃用）']); },
+        registerMacro: unsupported('registerMacro'),
+        unregisterMacro: unsupported('unregisterMacro'),
+        registerFunctionTool: unsupported('registerFunctionTool'),
+        unregisterFunctionTool: unsupported('unregisterFunctionTool'),
+        isToolCallingSupported: function() { return false; },
+        canPerformToolCalls: function() { return false; },
+        ToolManager: { registerFunctionTool: unsupported('ToolManager.registerFunctionTool'), unregisterFunctionTool: unsupported('ToolManager.unregisterFunctionTool'), isToolCallingSupported: function() { return false; }, canPerformToolCalls: function() { return false; } },
+        registerDebugFunction: unsupported('registerDebugFunction'),
+        renderExtensionTemplate: function() { capture('unsupported', ['renderExtensionTemplate（依赖模板 DOM）']); return Promise.resolve(''); },
+        renderExtensionTemplateAsync: function() { capture('unsupported', ['renderExtensionTemplateAsync（依赖模板 DOM）']); return Promise.resolve(''); },
+        registerDataBankScraper: unsupported('registerDataBankScraper'),
+        showLoader: unsupported('showLoader'),
+        hideLoader: unsupported('hideLoader'),
+        mainApi: 'openai',
+        ModuleWorkerWrapper: unsupported('ModuleWorkerWrapper'),
+        getTokenizerModel: unsupported('getTokenizerModel', ''),
+        generateRawData: function(options) { return contextObj.generateRaw(options); },
+        writeExtensionField: unsupported('writeExtensionField', Promise.resolve()),
+        writeExtensionFieldBulk: unsupported('writeExtensionFieldBulk', Promise.resolve()),
+        getThumbnailUrl: unsupported('getThumbnailUrl', ''),
+        selectCharacterById: unsupported('selectCharacterById'),
+        messageFormatting: function(text) { return contextObj.substituteParams(String(text == null ? '' : text)); },
+        shouldSendOnEnter: function() { return true; },
+        isMobile: function() { return false; },
+        t: function(s) { return String(s == null ? '' : s); },
+        translate: function(s) { return String(s == null ? '' : s); },
+        getCurrentLocale: function() { return 'zh-CN'; },
+        addLocaleData: unsupported('addLocaleData'),
+        tags: [], tagMap: {},
+        menuType: 'chat',
+        createCharacterData: unsupported('createCharacterData', {}),
+        Popup: { show: function(opts) { return contextObj.callGenericPopup('', 0, opts); } },
+        POPUP_TYPE: { TEXT: 1, CONFIRM: 2, INPUT: 3, DISPLAY: 4 },
+        POPUP_RESULT: { AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: 0, CUSTOM: 1 },
+        chatCompletionSettings: {}, textCompletionSettings: {},
+        getOneCharacter: function(index) { const list = contextObj.characters || []; const i = Number(index); return list[i] !== undefined ? list[i] : (list[0] || null); },
+        getCharacterSource: unsupported('getCharacterSource', ''),
+        importFromExternalUrl: unsupported('importFromExternalUrl', Promise.resolve(null)),
+        importTags: unsupported('importTags'),
+        uuidv4: function() { return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) { const r = Math.random() * 16 | 0; const v = c === 'x' ? r : ((r & 3) | 8); return v.toString(16); }); },
+        humanizedDateTime: function(ts) { const d = ts ? new Date(ts) : new Date(); return d.toLocaleString(); },
+        appendMediaToMessage: unsupported('appendMediaToMessage'),
+        ensureMessageMediaIsArray: function(m) { if (m && !Array.isArray(m.media)) { m.media = (m.media == null || m.media === '') ? [] : [m.media]; } return m; },
+        getMediaDisplay: function(m) { return (m && Array.isArray(m.media) && m.media.length) ? 'image' : 'none'; },
+        getMediaIndex: function() { return 0; },
+        scrollChatToBottom: function() { capture('unsupported', ['scrollChatToBottom']); },
+        scrollOnMediaLoad: function() { capture('unsupported', ['scrollOnMediaLoad']); },
+        macros: { register: unsupported('macros.register'), unregister: unsupported('macros.unregister'), registry: { unregisterMacro: unsupported('macros.registry.unregisterMacro') } },
+        messageFormatter: { format: unsupported('messageFormatter.format', '') },
+        loader: { show: unsupported('loader.show'), hide: unsupported('loader.hide') },
+        chatInput: { send: function(text) { return contextObj.sendChatInput(text); }, attachFiles: unsupported('chatInput.attachFiles'), getFiles: function() { return []; }, clearFiles: function() { capture('unsupported', ['chatInput.clearFiles（输入框附件清空未桥接）']); } },
+        characterCards: { import: unsupported('characterCards.import', Promise.resolve([])) },
+        actions: { register: function() { capture('unsupported', ['actions.register']); }, list: function() { return []; } },
+        swipe: { left: unsupported('swipe.left', Promise.resolve()), right: unsupported('swipe.right', Promise.resolve()), to: unsupported('swipe.to', Promise.resolve()), show: unsupported('swipe.show'), hide: unsupported('swipe.hide'), refresh: unsupported('swipe.refresh'), isAllowed: function() { return false; }, state: function() { return {}; } },
+        variables: {
+          local: {
+            get: function(k) { return stVarGet('local', k); },
+            set: function(k, v) { return stVarSet('local', k, v); },
+            del: function(k) { return stVarDel('local', k); },
+            add: function(k, v) { return stVarAdd('local', k, v); },
+            inc: function(k) { return stVarAdd('local', k, 1); },
+            dec: function(k) { return stVarAdd('local', k, -1); },
+            has: function(k) { return stVarHas('local', k); }
+          },
+          global: {
+            get: function(k) { return stVarGet('global', k); },
+            set: function(k, v) { return stVarSet('global', k, v); },
+            del: function(k) { return stVarDel('global', k); },
+            add: function(k, v) { return stVarAdd('global', k, v); },
+            inc: function(k) { return stVarAdd('global', k, 1); },
+            dec: function(k) { return stVarAdd('global', k, -1); },
+            has: function(k) { return stVarHas('global', k); }
+          }
+        },
+        loadWorldInfo: unsupported('loadWorldInfo', Promise.resolve(null)),
+        saveWorldInfo: unsupported('saveWorldInfo', Promise.resolve()),
+        reloadWorldInfoEditor: unsupported('reloadWorldInfoEditor'),
+        updateWorldInfoList: unsupported('updateWorldInfoList', Promise.resolve()),
+        convertCharacterBook: unsupported('convertCharacterBook', null),
+        getWorldInfoPrompt: unsupported('getWorldInfoPrompt', Promise.resolve({ worldInfoBefore: '', worldInfoAfter: '', worldInfoDepth: [], worldInfoString: '', worldInfoExamples: [], worldInfoPosition: [] })),
+        getWorldInfoNames: unsupported('getWorldInfoNames', []),
+        CONNECT_API_MAP: {},
+        getTextGenServer: unsupported('getTextGenServer', ''),
+        extractMessageFromData: function(data) {
+          if (typeof data === 'string') return data;
+          if (data && typeof data.message === 'string') return data.message;
+          return '';
+        },
+        getPresetManager: unsupported('getPresetManager', null),
+        getChatCompletionModel: function() { return ''; },
+        ChatCompletionService: { sendRequest: unsupported('ChatCompletionService.sendRequest', Promise.resolve({})) },
+        TextCompletionService: { sendRequest: unsupported('TextCompletionService.sendRequest', Promise.resolve({})) },
+        ConnectionManagerRequestService: { sendRequest: unsupported('ConnectionManagerRequestService.sendRequest', Promise.resolve({})) },
+        updateReasoningUI: unsupported('updateReasoningUI'),
+        parseReasoningFromString: function(s) { return { reasoning: '', content: String(s == null ? '' : s) }; },
+        getReasoningTemplateByName: unsupported('getReasoningTemplateByName', null),
+        unshallowCharacter: unsupported('unshallowCharacter', Promise.resolve()),
+        unshallowGroupMembers: unsupported('unshallowGroupMembers', Promise.resolve()),
+        getExtensionManifest: unsupported('getExtensionManifest', null),
+        openThirdPartyExtensionMenu: unsupported('openThirdPartyExtensionMenu'),
+        symbols: { ignore: '\u001f' },
+        constants: { unset: null }
       };
       function getContext() { return contextObj; }
       const SillyTavern = { getContext: getContext, getContextSafe: getContext };
@@ -990,6 +1180,7 @@ enum STExtensionJSRuntime {
         if (typeof obj === 'string') { try { obj = JSON.parse(obj); } catch (e) { obj = {}; } }
         global.event_types = obj || {};
         contextObj.event_types = global.event_types;
+        contextObj.eventTypes = global.event_types;
       };
       global.__stRunHook = function(name) {
         try {

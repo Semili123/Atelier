@@ -39,6 +39,27 @@ extension Store {
             return stJSONString(["ok": true, "variables": vars])
         case "vars.set":
             return stApplyVariablesSet(args)
+        case "vars.global.get":
+            return stJSONString(["ok": true, "variables": globalMacroVariables])
+        case "vars.global.set":
+            let incoming = args["variables"] as? [String: Any] ?? [:]
+            func strVal(_ v: Any) -> String {
+                if let s = v as? String { return s }
+                if let n = v as? NSNumber { return n.stringValue }
+                if let b = v as? Bool { return b ? "true" : "false" }
+                if JSONSerialization.isValidJSONObject(v),
+                   let d = try? JSONSerialization.data(withJSONObject: v, options: [.sortedKeys]),
+                   let s = String(data: d, encoding: .utf8) { return s }
+                return String(describing: v)
+            }
+            var merged = globalMacroVariables
+            for (k, v) in incoming {
+                if v is NSNull { merged.removeValue(forKey: k) }
+                else { merged[k] = strVal(v) }
+            }
+            globalMacroVariables = merged
+            _ = persistLibrary()
+            return stJSONString(["ok": true])
         case "mvu.get":
             return stJSONString(["ok": true, "statData": currentSession?.mvuStatData ?? [:]])
         case "mvu.set":

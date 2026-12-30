@@ -2,7 +2,7 @@
 
 > **项目定位：开源（MIT，见仓库根 `LICENSE`）、仅支持 macOS（不跨平台）、永久免费（无付费档）。**
 
-这是 Atelier 的纯原生 macOS 版：主界面和业务逻辑使用 AppKit / SwiftUI / Foundation，无第三方 Swift 依赖。主界面不使用网页壳；`JavaScriptCore` 用于插件 SDK、SillyTavern 扩展与酒馆助手脚本自动运行器（事件驱动、无界面；补全变量、消息、设置/聊天保存、本地存储等宿主 API，依赖真实 DOM 的界面扩展不会渲染）、EJS 提示词模板等兼容层。只有「设置 → 插件 → 酒馆扩展」里手动开启的「酒馆助手前端脚本沙盒」才会创建隔离的非持久 `WKWebView`（带 CSP、不加载远程网页）。
+这是 Atelier 的纯原生 macOS 版：主界面和业务逻辑使用 AppKit / SwiftUI / Foundation，无第三方 Swift 依赖。主界面不使用网页壳；`JavaScriptCore` 用于插件 SDK、SillyTavern 扩展与酒馆助手脚本自动运行器（事件驱动、无界面；`getContext()` 对齐 SillyTavern 1.20.1 全部 152 个顶层键，变量、消息、设置/聊天保存、本地存储与斜杠命令桥接真实宿主，未桥接 API 显式记录 `unsupported`，依赖真实 DOM 的界面扩展不会渲染）、EJS 提示词模板等兼容层。只有「设置 → 插件 → 酒馆扩展」里手动开启的「酒馆助手前端脚本沙盒」才会创建隔离的非持久 `WKWebView`（带 CSP、不加载远程网页）。
 
 旧 Tauri / TypeScript / Rust 版本已从仓库移除，本目录是唯一维护的应用源码。
 

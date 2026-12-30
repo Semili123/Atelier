@@ -279,11 +279,13 @@ final class PluginInstance {
     let folderURL: URL
     let js: JSContext
     var logs: [String] = []
+    weak var manager: PluginManager?
 
     init?(manifest: PluginManifest, folderURL: URL, dataDirectory: URL, manager: PluginManager) {
         guard let ctx = JSContext() else { return nil }
         self.pluginId = manifest.id
         self.folderURL = folderURL
+        self.manager = manager
         self.js = ctx
         let entryURL = folderURL.appendingPathComponent(manifest.entry)
         guard let source = try? String(contentsOf: entryURL, encoding: .utf8) else { return nil }
@@ -299,6 +301,16 @@ final class PluginInstance {
         }
         let blockObj = unsafeBitCast(hostBlock, to: AnyObject.self)
         ctx.setObject(blockObj, forKeyedSubscript: "__atelierHost" as NSString)
+        // P1-13：异步宿主调用通道（用于 http.get），native 立即返回并在响应完成后回主线程 resolve Promise。
+        let asyncHostBlock: @convention(block) (String, String, String) -> Void = { [weak self] reqId, op, args in
+            guard let self, let manager = self.manager else { return }
+            MainActor.assumeIsolated {
+                manager.handleHostOpAsync(pluginId: manifest.id, op: op, argsJSON: args) { [weak self] resultJSON in
+                    self?.resolveHostAsync(requestId: reqId, resultJSON: resultJSON)
+                }
+            }
+        }
+        ctx.setObject(unsafeBitCast(asyncHostBlock, to: AnyObject.self), forKeyedSubscript: "__atelierHostAsync" as NSString)
 
         let boot = PluginJSRuntime.bootstrap.replacingOccurrences(of: "__PLUGIN_ID__", with: manifest.id)
             .replacingOccurrences(of: "__PLUGIN_VERSION__", with: manifest.version)
@@ -313,6 +325,17 @@ final class PluginInstance {
             ctx.exception = nil
         }
         ctx.atelierEvaluate("globalThis.__atelierExports = (typeof exports !== 'undefined' && exports) ? exports : {};")
+    }
+
+    /// 必须在主线程调用：把异步宿主结果交回 JS Promise。
+    func resolveHostAsync(requestId: String, resultJSON: String) {
+        let idLit = PluginManager.jsLiteral(requestId)
+        let resLit = PluginManager.jsLiteral(resultJSON)
+        js.atelierEvaluate("global.__atelierResolveHost(\(idLit), \(resLit));")
+        if let ex = js.exception {
+            logs.append("异步宿主回调异常：\(ex.toString() ?? "未知")")
+            js.exception = nil
+        }
     }
 
     func dispatch(event: String, payloadJSON: String) -> [String: Any] {
@@ -395,6 +418,24 @@ enum PluginJSRuntime {
             return r ? JSON.parse(r) : {};
           } catch (e) { return { error: String(e && e.message ? e.message : e) }; }
         },
+        http: {
+          // P1-13：HTTP 请求完全异步，不阻塞主线程；返回 Promise<{status, body}|{error}>。
+          get: function(url, options) {
+            return new Promise(function(resolve, reject) {
+              const id = String(++global.__atelierHostSeq) + '_' + Date.now();
+              global.__atelierHostPending[id] = { resolve: resolve, reject: reject };
+              try {
+                const payload = Object.assign({ url: String(url == null ? '' : url) }, options || {});
+                if (typeof global.__atelierHostAsync === 'function') {
+                  global.__atelierHostAsync(id, 'http.get', JSON.stringify(payload));
+                } else {
+                  delete global.__atelierHostPending[id];
+                  reject(new Error('异步宿主通道不可用'));
+                }
+              } catch (e) { delete global.__atelierHostPending[id]; reject(e); }
+            });
+          }
+        },
         randomInt: function(sides) {
           const r = this.host('random', { sides: Number(sides) || 6 });
           return (r && typeof r.value === 'number') ? r.value : 1;
@@ -426,6 +467,15 @@ enum PluginJSRuntime {
         }
       };
       global.Atelier = Atelier;
+      global.__atelierHostSeq = 0;
+      global.__atelierHostPending = {};
+      global.__atelierResolveHost = function(id, resultJSON) {
+        const p = global.__atelierHostPending[id];
+        if (!p) return;
+        delete global.__atelierHostPending[id];
+        try { p.resolve(JSON.parse(resultJSON || '{}')); }
+        catch (e) { p.reject(e); }
+      };
       global.exports = global.exports || {};
       global.module = { exports: global.exports };
       global.__atelierDispatch = function(event, payloadJSON) {
@@ -674,6 +724,69 @@ final class PluginManager {
         store?.plugins.first(where: { $0.id == id })?.manifest
     }
 
+    private enum HTTPGetCheck { case success(URL), failure(String) }
+
+    private func validateHTTPGet(pluginId: String, manifest: PluginManifest, args: [String: Any]) -> HTTPGetCheck {
+        let url = JSONField.string(args["url"])
+        guard manifest.permissions.network.contains(where: { _ in true }), PluginSandbox.networkAllowed(url: url, permissions: manifest.permissions) else {
+            recordAudit(pluginId: pluginId, op: "http.get", allowed: false, detail: "域名不在白名单：\(url.prefix(120))")
+            let obj: [String: Any] = ["error": "权限不足：目标地址不在插件网络白名单内"]
+            return .failure((try? JSONSerialization.data(withJSONObject: obj)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}")
+        }
+        guard let realURL = URL(string: url) else {
+            let obj: [String: Any] = ["error": "URL 无效"]
+            return .failure((try? JSONSerialization.data(withJSONObject: obj)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}")
+        }
+        return .success(realURL)
+    }
+
+    /// P1-13：异步宿主入口；目前仅 http.get 走 URLSession 异步回调，其余操作复用同步实现。
+    func handleHostOpAsync(pluginId: String, op: String, argsJSON: String, completion: @escaping (String) -> Void) {
+        guard op == "http.get" else {
+            completion(handleHostOp(pluginId: pluginId, op: op, argsJSON: argsJSON))
+            return
+        }
+        guard let manifest = manifest(for: pluginId) else {
+            completion("{\"error\":\"插件未加载\"}")
+            return
+        }
+        let args: [String: Any] = {
+            guard let data = argsJSON.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+            return obj
+        }()
+        let realURL: URL
+        switch validateHTTPGet(pluginId: pluginId, manifest: manifest, args: args) {
+        case .failure(let err): completion(err); return
+        case .success(let url): realURL = url
+        }
+        recordAudit(pluginId: pluginId, op: "http.get", allowed: true, detail: String(realURL.absoluteString.prefix(160)))
+        let guardDelegate = PluginHTTPGuard(permissions: manifest.permissions)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 6
+        cfg.timeoutIntervalForResource = 6
+        let session = URLSession(configuration: cfg, delegate: guardDelegate, delegateQueue: nil)
+        var req = URLRequest(url: realURL, timeoutInterval: 6)
+        req.httpMethod = "GET"
+        req.setValue("Atelier-Plugin/\(manifest.id)", forHTTPHeaderField: "User-Agent")
+        let task = session.dataTask(with: req)
+        guardDelegate.task = task
+        guardDelegate.onFinish = { result in
+            session.invalidateAndCancel()
+            DispatchQueue.main.async {
+                if let d = try? JSONSerialization.data(withJSONObject: result), let str = String(data: d, encoding: .utf8) {
+                    completion(str)
+                } else {
+                    completion("{\"error\":\"响应序列化失败\"}")
+                }
+            }
+        }
+        let timeout = DispatchWorkItem { [weak guardDelegate] in guardDelegate?.timeoutFired() }
+        guardDelegate.timeoutWorkItem = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 7, execute: timeout)
+        task.resume()
+    }
+
     func handleHostOp(pluginId: String, op: String, argsJSON: String) -> String {
         guard let manifest = manifest(for: pluginId), let store else { return "{\"error\":\"插件未加载\"}" }
         let args = (argsJSON.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
@@ -878,33 +991,13 @@ final class PluginManager {
             recordAudit(pluginId: pluginId, op: "guide.add", allowed: ok, detail: "turns=\(turns) text=\(text.prefix(40))")
             return reply(ok ? ["ok": true] : ["error": "当前没有可写入指引的进行中会话"])
         case "http.get":
-            let url = JSONField.string(args["url"])
-            guard manifest.permissions.network.contains(where: { _ in true }), PluginSandbox.networkAllowed(url: url, permissions: manifest.permissions) else {
-                recordAudit(pluginId: pluginId, op: "http.get", allowed: false, detail: "域名不在白名单：\(url.prefix(120))")
-                return reply(["error": "权限不足：目标地址不在插件网络白名单内"])
+            // P1-13：同步宿主入口不再阻塞等待网络；校验失败仍立即返回权限错误，合法请求提示改用异步 API。
+            switch validateHTTPGet(pluginId: pluginId, manifest: manifest, args: args) {
+            case .failure(let err): return err
+            case .success(let realURL):
+                recordAudit(pluginId: pluginId, op: "http.get", allowed: true, detail: String(realURL.absoluteString.prefix(160)))
+                return reply(["error": "http.get 为异步操作，请在 JS 中使用 await Atelier.http.get(url)"])
             }
-            guard let realURL = URL(string: url) else { return reply(["error": "URL 无效"]) }
-            recordAudit(pluginId: pluginId, op: "http.get", allowed: true, detail: String(url.prefix(160)))
-            // P1-13：独立 delegate 校验重定向目标仍处于插件网络白名单；流式累计上限 256KB；超时后取消任务并用锁保护结果，消除数据竞态。
-            let guardDelegate = PluginHTTPGuard(permissions: manifest.permissions)
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = 6
-            cfg.timeoutIntervalForResource = 6
-            let session = URLSession(configuration: cfg, delegate: guardDelegate, delegateQueue: nil)
-            var req = URLRequest(url: realURL, timeoutInterval: 6)
-            req.httpMethod = "GET"
-            req.setValue("Atelier-Plugin/\(manifest.id)", forHTTPHeaderField: "User-Agent")
-            let task = session.dataTask(with: req)
-            guardDelegate.task = task
-            task.resume()
-            let completedInTime = guardDelegate.wait(timeout: 7)
-            if !completedInTime {
-                task.cancel()
-                session.invalidateAndCancel()
-                return reply(["error": "请求超时"])
-            }
-            session.finishTasksAndInvalidate()
-            return reply(guardDelegate.snapshot())
         case "fate.roll":
             let rule = JSONField.string(args["rule"], default: "2d6")
             let difficulty = JSONField.string(args["difficulty"], default: "moderate")
@@ -1419,11 +1512,10 @@ final class PluginManager {
     }
 }
 
-/// P1-13：插件 http.get 的受限 URLSession delegate（重定向白名单校验 + 大小上限 + 线程安全结果）。
+/// P1-13：插件 http.get 的受限 URLSession delegate（重定向白名单校验 + 大小上限 + 超时 + 异步回调，不在任何线程阻塞等待）。
 final class PluginHTTPGuard: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let permissions: PluginPermissions
     private let lock = NSLock()
-    private let sem = DispatchSemaphore(value: 0)
     private var finished = false
     private var data = Data()
     private var status = 0
@@ -1431,6 +1523,8 @@ final class PluginHTTPGuard: NSObject, URLSessionDataDelegate, @unchecked Sendab
     private var redirectBlocked = false
     private let maxBytes = 262_144
     weak var task: URLSessionTask?
+    var timeoutWorkItem: DispatchWorkItem?
+    var onFinish: (([String: Any]) -> Void)?
 
     init(permissions: PluginPermissions) { self.permissions = permissions }
 
@@ -1450,7 +1544,6 @@ final class PluginHTTPGuard: NSObject, URLSessionDataDelegate, @unchecked Sendab
         let expected = response.expectedContentLength
         lock.unlock()
         if expected > Int64(maxBytes * 4) {
-            // 不下载超大响应（上限约为所需 256KB 的 4 倍时提前中止）。
             completionHandler(.cancel)
         } else {
             completionHandler(.allow)
@@ -1467,31 +1560,35 @@ final class PluginHTTPGuard: NSObject, URLSessionDataDelegate, @unchecked Sendab
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        finish(error: error)
+    }
+
+    /// 超时由外部 DispatchWorkItem 触发；取消请求并返回明确错误。
+    func timeoutFired() {
+        task?.cancel()
+        finish(error: nil, forcedError: "请求超时")
+    }
+
+    private func finish(error: Error?, forcedError: String? = nil) {
         lock.lock()
-        if let error {
+        if finished { lock.unlock(); return }
+        finished = true
+        timeoutWorkItem?.cancel()
+        if let forcedError { errorText = forcedError }
+        else if let error {
             if redirectBlocked { errorText = "重定向目标不在网络白名单内，已阻止" }
             else { errorText = error.localizedDescription }
         }
-        if !finished {
-            finished = true
-            lock.unlock()
-            sem.signal()
-        } else {
-            lock.unlock()
+        let result: [String: Any]
+        if let errorText { result = ["error": errorText] }
+        else if redirectBlocked { result = ["error": "重定向目标不在网络白名单内，已阻止"] }
+        else {
+            let text = String(data: data, encoding: .utf8) ?? ""
+            result = ["status": status, "body": text]
         }
-    }
-
-    /// 返回是否在超时前完成。
-    func wait(timeout: TimeInterval) -> Bool {
-        let r = sem.wait(timeout: .now() + timeout)
-        return r == .success
-    }
-
-    func snapshot() -> [String: Any] {
-        lock.lock(); defer { lock.unlock() }
-        if let errorText { return ["error": errorText] }
-        if redirectBlocked { return ["error": "重定向目标不在网络白名单内，已阻止"] }
-        let text = String(data: data, encoding: .utf8) ?? ""
-        return ["status": status, "body": text]
+        let cb = onFinish
+        onFinish = nil
+        lock.unlock()
+        cb?(result)
     }
 }

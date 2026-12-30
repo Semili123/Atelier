@@ -25,6 +25,11 @@ struct StScriptContext {
     var lastMessage: String = ""
     var lastUserMessage: String = ""
     var lastCharMessage: String = ""
+    /// P1-09：当前会话参与上下文的消息数量（/messages）。
+    var messageCount: Int = 0
+    /// P1-09：输入框读写（/getinput /setinput）。
+    var inputGetter: (() -> String)? = nil
+    var inputSetter: ((String) -> Void)? = nil
     var chatVariables: [String: String] = [:]
     var globalVariables: [String: String] = [:]
     var now: Date = Date()
@@ -57,7 +62,12 @@ enum StScriptEngine {
         "/concat", "/replace", "/match", "/choose", "/random", "/roll", "/time", "/date", "/datetime",
         "/stop", "/swipe", "/trigger", "/gen", "/generate",
         // P1-09：与执行器保持一致；/continueas 明确报未实现而不是被吞掉；/help 输出当前支持子集。
-        "/continueas", "/help", "/upper-case", "/lower-case"
+        "/continueas", "/help", "/upper-case", "/lower-case",
+        // P1-09：数学、字符串判断、聊天上下文读取、输入框与时间/uuid 命令。
+        "/add", "/sub", "/mul", "/div", "/mod", "/pow", "/round", "/floor", "/ceil", "/abs", "/min", "/max",
+        "/contains", "/startswith", "/endswith",
+        "/messages", "/lastmessage", "/lastusermessage", "/lastcharmessage", "/getinput", "/setinput",
+        "/timestamp", "/uuid"
     ]
 
     /// 判断输入框文本是否属于可本地执行的 STScript 命令（避免把普通 /笑 等聊天文本误吞）。
@@ -218,6 +228,12 @@ enum StScriptEngine {
     }
 
     // MARK: - Helpers
+
+    private static func formatStScriptNumber(_ value: Double) -> String {
+        guard value.isFinite else { return String(value) }
+        if value == value.rounded() && abs(value) < 1e15 { return String(Int64(value)) }
+        return String(value)
+    }
 
     private static func splitQuotedArgs(_ raw: String) -> [String] {
         var out: [String] = []
@@ -551,6 +567,73 @@ enum StScriptEngine {
                         f.locale = Locale(identifier: "en_US_POSIX")
                         f.dateFormat = cmd == "/time" ? "HH:mm:ss" : (cmd == "/date" ? "yyyy-MM-dd" : "yyyy-MM-dd HH:mm:ss")
                         pipe = f.string(from: context.now)
+                    case "/add", "/sub", "/mul", "/div", "/mod", "/pow", "/min", "/max":
+                        // 参数可以是 "a b"，也可以是当前 pipe 作为左操作数 + 一个参数（5 | /add 3）。
+                        let nums = splitQuotedArgs(raw).compactMap { Double($0) }
+                        let left: Double
+                        let right: Double
+                        if nums.count >= 2 { left = nums[0]; right = nums[1] }
+                        else if nums.count == 1 {
+                            if let p = Double(pipe.trimmingCharacters(in: .whitespacesAndNewlines)) { left = p; right = nums[0] }
+                            else if cmd == "/min" || cmd == "/max" { left = nums[0]; right = nums[0] }
+                            else { left = nums[0]; right = 0 }
+                        } else {
+                            throw ParseFailure(message: "\(cmd) 需要至少一个数字参数")
+                        }
+                        let value: Double
+                        switch cmd {
+                        case "/add": value = left + right
+                        case "/sub": value = left - right
+                        case "/mul": value = left * right
+                        case "/div":
+                            guard right != 0 else { throw ParseFailure(message: "/div 除数不能为 0") }
+                            value = left / right
+                        case "/mod":
+                            guard right != 0 else { throw ParseFailure(message: "/mod 除数不能为 0") }
+                            value = fmod(left, right)
+                        case "/pow": value = Foundation.pow(left, right)
+                        case "/min": value = Swift.min(left, right)
+                        default: value = Swift.max(left, right)
+                        }
+                        pipe = formatStScriptNumber(value)
+                    case "/round", "/floor", "/ceil", "/abs":
+                        let src = splitQuotedArgs(raw).first ?? pipe.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard let n = Double(src) else { throw ParseFailure(message: "\(cmd) 需要一个数字参数或数值管道") }
+                        let value: Double
+                        switch cmd {
+                        case "/round": value = n.rounded()
+                        case "/floor": value = Foundation.floor(n)
+                        case "/ceil": value = Foundation.ceil(n)
+                        default: value = Swift.abs(n)
+                        }
+                        pipe = formatStScriptNumber(value)
+                    case "/contains", "/startswith", "/endswith":
+                        let args = splitQuotedArgs(raw)
+                        let needle = args.first ?? ""
+                        let hay = args.count >= 2 ? args.dropFirst().joined(separator: " ") : pipe
+                        let ok: Bool
+                        if cmd == "/contains" { ok = hay.contains(needle) }
+                        else if cmd == "/startswith" { ok = hay.hasPrefix(needle) }
+                        else { ok = hay.hasSuffix(needle) }
+                        pipe = ok ? "true" : "false"
+                    case "/messages":
+                        pipe = String(context.messageCount)
+                    case "/lastmessage":
+                        pipe = context.lastMessage
+                    case "/lastusermessage":
+                        pipe = context.lastUserMessage
+                    case "/lastcharmessage":
+                        pipe = context.lastCharMessage
+                    case "/getinput":
+                        pipe = context.inputGetter?() ?? ""
+                    case "/setinput":
+                        let text = stripQuotes(raw.isEmpty ? pipe : raw)
+                        context.inputSetter?(text)
+                        pipe = text
+                    case "/timestamp":
+                        pipe = String(Int(context.now.timeIntervalSince1970))
+                    case "/uuid":
+                        pipe = UUID().uuidString.lowercased()
                     case "/help":
                         // 明确列出本地可直接执行的命令子集；ST 全量约 457 个命令不会伪装已实现。
                         let list = knownCommands.sorted().joined(separator: " ")

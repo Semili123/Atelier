@@ -367,45 +367,25 @@ enum RegexTextEngine {
         return tokens
     }
 
-    private static func replacementString(for match: NSTextCheckingResult, in text: String, tokens: [ReplacementToken], trims: [String]) -> String {
-        let ns = text as NSString
+    private static func replacementString(for match: JSRegexMatch, tokens: [ReplacementToken], trims: [String]) -> String {
+        func trimmed(_ raw: String) -> String {
+            var value = raw
+            for trim in trims where !trim.isEmpty { value = value.replacingOccurrences(of: trim, with: "") }
+            return value
+        }
         var out = ""
         for token in tokens {
             switch token.kind {
             case .literal(let s):
                 out += s
             case .group(let idx):
-                guard idx < match.numberOfRanges else { continue }
-                let r = match.range(at: idx)
-                guard r.location != NSNotFound, r.location + r.length <= ns.length else { continue }
-                var value = ns.substring(with: r)
-                for trim in trims where !trim.isEmpty { value = value.replacingOccurrences(of: trim, with: "") }
-                out += value
+                if idx == 0 { out += trimmed(match.value) }
+                else if idx >= 1, idx - 1 < match.groups.count, let g = match.groups[idx - 1] { out += trimmed(g) }
             case .named(let name):
-                let r = match.range(withName: name)
-                guard r.location != NSNotFound, r.location + r.length <= ns.length else { continue }
-                var value = ns.substring(with: r)
-                for trim in trims where !trim.isEmpty { value = value.replacingOccurrences(of: trim, with: "") }
-                out += value
+                if let g = match.named[name] { out += trimmed(g) }
             }
         }
         return out
-    }
-
-    private static func compile(_ pattern: String, flags: String) throws -> (NSRegularExpression, Bool, Bool) {
-        var opts: NSRegularExpression.Options = []
-        if flags.contains("i") { opts.insert(.caseInsensitive) }
-        if flags.contains("m") { opts.insert(.anchorsMatchLines) }
-        if flags.contains("s") { opts.insert(.dotMatchesLineSeparators) }
-        // P1-19：JS 的 u / v 标志在 ICU 正则中映射为 Unicode 词边界语义（\b / \B 按 Unicode 规则判断）。
-        // 说明：ICU 不支持 JS v 标志的 set notation（[\p{...}--...]），此类模式会被当作普通字符类编译。
-        if flags.contains("u") || flags.contains("v") { opts.insert(.useUnicodeWordBoundaries) }
-        let regex = try NSRegularExpression(pattern: pattern, options: opts)
-        return (regex, flags.contains("g"), flags.contains("y"))
-    }
-
-    private struct RegexTimeoutError: LocalizedError {
-        var errorDescription: String? { "正则匹配超过 1.5 秒上限，已中止（请简化嵌套量词或缩短文本）" }
     }
 
     private static func runRule(_ text: String, rule: TextRule, identity: RegexIdentity) throws -> (String, Int) {
@@ -421,48 +401,28 @@ enum RegexTextEngine {
             pattern = substituteIdentity(pattern, identity: identity, pattern: true, escape: rule.substituteRegex == 2)
         }
         let trims = rule.trimStrings.map { substituteIdentity($0, identity: identity, pattern: false, escape: false) }
-        let (regex, global, sticky) = try compile(pattern, flags: flags)
-        let ns = text as NSString
-        let fullRange = NSRange(location: 0, length: ns.length)
-        var matches: [NSTextCheckingResult] = []
-        if sticky {
-            // P3-03：y（sticky）语义——从 lastIndex（首轮 0）处锚定匹配，失败即停止；配合 g 连续推进。
-            var cursor = 0
-            let deadline = Date().addingTimeInterval(1.5)
-            while cursor <= ns.length {
-                if Date() > deadline { throw RegexTimeoutError() }
-                guard let m = regex.firstMatch(in: text, options: [.anchored], range: NSRange(location: cursor, length: ns.length - cursor)) else { break }
-                matches.append(m)
-                if !global { break }
-                let next = m.range.location + m.range.length
-                if next == cursor { cursor += 1 } else { cursor = next }
-            }
-        } else {
-            // P1-19：通过 reportProgress 回调设置执行时限，防止灾难性回溯卡死主线程。
-            var timedOut = false
-            let deadline = Date().addingTimeInterval(1.5)
-            regex.enumerateMatches(in: text, options: [.reportProgress], range: fullRange) { result, _, stop in
-                if Date() > deadline { timedOut = true; stop.pointee = true; return }
-                if let result { matches.append(result) }
-            }
-            if timedOut { throw RegexTimeoutError() }
-        }
+        let global = flags.contains("g")
+        // P1-19：改用 JavaScriptCore RegExp 执行（与 SillyTavern 一致的 JS 正则语义、标志与命名组），
+        // 内置 1.5 秒执行时限防止灾难性回溯；sticky /u/v / lookbehind 等不再依赖 ICU 近似实现。
+        let matches = try JSRegexEngine.shared.find(text: text, pattern: pattern, flags: flags, maxMatches: global ? 10_000 : 1)
         guard !matches.isEmpty else { return (text, 0) }
-        let limit = global ? matches.count : 1
+        let limit = global ? matches.count : min(1, matches.count)
         let tokens = parseReplacementTemplate(rule.replacement)
+        let ns = text as NSString
         var out = ""
         var cursor = 0
         for idx in 0..<limit {
             let m = matches[idx]
-            if m.range.location > cursor {
-                out += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+            let r = m.range
+            if r.location > cursor {
+                out += ns.substring(with: NSRange(location: cursor, length: r.location - cursor))
             }
-            var rep = replacementString(for: m, in: text, tokens: tokens, trims: trims)
+            var rep = replacementString(for: m, tokens: tokens, trims: trims)
             // P1-08：替换文本里的 {{char}} / {{user}} 宏按当前身份展开。
             if !identity.charName.isEmpty { rep = rep.replacingOccurrences(of: "{{char}}", with: identity.charName) }
             if !identity.userName.isEmpty { rep = rep.replacingOccurrences(of: "{{user}}", with: identity.userName) }
             out += rep
-            cursor = m.range.location + m.range.length
+            cursor = r.location + r.length
         }
         if cursor < ns.length { out += ns.substring(from: cursor) }
         return (out, limit)

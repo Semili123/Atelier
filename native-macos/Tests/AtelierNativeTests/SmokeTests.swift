@@ -129,4 +129,65 @@ final class SmokeTests: XCTestCase {
         XCTAssertFalse(off.selected.contains(where: { $0.content.contains("RECURSED_ENTRY") }))
         XCTAssertTrue(on.selected.contains(where: { $0.content.contains("RECURSED_ENTRY") }))
     }
+
+    // P1-19：正则改为 JavaScriptCore RegExp，验证 lookbehind、命名组与 v 集合运算。
+    func testJSRegexSemantics() {
+        let look = TextRule(id: "js-look", name: "look", pattern: #"(?<=foo)(?<num>\d+)"#, flags: "g", replacement: "$<num>!", enabled: true, scope: "global", runOnPrompt: true, runOnDisplay: true)
+        let out = RegexTextEngine.applyDetailed("foo12 bar foo34", rules: [look], placement: 2, depth: 0, isMarkdown: false)
+        XCTAssertEqual(out.text, "foo12! bar foo34!")
+        XCTAssertTrue(out.warnings.isEmpty, "warnings=\(out.warnings)")
+
+        let set = TextRule(id: "js-v", name: "vset", pattern: #"[\p{L}--[a-z]]+"#, flags: "gv", replacement: "X", enabled: true, scope: "global", runOnPrompt: true, runOnDisplay: true)
+        let outV = RegexTextEngine.applyDetailed("abcÄÖß", rules: [set], placement: 2, depth: 0, isMarkdown: false)
+        XCTAssertEqual(outV.text, "abcX")
+        XCTAssertTrue(outV.warnings.isEmpty, "warnings=\(outV.warnings)")
+    }
+
+    // P1-09：数学/字符串/聊天上下文/输入框/uuid 命令。
+    func testSTScriptExtendedCommands() {
+        var input = "原输入"
+        var ctx = StScriptContext()
+        ctx.messageCount = 4
+        ctx.inputGetter = { input }
+        ctx.inputSetter = { input = $0 }
+
+        let r1 = StScriptEngine.run("/add 2 3", context: ctx)
+        XCTAssertEqual(r1.pipe, "5")
+        let r2 = StScriptEngine.run("/setvar x 5 | /mul {{pipe}} 3", context: ctx)
+        XCTAssertEqual(r2.pipe, "15")
+        let r3 = StScriptEngine.run("/round 2.6", context: ctx)
+        XCTAssertEqual(r3.pipe, "3")
+        let r4 = StScriptEngine.run("/setvar s hello | /contains he {{pipe}}", context: ctx)
+        XCTAssertEqual(r4.pipe, "true")
+        let r5 = StScriptEngine.run("/messages", context: ctx)
+        XCTAssertEqual(r5.pipe, "4")
+        let r6 = StScriptEngine.run("/getinput | /setinput 新输入 | /getinput", context: ctx)
+        XCTAssertTrue(r6.ok, "errors=\(r6.errors)")
+        XCTAssertEqual(input, "新输入")
+        XCTAssertEqual(r6.pipe, "新输入")
+        let r7 = StScriptEngine.run("/uuid", context: ctx)
+        XCTAssertEqual(r7.pipe.count, 36)
+        let r8 = StScriptEngine.run("/div 1 0", context: ctx)
+        XCTAssertFalse(r8.ok)
+    }
+
+    // P1-11：ST getContext 顶层键覆盖 SillyTavern 1.20.1 的 152 个键。
+    func testSTContextCoversAllStandardKeys() {
+        let ctx = JSContext()!
+        ctx.atelierEvaluate(STExtensionJSRuntime.bootstrap)
+        let required = """
+        customProviders providerRequests accountStorage chat characters groups name1 name2 characterId groupId chatId getCurrentChatId getRequestHeaders reloadCurrentChat renameChat saveSettingsDebounced onlineStatus maxContext chatMetadata saveMetadataDebounced streamingProcessor eventSource eventTypes addOneMessage deleteLastMessage deleteMessage generate isGenerating sendStreamingRequest sendGenerationRequest stopGeneration tokenizers getTextTokens getTokenCount getTokenCountAsync extensionPrompts setExtensionPrompt updateChatMetadata saveChat openCharacterChat openGroupChat saveMetadata sendSystemMessage activateSendButtons deactivateSendButtons saveReply substituteParams substituteParamsExtended SlashCommandParser SlashCommand SlashCommandArgument SlashCommandNamedArgument SlashCommandEnumValue ARGUMENT_TYPE executeSlashCommandsWithOptions registerSlashCommand executeSlashCommands timestampToMoment registerHelper registerMacro unregisterMacro registerFunctionTool unregisterFunctionTool isToolCallingSupported canPerformToolCalls ToolManager registerDebugFunction renderExtensionTemplate renderExtensionTemplateAsync registerDataBankScraper callPopup callGenericPopup showLoader hideLoader mainApi extensionSettings ModuleWorkerWrapper getTokenizerModel generateQuietPrompt generateRaw generateRawData writeExtensionField writeExtensionFieldBulk getThumbnailUrl selectCharacterById messageFormatting shouldSendOnEnter isMobile t translate getCurrentLocale addLocaleData tags tagMap menuType createCharacterData event_types Popup POPUP_TYPE POPUP_RESULT chatCompletionSettings textCompletionSettings powerUserSettings getCharacters getOneCharacter getCharacterCardFields getCharacterSource importFromExternalUrl importTags uuidv4 humanizedDateTime updateMessageBlock appendMediaToMessage ensureMessageMediaIsArray getMediaDisplay getMediaIndex scrollChatToBottom scrollOnMediaLoad macros messageFormatter loader chatInput characterCards actions swipe variables loadWorldInfo saveWorldInfo reloadWorldInfoEditor updateWorldInfoList convertCharacterBook getWorldInfoPrompt getWorldInfoNames CONNECT_API_MAP getTextGenServer extractMessageFromData getPresetManager getChatCompletionModel printMessages clearChat ChatCompletionService TextCompletionService ConnectionManagerRequestService updateReasoningUI parseReasoningFromString getReasoningTemplateByName unshallowCharacter unshallowGroupMembers getExtensionManifest openThirdPartyExtensionMenu symbols constants
+        """.split(separator: " ").map(String.init)
+        let js = "JSON.stringify((function(){ var c = getContext(); var missing = " + "\(jsArray(required))" + ".filter(function(k){ return !(k in c); }); return { total: Object.keys(c).length, missing: missing }; })())"
+        let raw = ctx.atelierEvaluate(js)?.toString() ?? "{}"
+        let obj = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+        let missing = obj?["missing"] as? [String] ?? ["解析失败"]
+        XCTAssertTrue(missing.isEmpty, "missing=\(missing)")
+        XCTAssertGreaterThanOrEqual(obj?["total"] as? Int ?? 0, 152)
+    }
+
+    private func jsArray(_ items: [String]) -> String {
+        let data = try! JSONSerialization.data(withJSONObject: items)
+        return String(data: data, encoding: .utf8)!
+    }
 }
