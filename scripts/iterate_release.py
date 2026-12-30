@@ -160,8 +160,10 @@ def current_source_commit(repo_root: Path = REPO_ROOT) -> str:
     if not (repo_root / ".git").exists():
         return "no-git"
     try:
+        # 排除 VERSION（每次打包都会由脚本改写），否则 chore(release) 提交会让“源码提交”永远追着自己变。
+        runtime_paths = [p for p in [*NATIVE_RUNTIME_DIRS, *NATIVE_RUNTIME_FILES] if p != REL_NATIVE_VERSION]
         out = subprocess.run(
-            ["git", "log", "-1", "--format=%H", "--", *NATIVE_RUNTIME_DIRS, *NATIVE_RUNTIME_FILES],
+            ["git", "log", "-1", "--format=%H", "--", *runtime_paths],
             cwd=str(repo_root), capture_output=True, text=True, check=True,
         ).stdout.strip()
         if out:
