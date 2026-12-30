@@ -198,9 +198,8 @@ struct CardFrontendWebView: NSViewRepresentable {
             let requestId = String(describing: body["id"] ?? "")
             let args = body["args"] as? [String: Any] ?? [:]
             let payload = handle(op: op, args: args)
-            let payloadLiteral = CardFrontendPageBridge.jsLiteral(payload)
-            let idLiteral = CardFrontendPageBridge.jsLiteral(requestId)
-            let script = "window.__atelierCardResolve(\(idLiteral), \(payloadLiteral));"
+            // payload 已是 JSON 文本：直接作为 JS 对象字面量传入，不能当字符串传，否则页面收到的是字符串而非对象。
+            let script = CardFrontendPageBridge.resolveScript(requestId: requestId, payload: payload)
             webView?.evaluateJavaScript(script, completionHandler: nil)
         }
 
@@ -292,6 +291,11 @@ enum CardFrontendPageBridge {
               let data = try? JSONSerialization.data(withJSONObject: object, options: []),
               let string = String(data: data, encoding: .utf8) else { return "{}" }
         return string
+    }
+
+    /// 构造把宿主 JSON 结果回传给页面 Promise 的脚本：payload 必须是对象/数组字面量，不能编码成字符串。
+    static func resolveScript(requestId: String, payload: String) -> String {
+        "window.__atelierCardResolve(\(jsLiteral(requestId)), \(payload));"
     }
 
     static func jsLiteral(_ string: String) -> String {

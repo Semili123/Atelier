@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import JavaScriptCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -2757,6 +2758,17 @@ enum SelfTest {
         let probePage = CardFrontendPage(title: "测试开场页", hosts: ["testingcf.jsdelivr.net"], html: cardFrontendBlock, messageId: "probe-msg", messageIndex: 0)
         check(probePage.loadURL?.lastPathComponent == "开场页.html" && probePage.loadURL?.host == "testingcf.jsdelivr.net",
               "v0.8.51 角色卡互动页面可解析 `$('body').load(...)` 远程开场页地址")
+        let bridgeCtx = JSContext()
+        bridgeCtx?.evaluateScript("var window = {}; var seenBridge = null; window.__atelierCardResolve = function(id, payload) { seenBridge = { id: id, type: typeof payload, swipe: payload.messages[0].swipes[1] }; };")
+        let bridgePayload = CardFrontendPageBridge.jsonString([
+            "ok": true,
+            "messages": [["swipes": ["开场", "剧情"] , "swipe_id": 0]]
+        ])
+        bridgeCtx?.evaluateScript(CardFrontendPageBridge.resolveScript(requestId: "r-test", payload: bridgePayload))
+        let bridgeType = bridgeCtx?.evaluateScript("seenBridge.type")?.toString() ?? ""
+        let bridgeSwipe = bridgeCtx?.evaluateScript("seenBridge.swipe")?.toString() ?? ""
+        check(bridgeType == "object" && bridgeSwipe == "剧情",
+              "v0.8.52 页面桥回传解析为 JS 对象而非字符串，开场页可读取 messages[0].swipes")
 
         let draftStamp = store.draftText
         var draftStorePublishes = 0

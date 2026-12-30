@@ -1590,7 +1590,9 @@ struct ComposerTextArea: View {
                 .padding(.top, 8)
                 .padding(.bottom, 4)
                 .disabled(isDisabled)
-            if draft.text.isEmpty {
+            // 中文输入法拼写过程中 SwiftUI 绑定尚未更新，草稿为空时若继续显示占位文字会与预编辑文字重叠；
+            // 因此焦点在输入框内时隐藏占位文字。
+            if draft.text.isEmpty && !focus.wrappedValue {
                 Text(placeholder)
                     .font(.system(size: 14.5))
                     .foregroundStyle(Color.secondary.opacity(0.72))
