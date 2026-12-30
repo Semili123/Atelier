@@ -3,6 +3,13 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// 输入框草稿的独立发布源：逐字输入只刷新输入区与输入相关控件，
+/// 不触发整个 Store 观察链（侧栏、正文视图、右栏状态盘）重算，避免打字卡顿。
+@MainActor
+final class ComposerDraft: ObservableObject {
+    @Published var text: String = ""
+}
+
 @MainActor
 final class Store: ObservableObject {
     let dataDirectory: URL
@@ -120,7 +127,15 @@ final class Store: ObservableObject {
     @Published var extensionErrors: [String: String] = [:]
 
     // 对话状态
-    @Published var draftText: String = ""
+    let composerDraft = ComposerDraft()
+    /// 兼容既有读写入口：实际值存放在独立草稿模型中，避免逐字输入触发全界面重算。
+    var draftText: String {
+        get { composerDraft.text }
+        set {
+            guard composerDraft.text != newValue else { return }
+            composerDraft.text = newValue
+        }
+    }
     /// 「生成候选项」：可点击填入输入框的候选玩家发言
     @Published var candidateReplies: [String] = []
     @Published var scriptLibrary: [ScriptBook] = []
@@ -2725,6 +2740,77 @@ enum SelfTest {
         let ruledShown = MessageTextSanitizer.displayTextAfterRules(ruledOpening)
         check(ruledShown.contains("角色卡前端脚本未执行") && !ruledShown.contains("<script>") && !ruledShown.contains("```"),
               "显示正则替换出的开场页 HTML 块在展示前降级为占位提示")
+        // v0.8.51：角色卡前端区块保留为可点击互动页面 + 输入框草稿独立发布
+        let ruledSegments = MessageTextSanitizer.displaySegmentsAfterRules(ruledOpening)
+        var segmentHasCardBlock = false
+        var segmentHasRawScript = false
+        for seg in ruledSegments {
+            switch seg {
+            case .text(let t):
+                if t.contains("<script>") || t.contains("```") { segmentHasRawScript = true }
+            case .cardFrontend(let block):
+                segmentHasCardBlock = block.hosts.contains("testingcf.jsdelivr.net") && block.html.contains("$('body').load(")
+            }
+        }
+        check(segmentHasCardBlock && !segmentHasRawScript,
+              "v0.8.51 显示正则后的角色卡前端块被拆为独立 CardFrontendBlock，不再以占位文本吞掉页面入口")
+        let probePage = CardFrontendPage(title: "测试开场页", hosts: ["testingcf.jsdelivr.net"], html: cardFrontendBlock, messageId: "probe-msg", messageIndex: 0)
+        check(probePage.loadURL?.lastPathComponent == "开场页.html" && probePage.loadURL?.host == "testingcf.jsdelivr.net",
+              "v0.8.51 角色卡互动页面可解析 `$('body').load(...)` 远程开场页地址")
+
+        let draftStamp = store.draftText
+        var draftStorePublishes = 0
+        let draftProbe = draftStamp == "自检草稿A" ? "自检草稿B" : "自检草稿A"
+        let draftStoreSub = store.objectWillChange.sink { draftStorePublishes += 1 }
+        store.draftText = draftProbe
+        let draftReadBack = store.draftText
+        draftStoreSub.cancel()
+        store.draftText = draftStamp
+        var draftLocalPublishes = 0
+        let localDraft = ComposerDraft()
+        let draftLocalSub = localDraft.objectWillChange.sink { draftLocalPublishes += 1 }
+        localDraft.text = "随打随进"
+        draftLocalSub.cancel()
+        check(draftReadBack == draftProbe && draftStorePublishes == 0 && draftLocalPublishes > 0,
+              "v0.8.51 输入草稿独立于 Store 发布：逐字输入只触发 ComposerDraft 局部刷新，不触发 Store 全局刷新")
+
+        let feDir = FileManager.default.temporaryDirectory.appendingPathComponent("atelier-cardpage-selftest-\(UUID().uuidString)")
+        let feShards = feDir.appendingPathComponent("shards")
+        try? FileManager.default.createDirectory(at: feShards.appendingPathComponent("characters"), withIntermediateDirectories: true)
+        try? "{}".data(using: .utf8)?.write(to: feShards.appendingPathComponent("meta.json"))
+        try? "{}".data(using: .utf8)?.write(to: feShards.appendingPathComponent("library.json"))
+        let prevFeDir = ProcessInfo.processInfo.environment["ATELIER_DATA_DIR"]
+        setenv("ATELIER_DATA_DIR", feDir.path, 1)
+        let feStore = Store()
+        if let prevFeDir { setenv("ATELIER_DATA_DIR", prevFeDir, 1) } else { unsetenv("ATELIER_DATA_DIR") }
+        let feCard = CharacterCard(id: "char-cardpage", name: "开场页测试", description: "", personality: "", scenario: "", firstMessage: "【开场】", alternateGreetings: ["开场白一", "开场白二"], tags: [], avatarURL: nil, portraitURL: nil, loreEntries: [], creatorNotes: "")
+        feStore.characters = [feCard]
+        _ = feStore.persistLibrary()
+        _ = feStore.startWithGreeting(nil, for: feCard)
+        feStore.characters = [feCard]
+        if let feKey = feStore.currentSession?.key, !feStore.currentSession!.messages.isEmpty {
+            feStore.mutateSession(key: feKey) { s in
+                s.messages[0].content = "【开场】"
+                s.messages[0].alternatives = []
+                s.messages[0].alternativeIndex = 0
+            }
+            let feMsgId = feStore.currentSession!.messages[0].id
+            let payload = feStore.cardFrontendMessages(focusMessageId: feMsgId)
+            let firstMsg = payload.first
+            let firstSwipes = firstMsg?["swipes"] as? [String] ?? []
+            let firstSwipeId = (firstMsg?["swipe_id"] as? NSNumber)?.intValue ?? -1
+            check(firstSwipes.count == 3 && firstSwipes.first == "【开场】" && firstSwipeId == 0,
+                  "v0.8.51 开场页桥 getChatMessages 在首次打开时为开场消息补全角色卡全部 3 个 swipes")
+            let applied = feStore.applyCardFrontendSetMessage(messageId: feMsgId, content: "开场白二", swipeId: 2)
+            let appliedMsg = feStore.currentSession?.messages[0]
+            let afterPayload = feStore.cardFrontendMessages(focusMessageId: feMsgId).first
+            let afterSwipeId = (afterPayload?["swipe_id"] as? NSNumber)?.intValue ?? -1
+            check(applied.ok && appliedMsg?.content == "开场白二" && appliedMsg?.alternativeIndex == 2
+                  && appliedMsg?.alternatives.count == 3 && afterSwipeId == 2,
+                  "v0.8.51 开场页桥 setChatMessage(swipe_id) 写回消息版本并持久化，页面再次读取得到新选中版本")
+        } else {
+            check(false, "v0.8.51 开场页桥测试需要隔离会话")
+        }
         let silentModel = store.currentModelForSession
         if store.currentSession != nil, let otherModel = store.models.first(where: { $0 != silentModel }) {
             // 模拟对话栏残留的旧横幅，换模型后应被清除且不产生新提示。

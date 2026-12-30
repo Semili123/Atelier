@@ -78,6 +78,17 @@ enum UpstreamNoiseFilter {
 }
 
 enum MessageTextSanitizer {
+    /// 角色卡前端脚本区块（开场页/状态栏/选项页）：保留原始 HTML，供隔离互动页面渲染。
+    struct CardFrontendBlock: Equatable {
+        let html: String
+        let hosts: [String]
+    }
+
+    enum DisplaySegment: Equatable {
+        case text(String)
+        case cardFrontend(CardFrontendBlock)
+    }
+
     /// 成对出现、连标签带内容一起隐藏的控制区块。
     private static let pairedControlTags = [
         "UpdateVariable", "JSONPatch", "Analysis", "initvar",
@@ -126,7 +137,8 @@ enum MessageTextSanitizer {
 
     /// 将角色卡常见的 HTML/JS 围栏区块（开场页、状态栏、选项页等）从正文中隐藏：
     /// 阅读区显示可读占位提示，模型上下文与摘要直接移除，避免原始脚本代码泄漏到界面或提示词。
-    private static func replaceCardFrontendBlocks(in text: String, renderOptions: Bool) -> String {
+    private static func replaceCardFrontendBlocks(in text: String, renderOptions: Bool, preserve: Bool = false) -> String {
+        guard !preserve else { return text }
         let pattern = "(?:^|\\n)[ \\t]*(?:`{3,}|~{3,})[ \\t]*([A-Za-z]*)[ \\t]*\\n([\\s\\S]*?)\\n[ \\t]*(?:`{3,}|~{3,})[ \\t]*(?=\\n|$)"
         guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return text }
         let ns = text as NSString
@@ -155,6 +167,41 @@ enum MessageTextSanitizer {
         return replaceCardFrontendBlocks(in: normalized, renderOptions: true)
     }
 
+    /// 把显示正则处理后的文本拆成普通正文段与角色卡前端页面段，阅读区据此插入可点击的互动页面入口。
+    static func displaySegmentsAfterRules(_ raw: String) -> [DisplaySegment] {
+        guard !raw.isEmpty else { return [.text("")] }
+        let text = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let pattern = "(?:^|\\n)[ \\t]*(?:`{3,}|~{3,})[ \\t]*([A-Za-z]*)[ \\t]*\\n([\\s\\S]*?)\\n[ \\t]*(?:`{3,}|~{3,})[ \\t]*(?=\\n|$)"
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return [.text(text)]
+        }
+        let ns = text as NSString
+        let matches = re.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        var segments: [DisplaySegment] = []
+        var cursor = 0
+        for match in matches {
+            guard match.numberOfRanges >= 3, match.range.location >= cursor else { continue }
+            let language = ns.substring(with: match.range(at: 1))
+            let body = ns.substring(with: match.range(at: 2))
+            guard isCardFrontendBlock(language: language, body: body) else { continue }
+            if match.range.location > cursor {
+                let before = ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+                    .trimmingCharacters(in: .newlines)
+                if !before.isEmpty { segments.append(.text(before)) }
+            }
+            segments.append(.cardFrontend(CardFrontendBlock(html: body, hosts: cardFrontendHosts(in: body))))
+            cursor = match.range.location + match.range.length
+        }
+        if cursor < ns.length {
+            let tail = ns.substring(from: cursor).trimmingCharacters(in: .newlines)
+            if !tail.isEmpty { segments.append(.text(tail)) }
+        }
+        if segments.isEmpty { return [.text(text)] }
+        return segments
+    }
+
     /// 从消息里提取 `<options>选项1|选项2|...</options>` 的候选项（取最后一组）。
     static func options(in raw: String) -> [String] {
         guard !raw.isEmpty, let re = try? NSRegularExpression(
@@ -171,12 +218,12 @@ enum MessageTextSanitizer {
             .filter { !$0.isEmpty }
     }
 
-    static func displayText(_ raw: String, renderOptions: Bool = false) -> String {
+    static func displayText(_ raw: String, renderOptions: Bool = false, preserveCardBlocks: Bool = false) -> String {
         guard !raw.isEmpty else { return "" }
         var text = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        text = replaceCardFrontendBlocks(in: text, renderOptions: renderOptions)
+        text = replaceCardFrontendBlocks(in: text, renderOptions: renderOptions, preserve: preserveCardBlocks)
         text = UpstreamNoiseFilter.strip(text)
         guard text.contains("<") else {
             return text.trimmingCharacters(in: .whitespacesAndNewlines)

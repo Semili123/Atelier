@@ -112,6 +112,7 @@ struct NativeReadingView: NSViewRepresentable {
     let viewport: ReadingViewportModel
     let hoverController: MessageHoverController
     let onMessageHover: (MessageHoverState?) -> Void
+    let onOpenCardPage: (CardFrontendPage) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -150,10 +151,12 @@ struct NativeReadingView: NSViewRepresentable {
 
         scrollView.documentView = textView
         ReaderTextViewRegistry.activeTextView = textView
+        textView.delegate = context.coordinator
         context.coordinator.textView = textView
         context.coordinator.viewport = viewport
         context.coordinator.hoverController = hoverController
         context.coordinator.onMessageHover = onMessageHover
+        context.coordinator.onOpenCardPage = onOpenCardPage
         hoverController.coordinator = context.coordinator
         viewport.scrollToBottomHandler = { [weak coordinator = context.coordinator] in
             coordinator?.jumpToBottom()
@@ -176,6 +179,10 @@ struct NativeReadingView: NSViewRepresentable {
         context.coordinator.viewport = viewport
         context.coordinator.hoverController = hoverController
         context.coordinator.onMessageHover = onMessageHover
+        context.coordinator.onOpenCardPage = onOpenCardPage
+        if tv.delegate !== context.coordinator {
+            tv.delegate = context.coordinator
+        }
         hoverController.coordinator = context.coordinator
         viewport.scrollToBottomHandler = { [weak coordinator = context.coordinator] in
             coordinator?.jumpToBottom()
@@ -183,7 +190,7 @@ struct NativeReadingView: NSViewRepresentable {
         context.coordinator.renderIfNeeded(textView: tv, self)
     }
 
-    final class Coordinator {
+    final class Coordinator: NSObject, NSTextViewDelegate {
         weak var textView: NSTextView?
         private var lastSignature: String = ""
         private var previousSessionKey: String = ""
@@ -199,10 +206,35 @@ struct NativeReadingView: NSViewRepresentable {
         private var lastProgrammaticScrollTime: CFTimeInterval = 0
         private var lastProgrammaticScrollY: CGFloat = 0
 
-        // 消息悬停 / 滚动位置桥
+        // 消息悬停 / 滚动位置桥 / 角色卡互动页面
         weak var viewport: ReadingViewportModel?
         weak var hoverController: MessageHoverController?
         var onMessageHover: ((MessageHoverState?) -> Void)?
+        var onOpenCardPage: ((CardFrontendPage) -> Void)?
+        private var cardPagePayloads: [String: CardFrontendPage] = [:]
+
+        override init() {
+            super.init()
+        }
+
+        /// 点击正文里的「打开互动页面」链接，把对应角色卡前端页面交给 SwiftUI sheet。
+        func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+            let url: URL?
+            if let u = link as? URL {
+                url = u
+            } else if let ns = link as? NSURL {
+                url = ns as URL
+            } else if let raw = link as? String {
+                url = URL(string: raw)
+            } else {
+                url = nil
+            }
+            guard let url, url.scheme == "atelier-card",
+                  let token = url.lastPathComponent.split(separator: "/").last.map(String.init),
+                  let page = cardPagePayloads[token] else { return false }
+            onOpenCardPage?(page)
+            return true
+        }
         private struct MessageAnchor {
             let id: String
             let index: Int
@@ -420,6 +452,45 @@ struct NativeReadingView: NSViewRepresentable {
             }
         }
 
+        /// 角色卡前端区块在正文里的入口提示：不展示原始脚本，点击链接在隔离 sheet 中打开互动页面。
+        private func cardFrontendNotice(block: MessageTextSanitizer.CardFrontendBlock, token: String, accentColor: NSColor, fontSize: Double) -> NSAttributedString {
+            let out = NSMutableAttributedString()
+            let headerStyle = NSMutableParagraphStyle()
+            headerStyle.lineSpacing = 3
+            headerStyle.paragraphSpacing = 2
+            out.append(NSAttributedString(string: "【角色卡互动页面】\n", attributes: [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+                .foregroundColor: accentColor,
+                .paragraphStyle: headerStyle
+            ]))
+            let hostNote = block.hosts.isEmpty ? "" : "（\(block.hosts.joined(separator: "、"))）"
+            out.append(NSAttributedString(
+                string: "此消息包含需要酒馆前端脚本渲染的页面\(hostNote)，已隔离保护；点击下方链接可打开互动页面。\n",
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: max(11.5, fontSize - 1.5)),
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                    .paragraphStyle: headerStyle
+                ]
+            ))
+            let linkStyle = NSMutableParagraphStyle()
+            linkStyle.lineSpacing = 4
+            linkStyle.paragraphSpacing = 12
+            let linkText = NSMutableAttributedString(string: "打开互动页面 →\n", attributes: [
+                .font: NSFont.systemFont(ofSize: max(12, fontSize - 0.5), weight: .semibold),
+                .foregroundColor: accentColor,
+                .paragraphStyle: linkStyle
+            ])
+            var components = URLComponents()
+            components.scheme = "atelier-card"
+            components.host = "open"
+            components.path = "/\(token)"
+            if let url = components.url {
+                linkText.addAttribute(.link, value: url, range: NSRange(location: 0, length: (linkText.string as NSString).length))
+            }
+            out.append(linkText)
+            return out
+        }
+
         /// 将引号内说的话按所选强调色渲染（支持「」『』“”与英文双引号，中文嵌套引号成对处理）。
         func dialogueStyledString(_ text: String, font: NSFont, color: NSColor, paragraphStyle: NSParagraphStyle, dialogueColor: NSColor?) -> NSAttributedString {
             guard let dialogueColor, !text.isEmpty else {
@@ -531,6 +602,8 @@ struct NativeReadingView: NSViewRepresentable {
             let secondary = NSColor.secondaryLabelColor
             let tertiary = NSColor.tertiaryLabelColor
             let dialogueColor: NSColor? = view.dialogueHighlight ? view.dialogueHighlightColor : nil
+            var cardPagesForRender: [String: CardFrontendPage] = [:]
+            var cardPageCounter = 0
 
             if view.messages.isEmpty && !view.isGenerating {
                 let emptyStyle = NSMutableParagraphStyle()
@@ -577,17 +650,42 @@ struct NativeReadingView: NSViewRepresentable {
                     style.lineSpacing = 5.5
                     style.paragraphSpacing = 12
                     style.lineBreakMode = .byWordWrapping
-                    let sanitizedRaw = MessageTextSanitizer.displayText(msg.content, renderOptions: true)
+                    let sanitizedRaw = MessageTextSanitizer.displayText(msg.content, renderOptions: true, preserveCardBlocks: true)
                     let regexChar = view.groupName != nil ? (msg.speakerName.isEmpty ? (view.groupName ?? "角色") : msg.speakerName) : (view.character?.name ?? "角色")
                     let sanitized = MacroEngine.resolveIdentity(
                         sanitizedRaw,
                         charName: regexChar,
                         userName: view.personaName
                     )
-                    let text = MessageTextSanitizer.displayTextAfterRules(
-                        RegexTextEngine.applyDisplay(sanitized, rules: view.displayRules, role: msg.role, depth: view.messages.count - 1 - idx, charName: regexChar, userName: view.personaName)
+                    let ruledText = RegexTextEngine.applyDisplay(
+                        sanitized,
+                        rules: view.displayRules,
+                        role: msg.role,
+                        depth: view.messages.count - 1 - idx,
+                        charName: regexChar,
+                        userName: view.personaName
                     )
-                    attr.append(self.dialogueStyledString(text + "\n", font: bodyFont, color: NSColor.labelColor, paragraphStyle: style, dialogueColor: dialogueColor))
+                    let segments = MessageTextSanitizer.displaySegmentsAfterRules(ruledText)
+                    for segment in segments {
+                        switch segment {
+                        case .text(let plain):
+                            let shown = plain.trimmingCharacters(in: .newlines)
+                            guard !shown.isEmpty else { continue }
+                            attr.append(self.dialogueStyledString(shown + "\n", font: bodyFont, color: NSColor.labelColor, paragraphStyle: style, dialogueColor: dialogueColor))
+                        case .cardFrontend(let block):
+                            let token = "p\(cardPageCounter)"
+                            cardPageCounter += 1
+                            let pageTitle = (view.groupName != nil ? (view.groupName ?? "角色") : (view.character?.name ?? "角色")) + " · 角色卡互动页面"
+                            cardPagesForRender[token] = CardFrontendPage(
+                                title: pageTitle,
+                                hosts: block.hosts,
+                                html: block.html,
+                                messageId: msg.id,
+                                messageIndex: idx
+                            )
+                            attr.append(self.cardFrontendNotice(block: block, token: token, accentColor: view.accentColor, fontSize: view.fontSize))
+                        }
+                    }
                     if !msg.translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         let tStyle = NSMutableParagraphStyle()
                         tStyle.lineSpacing = 3
@@ -656,20 +754,30 @@ struct NativeReadingView: NSViewRepresentable {
                     style.lineBreakMode = .byWordWrapping
                     let live: String
                     let streamChar = view.groupName != nil ? (view.pendingSpeakerName ?? view.groupName ?? "角色") : (view.character?.name ?? "角色")
-                    let cleanedStream = MessageTextSanitizer.displayTextAfterRules(
-                        RegexTextEngine.applyDisplay(
-                            MacroEngine.resolveIdentity(
-                                MessageTextSanitizer.displayText(view.streamingText, renderOptions: true),
-                                charName: streamChar,
-                                userName: view.personaName
-                            ),
-                            rules: view.displayRules,
-                            role: "assistant",
-                            depth: 0,
+                    let streamRuled = RegexTextEngine.applyDisplay(
+                        MacroEngine.resolveIdentity(
+                            MessageTextSanitizer.displayText(view.streamingText, renderOptions: true, preserveCardBlocks: true),
                             charName: streamChar,
                             userName: view.personaName
-                        )
+                        ),
+                        rules: view.displayRules,
+                        role: "assistant",
+                        depth: 0,
+                        charName: streamChar,
+                        userName: view.personaName
                     )
+                    let streamSegments = MessageTextSanitizer.displaySegmentsAfterRules(streamRuled)
+                    var streamParts: [String] = []
+                    for segment in streamSegments {
+                        switch segment {
+                        case .text(let plain):
+                            let shown = plain.trimmingCharacters(in: .newlines)
+                            if !shown.isEmpty { streamParts.append(shown) }
+                        case .cardFrontend:
+                            streamParts.append("【角色卡互动页面】\n页面生成完成后，可点击正文中的“打开互动页面”入口。")
+                        }
+                    }
+                    let cleanedStream = streamParts.joined(separator: "\n")
                     if cleanedStream.isEmpty {
                         live = view.isStreaming && !view.streamingText.isEmpty ? "…" : (view.streamingText.isEmpty ? "…" : "")
                     } else {
@@ -679,6 +787,7 @@ struct NativeReadingView: NSViewRepresentable {
                 }
             }
 
+            cardPagePayloads = cardPagesForRender
             tv.textStorage?.setAttributedString(attr)
             tv.typingAttributes = [.font: bodyFont, .foregroundColor: NSColor.labelColor]
 

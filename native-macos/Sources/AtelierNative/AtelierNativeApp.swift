@@ -20,6 +20,7 @@ struct AtelierNativeApp: App {
         WindowGroup("\(Brand.chineseName) \(Brand.englishName)") {
             RootSplitView()
                 .environmentObject(store)
+                .environmentObject(store.composerDraft)
                 .frame(minWidth: 1060, minHeight: 680)
                 .background(WindowConfigurator())
                 .tint(Brand.accent)
@@ -67,7 +68,7 @@ struct AtelierNativeApp: App {
                     .keyboardShortcut("d", modifiers: .command)
 
                 Button("增强输入提示词") { store.enhanceDraftPrompt() }
-                    .disabled(store.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isGenerating || store.isEnhancingPrompt)
+                    .disabled(store.isGenerating || store.isEnhancingPrompt)
                 Button("生成候选发言") { store.generateCandidateReplies() }
 
                 Button("命令面板与快速跳转…") { store.showCommandPalette = true }
@@ -111,6 +112,7 @@ struct AtelierNativeApp: App {
         Settings {
             NativeSettingsRootView()
                 .environmentObject(store)
+                .environmentObject(store.composerDraft)
                 .tint(Brand.accent)
         }
         .defaultSize(width: 1120, height: 760)

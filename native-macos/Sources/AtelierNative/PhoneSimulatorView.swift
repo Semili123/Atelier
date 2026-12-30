@@ -7,7 +7,9 @@ import SwiftUI
 /// 数据全部来自当前会话，不引入任何远程资源。
 struct PhoneSimulatorPanel: View {
     @EnvironmentObject var store: Store
+    @EnvironmentObject var draft: ComposerDraft
     @State private var showEmojiBar = true
+    @State private var openedCardPage: CardFrontendPage?
 
     private var charName: String {
         store.currentGroup?.name ?? store.currentCharacter?.name ?? "未选择角色"
@@ -27,6 +29,11 @@ struct PhoneSimulatorPanel: View {
             .frame(maxWidth: .infinity)
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .sheet(item: $openedCardPage) { page in
+            CardFrontendPageSheet(page: page)
+                .environmentObject(store)
+                .environmentObject(store.composerDraft)
+        }
     }
 
     // MARK: 手机外框
@@ -114,7 +121,7 @@ struct PhoneSimulatorPanel: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(["😊", "🌸", "❤️", "…", "？", "！", "🌙", "☕️"], id: \.self) { e in
-                            Button(e) { store.draftText += e }
+                            Button(e) { draft.text += e }
                                 .buttonStyle(.plain)
                                 .font(.system(size: 15))
                         }
@@ -130,7 +137,7 @@ struct PhoneSimulatorPanel: View {
                 Image(systemName: "smiley")
                     .font(.system(size: 14)).foregroundStyle(.secondary)
                     .onTapGesture { showEmojiBar.toggle() }
-                TextField("发消息…", text: $store.draftText)
+                TextField("发消息…", text: $draft.text)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .padding(.horizontal, 10).padding(.vertical, 6)
@@ -187,7 +194,16 @@ struct PhoneSimulatorPanel: View {
     @ViewBuilder
     private func bubble(_ m: ChatMessage) -> some View {
         let isUser = m.role == "user"
-        let text = displayText(m)
+        let segments = displaySegments(m)
+        let hasText = segments.contains { seg in
+            if case .text(let t) = seg { return !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            return false
+        }
+        let hasCard = segments.contains { seg in
+            if case .cardFrontend = seg { return true }
+            return false
+        }
+        let msgIndex = store.messagesForCurrent().firstIndex(where: { $0.id == m.id }) ?? 0
         HStack(alignment: .bottom, spacing: 5) {
             if isUser { Spacer(minLength: 28) }
             if !isUser {
@@ -198,15 +214,60 @@ struct PhoneSimulatorPanel: View {
                     .background(Circle().fill(Brand.accent.opacity(0.16)))
             }
             VStack(alignment: isUser ? .trailing : .leading, spacing: 2) {
-                Text(text.isEmpty ? "（空消息）" : Self.cleanForBubble(text))
-                    .font(.system(size: 12))
-                    .foregroundStyle(isUser ? Color.white : Color.primary)
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(
-                        RoundedRectangle(cornerRadius: 13, style: .continuous)
-                            .fill(isUser ? Brand.accent : Color.primary.opacity(0.07))
-                    )
-                    .textSelection(.enabled)
+                VStack(alignment: isUser ? .trailing : .leading, spacing: 5) {
+                    if !hasText && !hasCard {
+                        Text("（空消息）")
+                            .font(.system(size: 12))
+                            .foregroundStyle(isUser ? Color.white : Color.primary)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                    .fill(isUser ? Brand.accent : Color.primary.opacity(0.07))
+                            )
+                    }
+                    ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                        switch segment {
+                        case .text(let t):
+                            let shown = t.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !shown.isEmpty {
+                                Text(Self.cleanForBubble(shown))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(isUser ? Color.white : Color.primary)
+                                    .padding(.horizontal, 10).padding(.vertical, 6)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                            .fill(isUser ? Brand.accent : Color.primary.opacity(0.07))
+                                    )
+                                    .textSelection(.enabled)
+                            }
+                        case .cardFrontend(let block):
+                            Button {
+                                openedCardPage = CardFrontendPage(
+                                    title: charName + " · 角色卡互动页面",
+                                    hosts: block.hosts,
+                                    html: block.html,
+                                    messageId: m.id,
+                                    messageIndex: msgIndex
+                                )
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "rectangle.on.rectangle.angled")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text("打开角色卡互动页面")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                .foregroundStyle(isUser ? Color.white : Brand.accent)
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(isUser ? Color.white.opacity(0.18) : Brand.accent.opacity(0.12))
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .help("在隔离互动窗口里打开这个角色卡页面（开场页 / 选项 / 状态栏）")
+                        }
+                    }
+                }
                 if !m.createdAt.isEmpty {
                     Text(Self.shortTime(m.createdAt))
                         .font(.system(size: 8.5, design: .monospaced))
@@ -233,10 +294,10 @@ struct PhoneSimulatorPanel: View {
                 } label: { Label("刷新诊断", systemImage: "stethoscope") }
                     .lmButton(.soft, size: .mini)
                 Button {
-                    store.draftText = ""
+                    draft.text = ""
                 } label: { Label("清空草稿", systemImage: "trash") }
                     .lmButton(.ghost, size: .mini)
-                    .disabled(store.draftText.isEmpty)
+                    .disabled(draft.text.isEmpty)
             }
         }
         .padding(10)
@@ -244,14 +305,21 @@ struct PhoneSimulatorPanel: View {
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.03)))
     }
 
-    private func displayText(_ m: ChatMessage) -> String {
-        let raw = MessageTextSanitizer.displayText(m.content, renderOptions: true)
+    private func displaySegments(_ m: ChatMessage) -> [MessageTextSanitizer.DisplaySegment] {
+        let raw = MessageTextSanitizer.displayText(m.content, renderOptions: true, preserveCardBlocks: true)
         let identity = MacroEngine.resolveIdentity(raw, charName: charName, userName: store.personaName)
         let all = store.messagesForCurrent()
-        let depth = max(0, all.count - 1 - (all.firstIndex(where: { $0.id == m.id }) ?? 0))
-        return MessageTextSanitizer.displayTextAfterRules(
-            RegexTextEngine.applyDisplay(identity, rules: store.resolvedRegexRules(for: store.currentSession), role: m.role, depth: depth, charName: charName, userName: store.personaName)
+        let idx = all.firstIndex(where: { $0.id == m.id })
+        let depth = m.id == "streaming" ? 0 : max(0, all.count - 1 - (idx ?? 0))
+        let ruled = RegexTextEngine.applyDisplay(
+            identity,
+            rules: store.resolvedRegexRules(for: store.currentSession),
+            role: m.role,
+            depth: depth,
+            charName: charName,
+            userName: store.personaName
         )
+        return MessageTextSanitizer.displaySegmentsAfterRules(ruled)
     }
 
     private static func cleanForBubble(_ text: String) -> String {

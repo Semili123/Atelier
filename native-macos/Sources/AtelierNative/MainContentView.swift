@@ -349,6 +349,7 @@ struct MainContentView: View {
     @State private var messageHoverController = MessageHoverController()
     @State private var hoveredMessage: MessageHoverState?
     @State private var editingMessage: ChatMessage?
+    @State private var openedCardPage: CardFrontendPage?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -391,6 +392,11 @@ struct MainContentView: View {
         .sheet(item: $editingMessage) { msg in
             MessageEditSheet(message: msg)
                 .environmentObject(store)
+        }
+        .sheet(item: $openedCardPage) { page in
+            CardFrontendPageSheet(page: page)
+                .environmentObject(store)
+                .environmentObject(store.composerDraft)
         }
         .onChange(of: store.selectedSessionKey) { _, _ in
             hoveredMessage = nil
@@ -540,6 +546,9 @@ struct MainContentView: View {
                 hoverController: messageHoverController,
                 onMessageHover: { state in
                     hoveredMessage = state
+                },
+                onOpenCardPage: { page in
+                    openedCardPage = page
                 }
             )
             .onContinuousHover(coordinateSpace: .local) { phase in
@@ -1152,9 +1161,6 @@ struct ComposerFooter: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var editorFocused: Bool
     @State private var hoverQuick = false
-    @State private var pendingEnhanceOriginal: String? = nil
-    @State private var enhanceUndoOriginal: String? = nil
-    @State private var enhanceResultText: String? = nil
 
     var body: some View {
         Group {
@@ -1173,23 +1179,6 @@ struct ComposerFooter: View {
         .padding(.bottom, 12)
         .background(Color.clear)
         .motion(Motion.snappy, value: store.currentSession?.isArchived ?? false)
-        .onChange(of: store.isEnhancingPrompt) { was, now in
-            guard was && !now else { return }
-            guard let original = pendingEnhanceOriginal else { return }
-            pendingEnhanceOriginal = nil
-            if store.draftText != original, !store.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                enhanceUndoOriginal = original
-                enhanceResultText = store.draftText
-            } else {
-                enhanceUndoOriginal = nil
-                enhanceResultText = nil
-            }
-        }
-        .onChange(of: store.selectedSessionKey) { _, _ in
-            pendingEnhanceOriginal = nil
-            enhanceUndoOriginal = nil
-            enhanceResultText = nil
-        }
     }
 
     private var archivedNotice: some View {
@@ -1230,18 +1219,6 @@ struct ComposerFooter: View {
 
     // MARK: - 对话框
 
-    /// 输入区从单行高度起步，随文本行数增长，最多 6 行后内部滚动。
-    private var composerEditorHeight: CGFloat {
-        let text = store.draftText
-        if text.isEmpty { return 44 }
-        let explicitLines = text.split(separator: "\n", omittingEmptySubsequences: false)
-        let estimated = explicitLines.reduce(0) { partial, line in
-            partial + max(1, Int(ceil(Double(line.count) / 44.0)))
-        }
-        let lines = min(max(estimated, 1), 6)
-        return CGFloat(22 + lines * 19)
-    }
-
     private func composerBox(_ session: SessionItem) -> some View {
         VStack(spacing: 5) {
             CharacterOptionsBar()
@@ -1251,28 +1228,11 @@ struct ComposerFooter: View {
             StructuredCandidatePanel()
 
             VStack(spacing: 0) {
-                ZStack(alignment: .topLeading) {
-                    TextEditor(text: $store.draftText)
-                        .focused($editorFocused)
-                        .font(.system(size: 14.5))
-                        .lineSpacing(4)
-                        .scrollContentBackground(.hidden)
-                        .padding(.horizontal, 8)
-                        .padding(.top, 8)
-                        .padding(.bottom, 4)
-                        .disabled(store.isGenerating)
-                    if store.draftText.isEmpty {
-                        Text("和 \(store.currentCharacter?.name ?? "角色") 说点什么，或写下下一步行动…")
-                            .font(.system(size: 14.5))
-                            .foregroundStyle(Color.secondary.opacity(0.72))
-                            .padding(.leading, 15)
-                            .padding(.top, 11)
-                            .allowsHitTesting(false)
-                            .transition(.opacity)
-                    }
-                }
-                .frame(height: composerEditorHeight)
-                .motion(Motion.fade, value: store.draftText.isEmpty)
+                ComposerTextArea(
+                    placeholder: "和 \(store.currentCharacter?.name ?? "角色") 说点什么，或写下下一步行动…",
+                    isDisabled: store.isGenerating,
+                    focus: $editorFocused
+                )
 
                 Rectangle()
                     .fill(Color(nsColor: .separatorColor).opacity(0.45))
@@ -1368,77 +1328,10 @@ struct ComposerFooter: View {
             modelMenu
             thinkingMenu
             streamToggleButton
-            enhancePromptButton
-            if canUndoEnhance {
-                Button("恢复原文") {
-                    if let original = enhanceUndoOriginal { store.draftText = original }
-                    enhanceUndoOriginal = nil
-                    enhanceResultText = nil
-                    editorFocused = true
-                }
-                .lmButton(.ghost, size: .mini)
-                .help("撤销刚才的提示词增强，恢复输入框原文")
-            }
+            EnhancePromptControls(focus: $editorFocused)
             Spacer(minLength: 4)
-            sendOrStopButton
+            ComposerSendButton(focus: $editorFocused)
         }
-    }
-
-    private var canEnhanceDraft: Bool {
-        !store.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !store.isGenerating
-            && !store.isEnhancingPrompt
-            && store.currentSession != nil
-            && store.currentSession?.isArchived != true
-    }
-
-    private var canUndoEnhance: Bool {
-        guard let original = enhanceUndoOriginal, let result = enhanceResultText else { return false }
-        return !store.isEnhancingPrompt && store.draftText == result && original != result
-    }
-
-    /// 「增强提示词」属于输入框草稿工具，放在输入区工具条而不是消息操作栏里。
-    private var enhancePromptButton: some View {
-        Button {
-            guard canEnhanceDraft else { return }
-            pendingEnhanceOriginal = store.draftText
-            enhanceUndoOriginal = nil
-            enhanceResultText = nil
-            store.enhanceDraftPrompt()
-        } label: {
-            HStack(spacing: 4) {
-                if store.isEnhancingPrompt {
-                    LamplitBreathingGlyph(icon: "sparkles", tint: Brand.accent, size: 10.5)
-                } else {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(canEnhanceDraft ? Brand.accent : Color.secondary)
-                }
-                Text(store.isEnhancingPrompt ? "增强中…" : "增强提示词")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(canEnhanceDraft || store.isEnhancingPrompt ? Color.primary : Color.secondary)
-                    .lineLimit(1)
-                    .contentTransition(.opacity)
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(canEnhanceDraft || store.isEnhancingPrompt ? Brand.accent.opacity(0.11) : Color.primary.opacity(0.045))
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(
-                        canEnhanceDraft || store.isEnhancingPrompt ? Brand.accent.opacity(0.34) : Color(nsColor: .separatorColor).opacity(0.38),
-                        lineWidth: 0.75
-                    )
-            )
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(!canEnhanceDraft)
-        .help("把输入框里的文字改写得更生动、更贴近你的原意，结果填回输入框供你继续修改")
-        .motion(Motion.fade, value: store.isEnhancingPrompt)
     }
 
     private var quickMenuButton: some View {
@@ -1491,7 +1384,7 @@ struct ComposerFooter: View {
             }
             Divider()
             Button("清空输入草稿") { store.draftText = "" }
-                .disabled(store.draftText.isEmpty || store.isGenerating)
+                .disabled(store.isGenerating)
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 11, weight: .semibold))
@@ -1637,33 +1530,6 @@ struct ComposerFooter: View {
         LamplitPillLabel(icon: icon, text: text, active: active, chevron: chevron, interactive: true)
     }
 
-    private var sendOrStopButton: some View {
-        Group {
-            if store.isGenerating {
-                Button {
-                    store.stopGenerating()
-                } label: {
-                    Image(systemName: "stop.fill")
-                }
-                .lmCircleButton(.stop, diameter: 32)
-                .keyboardShortcut(".", modifiers: .command)
-                .help("停止生成并保留已生成内容 (⌘.)")
-            } else {
-                Button {
-                    Motion.animate(Motion.bouncy) { store.sendCurrentDraft() }
-                    editorFocused = true
-                } label: {
-                    Image(systemName: "arrow.up")
-                }
-                .lmCircleButton(.primary, diameter: 32)
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(!store.canSendDraft)
-                .help(store.canSendDraft ? "发送并请求模型回复 (⌘↵)" : "输入内容后可发送 (⌘↵)")
-            }
-        }
-        .motion(Motion.snappy, value: store.isGenerating)
-    }
-
     /// 生成中只显示一条轻量状态栏；复制 / 编辑 / 重生成已移到每条消息的 hover 操作条。
     private var generatingStatusBar: some View {
         HStack(spacing: 8) {
@@ -1691,6 +1557,189 @@ struct ComposerFooter: View {
         let think = summary.thinking == "关闭" ? "" : " · 思考 \(thinkLevel)"
         let phase = summary.streamed ? "正在回复" : "正在等待完整回复"
         return "\(name) \(phase)…（\(transport)\(think)）"
+    }
+}
+
+/// 输入框正文：只观察独立草稿模型，逐字输入不会触发主窗口 Store/侧栏/正文视图重算。
+struct ComposerTextArea: View {
+    @EnvironmentObject var draft: ComposerDraft
+    let placeholder: String
+    let isDisabled: Bool
+    let focus: FocusState<Bool>.Binding
+
+    /// 输入区从单行高度起步，随文本行数增长，最多 6 行后内部滚动。
+    private var editorHeight: CGFloat {
+        let text = draft.text
+        if text.isEmpty { return 44 }
+        let explicitLines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        let estimated = explicitLines.reduce(0) { partial, line in
+            partial + max(1, Int(ceil(Double(line.count) / 44.0)))
+        }
+        let lines = min(max(estimated, 1), 6)
+        return CGFloat(22 + lines * 19)
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            TextEditor(text: $draft.text)
+                .focused(focus)
+                .font(.system(size: 14.5))
+                .lineSpacing(4)
+                .scrollContentBackground(.hidden)
+                .padding(.horizontal, 8)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
+                .disabled(isDisabled)
+            if draft.text.isEmpty {
+                Text(placeholder)
+                    .font(.system(size: 14.5))
+                    .foregroundStyle(Color.secondary.opacity(0.72))
+                    .padding(.leading, 15)
+                    .padding(.top, 11)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
+        .frame(height: editorHeight)
+        .motion(Motion.fade, value: draft.text.isEmpty)
+    }
+}
+
+/// 增强提示词与撤销控件：随草稿状态即时更新，但不牵动整条工具栏与其他面板。
+struct EnhancePromptControls: View {
+    @EnvironmentObject var store: Store
+    @EnvironmentObject var draft: ComposerDraft
+    let focus: FocusState<Bool>.Binding
+    @State private var pendingEnhanceOriginal: String? = nil
+    @State private var enhanceUndoOriginal: String? = nil
+    @State private var enhanceResultText: String? = nil
+
+    private var canEnhanceDraft: Bool {
+        !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !store.isGenerating
+            && !store.isEnhancingPrompt
+            && store.currentSession != nil
+            && store.currentSession?.isArchived != true
+    }
+
+    private var canUndoEnhance: Bool {
+        guard let original = enhanceUndoOriginal, let result = enhanceResultText else { return false }
+        return !store.isEnhancingPrompt && draft.text == result && original != result
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            enhancePromptButton
+            if canUndoEnhance {
+                Button("恢复原文") {
+                    if let original = enhanceUndoOriginal { draft.text = original }
+                    enhanceUndoOriginal = nil
+                    enhanceResultText = nil
+                    focus.wrappedValue = true
+                }
+                .lmButton(.ghost, size: .mini)
+                .help("撤销刚才的提示词增强，恢复输入框原文")
+            }
+        }
+        .onChange(of: store.isEnhancingPrompt) { was, now in
+            guard was && !now else { return }
+            guard let original = pendingEnhanceOriginal else { return }
+            pendingEnhanceOriginal = nil
+            if draft.text != original, !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                enhanceUndoOriginal = original
+                enhanceResultText = draft.text
+            } else {
+                enhanceUndoOriginal = nil
+                enhanceResultText = nil
+            }
+        }
+        .onChange(of: store.selectedSessionKey) { _, _ in
+            pendingEnhanceOriginal = nil
+            enhanceUndoOriginal = nil
+            enhanceResultText = nil
+        }
+    }
+
+    private var enhancePromptButton: some View {
+        Button {
+            guard canEnhanceDraft else { return }
+            pendingEnhanceOriginal = draft.text
+            enhanceUndoOriginal = nil
+            enhanceResultText = nil
+            store.enhanceDraftPrompt()
+        } label: {
+            HStack(spacing: 4) {
+                if store.isEnhancingPrompt {
+                    LamplitBreathingGlyph(icon: "sparkles", tint: Brand.accent, size: 10.5)
+                } else {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(canEnhanceDraft ? Brand.accent : Color.secondary)
+                }
+                Text(store.isEnhancingPrompt ? "增强中…" : "增强提示词")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(canEnhanceDraft || store.isEnhancingPrompt ? Color.primary : Color.secondary)
+                    .lineLimit(1)
+                    .contentTransition(.opacity)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(canEnhanceDraft || store.isEnhancingPrompt ? Brand.accent.opacity(0.11) : Color.primary.opacity(0.045))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        canEnhanceDraft || store.isEnhancingPrompt ? Brand.accent.opacity(0.34) : Color(nsColor: .separatorColor).opacity(0.38),
+                        lineWidth: 0.75
+                    )
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canEnhanceDraft)
+        .help("把输入框里的文字改写得更生动、更贴近你的原意，结果填回输入框供你继续修改")
+        .motion(Motion.fade, value: store.isEnhancingPrompt)
+    }
+}
+
+/// 发送 / 停止按钮：只观察草稿与生成状态，保证输入时按钮随内容即时可用。
+struct ComposerSendButton: View {
+    @EnvironmentObject var store: Store
+    @EnvironmentObject var draft: ComposerDraft
+    let focus: FocusState<Bool>.Binding
+
+    private var canSendDraft: Bool {
+        guard let session = store.currentSession, !session.isArchived, !store.isGenerating else { return false }
+        return !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        Group {
+            if store.isGenerating {
+                Button {
+                    store.stopGenerating()
+                } label: {
+                    Image(systemName: "stop.fill")
+                }
+                .lmCircleButton(.stop, diameter: 32)
+                .keyboardShortcut(".", modifiers: .command)
+                .help("停止生成并保留已生成内容 (⌘.)")
+            } else {
+                Button {
+                    Motion.animate(Motion.bouncy) { store.sendCurrentDraft() }
+                    focus.wrappedValue = true
+                } label: {
+                    Image(systemName: "arrow.up")
+                }
+                .lmCircleButton(.primary, diameter: 32)
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(!canSendDraft)
+                .help(canSendDraft ? "发送并请求模型回复 (⌘↵)" : "输入内容后可发送 (⌘↵)")
+            }
+        }
+        .motion(Motion.snappy, value: store.isGenerating)
     }
 }
 
