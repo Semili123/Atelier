@@ -16,6 +16,8 @@ struct LoreEntry: Identifiable, Hashable {
     let role: Int
     let order: Int
     let probability: Int
+    /// P1-05：是否启用概率触发（ST useProbability，默认 true）。
+    let useProbability: Bool
     let group: String
     let groupWeight: Int
     let sticky: Int
@@ -48,6 +50,7 @@ struct LoreEntry: Identifiable, Hashable {
         role: Int = 0,
         order: Int = 100,
         probability: Int = 100,
+        useProbability: Bool = true,
         group: String = "",
         groupWeight: Int = 100,
         sticky: Int = 0,
@@ -78,6 +81,7 @@ struct LoreEntry: Identifiable, Hashable {
         self.role = role
         self.order = order
         self.probability = probability
+        self.useProbability = useProbability
         self.group = group
         self.groupWeight = groupWeight
         self.sticky = sticky
@@ -125,6 +129,8 @@ struct CharacterCard: Identifiable, Hashable {
     var externalDshTavernJSON: String = ""
     /// 外部扩展 extensions.tavern_helper 的原始 JSON（酒馆助手脚本库：scripts 等），保留以便导入导出往返与脚本导入。
     var externalTavernHelperJSON: String = ""
+    /// P0-08：原卡顶层 creator，导出时原样保留，避免把其他作者署名改成 Fablewick。
+    var externalCreator: String = ""
 
     init(
         id: String,
@@ -149,7 +155,8 @@ struct CharacterCard: Identifiable, Hashable {
         sourceCharacterBookName: String = "",
         regexScripts: [TextRule] = [],
         externalDshTavernJSON: String = "",
-        externalTavernHelperJSON: String = ""
+        externalTavernHelperJSON: String = "",
+        externalCreator: String = ""
     ) {
         self.id = id
         self.name = name
@@ -174,6 +181,7 @@ struct CharacterCard: Identifiable, Hashable {
         self.regexScripts = regexScripts
         self.externalDshTavernJSON = externalDshTavernJSON
         self.externalTavernHelperJSON = externalTavernHelperJSON
+        self.externalCreator = externalCreator
     }
 
     var allGreetings: [String] {
@@ -211,6 +219,8 @@ struct ChatMessage: Identifiable, Hashable {
     var speakerName: String
     /// B7：AI 翻译（按消息 id 持久化到分片）
     var translation: String = ""
+    /// P1-01：模型思考正文（reasoning_content / thinking_delta / thought part），与正文分开存储与展示。
+    var reasoningContent: String = ""
 
     init(
         id: String,
@@ -224,7 +234,8 @@ struct ChatMessage: Identifiable, Hashable {
         alternatives: [String] = [],
         alternativeIndex: Int = 0,
         speakerName: String = "",
-        translation: String = ""
+        translation: String = "",
+        reasoningContent: String = ""
     ) {
         self.id = id
         self.role = role
@@ -238,6 +249,7 @@ struct ChatMessage: Identifiable, Hashable {
         self.alternativeIndex = alternativeIndex
         self.speakerName = speakerName
         self.translation = translation
+        self.reasoningContent = reasoningContent
     }
 
     var versionCount: Int { max(alternatives.count, 1) }
@@ -535,6 +547,8 @@ struct PresetInfo: Identifiable, Hashable {
     var regexScripts: [TextRule] = []
     /// 预设提示词后处理（SillyTavern post_processing：merge/semi/strict/single 及 *_tools）
     var postProcessing: String = ""
+    /// P1-02：主对话最大输出 token；0 表示交给渠道默认。
+    var maxTokens: Int = 0
 
     init(
         id: String,
@@ -555,7 +569,8 @@ struct PresetInfo: Identifiable, Hashable {
         seed: Int? = nil,
         stopSequences: [String] = [],
         regexScripts: [TextRule] = [],
-        postProcessing: String = ""
+        postProcessing: String = "",
+        maxTokens: Int = 0
     ) {
         self.id = id
         self.name = name
@@ -576,6 +591,7 @@ struct PresetInfo: Identifiable, Hashable {
         self.stopSequences = stopSequences
         self.regexScripts = regexScripts
         self.postProcessing = postProcessing
+        self.maxTokens = maxTokens
     }
 }
 
@@ -820,7 +836,24 @@ struct QuickCommand: Identifiable, Hashable {
 /// 一轮对话送入模型的消息（纯值，便于自检与 SSE 区分层测试）
 struct ChatTurnMessage: Codable, Equatable {
     let role: String
-    let content: String
+    var content: String
+    /// P1-24：多模态图片输入（data URL 或 https URL）。
+    var images: [String] = []
+
+    init(role: String, content: String, images: [String] = []) {
+        self.role = role
+        self.content = content
+        self.images = images
+    }
+
+    enum CodingKeys: String, CodingKey { case role, content, images }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        role = try c.decode(String.self, forKey: .role)
+        content = try c.decode(String.self, forKey: .content)
+        images = try c.decodeIfPresent([String].self, forKey: .images) ?? []
+    }
 }
 
 struct PromptSummary: Equatable {

@@ -153,6 +153,12 @@ final class STScriptSandboxModel: NSObject, ObservableObject, WKScriptMessageHan
     private var pendingSnapshot: String = "{}"
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        // P2-06：仅接受主 frame、且来自本地 about:blank 文档的桥消息；脚本内嵌第三方 iframe 无法调宿主。
+        guard let wv = webView, message.webView === wv, message.frameInfo.isMainFrame else { return }
+        let origin = message.frameInfo.securityOrigin
+        let originHost = origin.host.lowercased()
+        let scheme = origin.protocol.lowercased()
+        guard originHost.isEmpty || originHost == "localhost", scheme.isEmpty || scheme == "about" || scheme == "file" else { return }
         guard let body = message.body as? [String: Any], let op = body["op"] as? String else { return }
         switch op {
         case "log":
@@ -260,15 +266,31 @@ struct STScriptWebView: NSViewRepresentable {
         config.userContentController = ucc
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.setValue(false, forKey: "drawsBackground")
+        wv.navigationDelegate = context.coordinator
         model.webView = wv
         return wv
     }
 
     func updateNSView(_ nsView: WKWebView, context: Context) {}
 
-    final class Coordinator {
+    final class Coordinator: NSObject, WKNavigationDelegate {
         let model: STScriptSandboxModel
         init(model: STScriptSandboxModel) { self.model = model }
+
+        // P2-06：沙盒页面禁止任何页面级跳转/外部导航，只允许初始 about:blank 文档。
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            guard let url = navigationAction.request.url else { decisionHandler(.cancel); return }
+            let scheme = url.scheme?.lowercased() ?? ""
+            let host = url.host?.lowercased() ?? ""
+            if scheme == "about" || (scheme == "data" && navigationAction.navigationType == .other) {
+                decisionHandler(.allow)
+            } else if navigationAction.navigationType == .other && host.isEmpty {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+            }
+        }
     }
 }
 
@@ -280,6 +302,7 @@ enum STScriptSandboxHarness {
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'">
 <style>
   :root { color-scheme: light dark; }
   body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; margin: 0; padding: 12px; background: transparent; color: CanvasText; font-size: 13px; }

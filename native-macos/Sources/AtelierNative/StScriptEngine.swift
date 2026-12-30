@@ -49,7 +49,7 @@ enum StScriptEngine {
         "/setvar", "/setlocalvar", "/setglobalvar", "/getvar", "/getlocalvar", "/getglobalvar",
         "/addvar", "/addlocalvar", "/addglobalvar", "/subvar", "/incvar", "/incglobalvar", "/decvar", "/decglobalvar",
         "/deletevar", "/deleteglobalvar", "/echo", "/if", "/else", "/pass", "/noop", "/return", "/comment", "/break",
-        "/send", "/sys", "/continue", "/continueas", "/impersonate", "/regenerate", "/abort"
+        "/send", "/sys", "/continue", "/impersonate", "/regenerate", "/abort"
     ]
 
     /// 判断输入框文本是否属于可本地执行的 STScript 命令（避免把普通 /笑 等聊天文本误吞）。
@@ -93,12 +93,18 @@ enum StScriptEngine {
                     i = source.index(after: next)
                     continue
                 }
-                if ch == q { quote = nil; i = source.index(after: i); continue }
+                if ch == q { buf.append(ch); quote = nil; i = source.index(after: i); continue }
                 buf.append(ch)
                 i = source.index(after: i)
                 continue
             }
-            if ch == "\"" || ch == "'" { quote = ch; i = source.index(after: i); continue }
+            if ch == "\"" || ch == "'" {
+                // P1-09：保留引号字符，避免引号内的多空格/首尾空格在 token 重组时被压扁。
+                quote = ch
+                buf.append(ch)
+                i = source.index(after: i)
+                continue
+            }
             if ch == "/", let next = source.index(i, offsetBy: 1, limitedBy: source.endIndex), next < source.endIndex, source[next] == "/" {
                 while i < source.endIndex && source[i] != "\n" { i = source.index(after: i) }
                 continue
@@ -236,7 +242,8 @@ enum StScriptEngine {
         return !(t.isEmpty || t == "0" || t == "false" || t == "null" || t == "undefined")
     }
 
-    private static func compareOperands(_ left: String, _ op: String, _ right: String) -> Bool {
+    private static func compareOperands(_ leftRaw: String, _ op: String, _ rightRaw: String) -> Bool {
+        let left = stripQuotes(leftRaw), right = stripQuotes(rightRaw)
         let ln = Double(left.trimmingCharacters(in: .whitespacesAndNewlines))
         let rn = Double(right.trimmingCharacters(in: .whitespacesAndNewlines))
         let bothNum = !left.trimmingCharacters(in: .whitespaces).isEmpty && !right.trimmingCharacters(in: .whitespaces).isEmpty && ln != nil && rn != nil
@@ -441,6 +448,9 @@ enum StScriptEngine {
                         case "/regenerate": actions.append(.regenerate)
                         default: actions.append(.abort)
                         }
+                    case "/continueas":
+                        // P1-09：不再静默伪装成 /continue；按 ST 语义明确报未实现，避免用户误以为切了角色。
+                        throw ParseFailure(message: "/continueas 需要指定角色卡名，当前版本尚未实现；可先用 /impersonate 或直接续写")
                     default:
                         if let handler = context.pluginCommandHandler,
                            let pluginOut = handler(cmd, raw) {

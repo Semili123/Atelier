@@ -18,21 +18,11 @@ swift build -c release
 
 # 先跑数据解析与只读安全自检，不启动 GUI
 if [[ "${SKIP_SELF_TEST:-0}" != "1" ]]; then
-  echo "==> self-test (data checks + prompt/SSE unit checks)"
-  # 自检在隔离副本上运行，绝不改写真实用户的 shards/ 与 Key 文件
+  echo "==> self-test (hermetic fixture: prompt/SSE/storage checks)"
+  # P0-02：自检完全隔离且不读取用户真实数据（不复制 shards/media/密钥），由程序写入最小夹具。
   SELFTEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/atelier-selftest.XXXXXX")"
   trap 'rm -rf "$SELFTEST_DIR"' EXIT
-  REAL_DATA="${ATELIER_REAL_DATA_DIR:-$HOME/Library/Application Support/com.atelier.mac}"
-  if [[ -d "$REAL_DATA/shards" ]]; then
-    cp -R "$REAL_DATA/shards" "$SELFTEST_DIR/shards"
-  fi
-  if [[ -d "$REAL_DATA/media" ]]; then
-    cp -R "$REAL_DATA/media" "$SELFTEST_DIR/media"
-  fi
-  if [[ -f "$REAL_DATA/native-api-keys.json" ]]; then
-    cp "$REAL_DATA/native-api-keys.json" "$SELFTEST_DIR/native-api-keys.json"
-  fi
-  ATELIER_DATA_DIR="$SELFTEST_DIR" "$BIN_DIR/AtelierNative" --self-test
+  ATELIER_SELF_TEST_HERMETIC=1 ATELIER_DATA_DIR="$SELFTEST_DIR" "$BIN_DIR/AtelierNative" --self-test
   rm -rf "$SELFTEST_DIR"
   trap - EXIT
 fi
@@ -43,6 +33,10 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/AtelierNative" "$APP/Contents/MacOS/AtelierNative"
 if [[ -f "$ICON_SRC" ]]; then
   cp "$ICON_SRC" "$APP/Contents/Resources/AppIcon.icns"
+fi
+# P3-04：许可证随应用包分发
+if [[ -f "$REPO/LICENSE" ]]; then
+  cp "$REPO/LICENSE" "$APP/Contents/Resources/LICENSE"
 fi
 
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -59,7 +53,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>com.atelier.native-sample</string>
+  <string>com.atelier.mac</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
@@ -90,7 +84,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 # ad-hoc 本地签名，不开 App Sandbox 以便读取/原子写回用户会话分片
-codesign --force --deep --sign - --identifier com.atelier.native-sample "$APP" >/dev/null 2>&1 || codesign --force --sign - "$APP"
+codesign --force --deep --sign - --identifier com.atelier.mac "$APP" >/dev/null 2>&1 || codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 
 echo "==> built: $APP"

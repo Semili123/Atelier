@@ -171,9 +171,10 @@ enum ScriptEngine {
             if counts[clean] == nil { order.append(clean) }
             counts[clean, default: 0] += 1
         }
+        let indexMap = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
         let ranked = order.sorted { a, b in
             if counts[a] != counts[b] { return (counts[a] ?? 0) > (counts[b] ?? 0) }
-            return order.firstIndex(of: a)! < order.firstIndex(of: b)!
+            return (indexMap[a] ?? 0) < (indexMap[b] ?? 0)
         }
         return Array(ranked.prefix(limit))
     }

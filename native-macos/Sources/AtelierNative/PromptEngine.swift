@@ -482,6 +482,8 @@ private struct ResolvedWorld {
     var selected: [LoreEntry] = []
     var skipped: [LoreSkipDiag] = []
     var atDepth: [InjectionBlock] = []
+    /// P3-01：position 7（outlet）词条，按标题/别名登记，供 `{{outlet::名称}}` 宏取用。
+    var outlets: [String: String] = [:]
 }
 
 private struct WorldEngine {
@@ -506,33 +508,59 @@ private struct WorldEngine {
         /// B2：同组加权评分的确定性种子（通常为扫描文本）
         groupScoringSeed: String = "",
         /// B1：按模型族校准 Token 估算
-        model: String = ""
+        model: String = "",
+        /// P1-03：按历史消息回放 sticky/cooldown 状态（每条为一条历史消息的纯文本）
+        historyTexts: [String] = [],
+        scanDepth: Int = 2
     ) -> ResolvedWorld {
         var result = ResolvedWorld()
         var pool: [LoreEntry] = []
         var seen = Set<String>()
         for e in entries where e.enabled {
-            let key = "\(e.title)|\(e.content.prefix(80))"
+            // P1-04：按 id+完整内容去重；不再用 title|前 80 字，避免同名且开头相同、正文不同的词条被误合并。
+            let key = "\(e.id)|\(e.content)"
             if seen.contains(key) { continue }
             seen.insert(key)
             pool.append(e)
         }
         guard !pool.isEmpty else { return result }
 
+        // P1-03：sticky / cooldown 基于历史消息回放计算（不再是死字段）。
+        var forcedActive = Set<String>()
+        var cooldownBlocked = Set<String>()
+        if !historyTexts.isEmpty && pool.contains(where: { $0.sticky > 0 || $0.cooldown > 0 }) {
+            let depth = max(1, scanDepth)
+            let n = historyTexts.count
+            for e in pool where (e.sticky > 0 || e.cooldown > 0) && !e.constant {
+                var lastActivation: Int? = nil
+                for i in 0..<n {
+                    let start = max(0, i - depth + 1)
+                    let window = historyTexts[start...i].joined(separator: "\n")
+                    let pos = i + 1
+                    let inCooldown = lastActivation.map { last in pos > last && pos - last <= e.cooldown } ?? false
+                    let matched = e.constant || matchesKeys(e, in: window)
+                    if matched && !inCooldown && pos >= e.delay { lastActivation = pos }
+                }
+                if let last = lastActivation {
+                    if n - last <= e.sticky { forcedActive.insert(e.id) }
+                    else if n - last <= e.cooldown { cooldownBlocked.insert(e.id) }
+                }
+            }
+        }
         var matching: [(LoreEntry, Int)] = []
-        var checked = Set<String>()
+        var checked = Set<Int>()
         var currentScan = scanText
         let maxDelayPass = pool.map { max(0, min(12, $0.delayUntilRecursion)) }.max() ?? 0
         for pass in 0...max(2, maxDelayPass) {
             var newMatches: [(LoreEntry, Int)] = []
-            for (idx, e) in pool.enumerated() where !checked.contains(e.id) {
-                if pass > 0 && e.excludeRecursion { checked.insert(e.id); continue }
+            for (idx, e) in pool.enumerated() where !checked.contains(idx) {
+                if pass > 0 && e.excludeRecursion { checked.insert(idx); continue }
                 if pass > 0 && e.preventRecursion && matching.contains(where: { $0.0.id == e.id }) { continue }
                 let content = e.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !content.isEmpty else { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "内容为空")); checked.insert(e.id); continue }
+                guard !content.isEmpty else { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "内容为空")); checked.insert(idx); continue }
                 if !e.automationId.isEmpty && !automationIds.contains(e.automationId) {
                     if pass == 0 { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "自动化标签未激活（\(e.automationId)）")) }
-                    checked.insert(e.id); continue
+                    checked.insert(idx); continue
                 }
                 if e.delayUntilRecursion > 0 && pass < e.delayUntilRecursion {
                     if pass == 0 { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "等待递归第 \(e.delayUntilRecursion) 层")) }
@@ -540,17 +568,27 @@ private struct WorldEngine {
                 }
                 if !matchesGeneration(e, generationType: generationType) {
                     if pass == 0 { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "触发类型不匹配（\(generationType)）")) }
-                    checked.insert(e.id); continue
+                    checked.insert(idx); continue
                 }
                 if e.delay > 0 && messageCount < e.delay {
                     if pass == 0 { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "延迟触发（需至少 \(e.delay) 条消息）")) }
-                    checked.insert(e.id); continue
+                    checked.insert(idx); continue
                 }
                 if e.position == 7 {
-                    result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "outlet 位置（不注入）"))
-                    checked.insert(e.id); continue
+                    // P3-01：outlet 词条不直接注入，登记到 outlet 表供 {{outlet::名称}} 按需展开。
+                    let value = e.content
+                    if !e.title.isEmpty { result.outlets[e.title] = value }
+                    if let alias = e.title.split(separator: "/").first.map(String.init)?.trimmingCharacters(in: .whitespaces), !alias.isEmpty, alias != e.title {
+                        result.outlets[alias] = value
+                    }
+                    for k in e.keys where !k.isEmpty { result.outlets[k] = value }
+                    checked.insert(idx); continue
                 }
-                let matchedKey = matchesKeys(e, in: currentScan)
+                if cooldownBlocked.contains(e.id) && !forcedActive.contains(e.id) {
+                    if pass == 0 { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "冷却中（cooldown \(e.cooldown)）")) }
+                    checked.insert(idx); continue
+                }
+                let matchedKey = matchesKeys(e, in: currentScan) || forcedActive.contains(e.id)
                 let vecHit: Bool = (e.vectorized && vectorEnabled) ? {
                     if let q = queryEmbedding, let ev = entryEmbeddings[e.id], ev.count == q.count {
                         return VectorWorldEngine.cosine(q, ev) >= 0.30
@@ -575,25 +613,25 @@ private struct WorldEngine {
                     }
                     if !passed {
                         result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "次级关键词条件不满足"))
-                        checked.insert(e.id); continue
+                        checked.insert(idx); continue
                     }
                 }
-                // 概率（稳定伪随机，避免重复构建抖动）
-                if e.probability < 100 {
-                    let seed = abs((e.id.hashValue &* 31) ^ (scanText.prefix(128).hashValue &* 17))
-                    if seed % 100 >= e.probability {
+                // P1-05：尊重 useProbability 开关，并使用真正的每次随机（不再用稳定哈希导致结果固定）。
+                if e.useProbability && e.probability < 100 {
+                    if Int.random(in: 0..<100) >= max(0, e.probability) {
                         result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "概率未命中（\(e.probability)%）"))
-                        checked.insert(e.id); continue
+                        checked.insert(idx); continue
                     }
                 }
-                checked.insert(e.id)
+                checked.insert(idx)
                 newMatches.append((e, idx))
             }
             if newMatches.isEmpty && pass >= maxDelayPass { break }
             if newMatches.isEmpty { continue }
             matching.append(contentsOf: newMatches)
-            let newly = newMatches.map { "【\($0.0.title)】\($0.0.content)" }.joined(separator: "\n")
-            currentScan += "\n" + newly
+            // P1-04：excludeRecursion 的条目只自身激活，其内容不参与后续递归扫描。
+            let newly = newMatches.filter { !$0.0.excludeRecursion }.map { "【\($0.0.title)】\($0.0.content)" }.joined(separator: "\n")
+            if !newly.isEmpty { currentScan += "\n" + newly }
         }
         // 同组选择（B2）：groupOverride 强制胜出 > 评分/加权随机 > 权重最高（平局取靠前）
         var grouped: [String: [(LoreEntry, Int)]] = [:]
@@ -656,7 +694,7 @@ private struct WorldEngine {
         selected.sort { a, b in
             let ra = priorityRank(a.0), rb = priorityRank(b.0)
             if ra != rb { return ra < rb }
-            if a.0.order != b.0.order { return a.0.order < b.0.order }
+            if a.0.order != b.0.order { return a.0.order > b.0.order }
             return (originalIndex[a.0.id] ?? a.1) < (originalIndex[b.0.id] ?? b.1)
         }
         var used = 0
@@ -906,7 +944,9 @@ enum PromptEngine {
             protocolFormatIDs: protocolFormatIDs, protocolRuleIDs: protocolRuleIDs, dynamicIDs: dynamicLoreIDs,
             automationIds: input.activeAutomationIds,
             groupScoringSeed: scanText,
-            model: model)
+            model: model,
+            historyTexts: cleanHistory.map { MessageTextSanitizer.displayText($0.content) },
+            scanDepth: scanDepth)
         let matchedTitles = world.selected.map { $0.title }
 
         func loreText(_ entries: [LoreEntry]) -> String {
@@ -919,7 +959,7 @@ enum PromptEngine {
         func sortLore(_ entries: [LoreEntry]) -> [LoreEntry] {
             entries.sorted { a, b in
                 if a.constant != b.constant { return a.constant && !b.constant }
-                if a.order != b.order { return a.order < b.order }
+                if a.order != b.order { return a.order > b.order }
                 return a.title < b.title
             }
         }
@@ -991,8 +1031,22 @@ enum PromptEngine {
         let authorBlock = authorText.isEmpty ? "" : "[作者注]\n" + authorText
         addSection("author", "作者注", authorBlock)
 
-        let extText = input.extensions.filter { $0.enabled && !$0.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .map { "【扩展：\($0.name)】\n" + expand($0.prompt) }.joined(separator: "\n\n")
+        // P2-10：扩展提示词与注入段共享同一 token 预算（totalBudget 的 3%，120..2000），按顺序先到先得。
+        var extBudget = max(120, min(2000, totalBudget / 100 * 3))
+        var extParts: [String] = []
+        for ext in input.extensions where ext.enabled && !ext.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let body = expand(ext.prompt).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { continue }
+            let block = "【扩展：\(ext.name)】\n" + body
+            let cost = TokenEstimator.estimate(block, model: model)
+            if cost > extBudget {
+                addSection("ext-\(ext.id)", "扩展 · \(ext.name)", block, included: false, detail: "超出扩展提示词预算")
+                continue
+            }
+            extBudget -= cost
+            extParts.append(block)
+        }
+        let extText = extParts.joined(separator: "\n\n")
         addSection("extensions", "扩展提示词", extText)
 
         let extra = expand(input.extraInstruction.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1132,10 +1186,12 @@ enum PromptEngine {
                         if !baseInserted { pushText(basePrompt); baseInserted = true }
                     case "worldinfobefore", "world_info_before":
                         sawWorldBefore = true
-                        pushText(loreBeforeChar.isEmpty ? loreBefore : loreBeforeChar)
+                        // P1-06：before 标记同时承载 position 0（角色前）与 2（作者注顶）。
+                        pushText([loreBeforeChar, loreANTop].filter { !$0.isEmpty }.joined(separator: "\n"))
                     case "worldinfoafter", "world_info_after":
                         sawWorldAfter = true
-                        pushText(loreAfterChar)
+                        // P1-06：after 标记同时承载 position 1（角色后）、3（作者注底）与 5/6（示例前后）。
+                        pushText([loreAfterChar, loreANBottom, loreExampleTop, loreExampleBottom].filter { !$0.isEmpty }.joined(separator: "\n"))
                     case "worldinfodepth", "world_info_depth":
                         break
                     case "chardescription", "char_description":
@@ -1147,7 +1203,7 @@ enum PromptEngine {
                     case "personadescription", "persona_description":
                         sawPersona = true; pushText(personaBlock)
                     case "dialogueexamples", "dialogue_examples":
-                        sawExamples = true; pushText(exampleBlock)
+                        sawExamples = true; pushText(exampleExpanded.isEmpty ? "" : "[示例对话]\n" + exampleExpanded)
                     case "authornote", "author_note", "authornotetop", "author_note_top", "authornotebottom", "author_note_bottom":
                         sawAuthor = true; pushText(authorBlock)
                     case "jailbreak":
@@ -1177,14 +1233,16 @@ enum PromptEngine {
             // 未被提示词块标记覆盖的内置内容仍然补齐，避免自定义预设意外丢失角色卡/世界书/记忆。
             if !sawWorldBefore && !sawWorldAfter && !loreBefore.isEmpty { pushText("[世界书设定]\n" + loreBefore) }
             else {
-                // 预设只含 worldInfoBefore 或 worldInfoAfter 其中一侧标记时，补齐另一侧与作者注位置，避免静默丢失词条。
+                // 预设只含 worldInfoBefore 或 worldInfoAfter 其中一侧标记时，补齐另一侧与作者注/示例位置词条。
                 if !sawWorldBefore && !loreBeforeChar.isEmpty { pushText(loreBeforeChar) }
+                if !sawWorldBefore && !loreANTop.isEmpty { pushText(loreANTop) }
                 if !sawWorldAfter && !loreAfterChar.isEmpty { pushText(loreAfterChar) }
-                if !loreANTop.isEmpty { pushText(loreANTop) }
-                if !loreANBottom.isEmpty { pushText(loreANBottom) }
+                if !sawWorldAfter && !loreANBottom.isEmpty { pushText(loreANBottom) }
+                if !sawWorldAfter && !loreExampleTop.isEmpty { pushText(loreExampleTop) }
+                if !sawWorldAfter && !loreExampleBottom.isEmpty { pushText(loreExampleBottom) }
             }
             if !sawCard && !cardBlock.isEmpty { pushText(cardBlock) }
-            if !sawExamples && !exampleBlock.isEmpty { pushText("[示例对话]\n" + exampleBlock) }
+            if !sawExamples && !exampleExpanded.isEmpty { pushText("[示例对话]\n" + exampleExpanded) }
             if !sawPersona && !personaBlock.isEmpty { pushText(personaBlock) }
             if !memoryBlock.isEmpty { pushText(memoryBlock) }
             if !ragBlock.isEmpty { pushText(ragBlock) }
@@ -1208,7 +1266,19 @@ enum PromptEngine {
             let content = applyPromptRules(base, rules: effectiveRules, role: msg.role, depth: keptMessages.count - 1 - idx, identity: regexIdentity)
             guard !content.isEmpty else { continue }
             let display = msg.speakerName.isEmpty ? content : "【\(msg.speakerName)】\(content)"
-            chatTurns.append(ChatTurnMessage(role: msg.role.lowercased(), content: display))
+            var turnImages: [String] = []
+            if msg.role.lowercased() == "user" {
+                turnImages = msg.imageURLs.compactMap { url -> String? in
+                    if url.isFileURL {
+                        guard let data = try? Data(contentsOf: url), data.count <= 12 * 1024 * 1024 else { return nil }
+                        let ext = url.pathExtension.lowercased()
+                        let mime = ext == "jpg" || ext == "jpeg" ? "image/jpeg" : (ext == "webp" ? "image/webp" : (ext == "gif" ? "image/gif" : "image/png"))
+                        return "data:\(mime);base64,\(data.base64EncodedString())"
+                    }
+                    return url.absoluteString.isEmpty ? nil : url.absoluteString
+                }
+            }
+            chatTurns.append(ChatTurnMessage(role: msg.role.lowercased(), content: display, images: turnImages))
         }
         chatTurns.append(contentsOf: postHistoryTurns)
 
@@ -1239,12 +1309,23 @@ enum PromptEngine {
         if !postHistoryText.isEmpty {
             injections.append(InjectionBlock(content: postHistoryText, depth: 0, role: "system", name: postHistoryName))
         }
-        for block in injections {
+        // P1-07：所有深度注入按下标从后往前插，位置只按原始历史长度计算，互不漂移。
+        struct PendingInjection { let text: String; let role: String; let target: Int; let order: Int; let block: InjectionBlock }
+        let baseTurnCount = chatTurns.count
+        var pendingInjections: [PendingInjection] = []
+        for (order, block) in injections.enumerated() {
             let text = applyPromptRules(expand(block.content), rules: effectiveRules, role: block.role == "user" ? "user" : "assistant", depth: block.depth, identity: regexIdentity)
             guard !text.isEmpty else { continue }
-            let pos = max(0, min(chatTurns.count, chatTurns.count - max(0, block.depth)))
-            chatTurns.insert(ChatTurnMessage(role: block.role, content: text), at: pos)
-            sections.append(PromptSectionDiag(id: "inject-\(block.name)-\(sections.count)", name: block.name, chars: text.count, tokens: TokenEstimator.estimate(text, model: model), included: true, detail: "深度 \(block.depth) · \(block.role)"))
+            let target = max(0, min(baseTurnCount, baseTurnCount - max(0, block.depth)))
+            pendingInjections.append(PendingInjection(text: text, role: block.role, target: target, order: order, block: block))
+        }
+        pendingInjections.sort { a, b in
+            if a.target != b.target { return a.target > b.target }
+            return a.order > b.order
+        }
+        for item in pendingInjections {
+            chatTurns.insert(ChatTurnMessage(role: item.role, content: item.text), at: max(0, min(chatTurns.count, item.target)))
+            sections.append(PromptSectionDiag(id: "inject-\(item.block.name)-\(sections.count)", name: item.block.name, chars: item.text.count, tokens: TokenEstimator.estimate(item.text, model: model), included: true, detail: "深度 \(item.block.depth) · \(item.block.role)"))
         }
 
         if directiveAsFinalUserTurn {
@@ -1254,7 +1335,25 @@ enum PromptEngine {
 
         var rawTurns: [ChatTurnMessage] = [ChatTurnMessage(role: "system", content: system)]
         rawTurns.append(contentsOf: chatTurns)
-        let turns = PromptPostProcessor.apply(rawTurns, mode: preset?.postProcessing ?? "", charName: cardName, userName: input.userName)
+        var turns = PromptPostProcessor.apply(rawTurns, mode: preset?.postProcessing ?? "", charName: cardName, userName: input.userName)
+        if !world.outlets.isEmpty {
+            // P3-01：展开 {{outlet::名称}}（支持 {{outlet::名称}} 与大小写不敏感匹配）。
+            let outletToken = try? NSRegularExpression(pattern: "\\{\\{\\s*outlet::([^}]+?)\\s*\\}\\}", options: [.caseInsensitive])
+            if let outletToken {
+                turns = turns.map { turn in
+                    guard turn.content.contains("{{"), let ns = turn.content as NSString? else { return turn }
+                    let matches = outletToken.matches(in: turn.content, options: [], range: NSRange(location: 0, length: ns.length))
+                    guard !matches.isEmpty else { return turn }
+                    var out = turn.content
+                    for m in matches.reversed() {
+                        let name = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
+                        let value = world.outlets[name] ?? world.outlets.first(where: { $0.key.lowercased() == name.lowercased() })?.value ?? ""
+                        if let r = out.range(of: ns.substring(with: m.range), options: .backwards) { out.replaceSubrange(r, with: value) }
+                    }
+                    var t = turn; t.content = out; return t
+                }
+            }
+        }
 
         let droppedCount = max(0, cleanHistory.count - keptMessages.count)
         let totalTokens = TokenEstimator.estimate(turns, model: model)

@@ -18,7 +18,7 @@
 ## 构建与测试
 
 ```bash
-cd source/native-macos
+cd native-macos
 
 # 开发构建：swift build + 隔离自检 + 组装并 ad-hoc 签名 build/AtelierNative.app
 ./scripts/build_app.sh

@@ -49,7 +49,7 @@ extension Store {
             _ = persistSession(key: key)
             return stJSONString(["ok": true])
         case "chat.getMessages":
-            return stJSONString(["ok": true, "messages": stChatMessageDicts()])
+            return stJSONString(["ok": true, "messages": stChatMessageDicts(filteredBy: args)])
         case "chat.setMessages":
             return stApplyChatSet(args)
         case "chat.createMessages":
@@ -99,9 +99,13 @@ extension Store {
                     let data = try? JSONSerialization.data(withJSONObject: v, options: [.sortedKeys]),
                     let s = String(data: data, encoding: .utf8) { newMacro[k] = s }
         }
+        // P1-12：与插件宿主 vars.set 保持一致，逐键合并而不是整体替换（传入单个键不会清空其他变量）。
         let key = session.key
+        var merged = session.macroVariables
+        for (k, v) in incoming where v is NSNull { merged.removeValue(forKey: k) }
+        for (k, v) in newMacro { merged[k] = v }
         mutateSession(key: key) { s in
-            s.macroVariables = newMacro
+            s.macroVariables = merged
             if let newStat { s.mvuStatData = newStat }
         }
         _ = persistSession(key: key)
@@ -111,24 +115,68 @@ extension Store {
     // MARK: 聊天消息
 
     func stChatMessageDicts() -> [[String: Any]] {
+        stChatMessageDicts(filteredBy: [:])
+    }
+
+    /// P1-12：按调用方传入的范围/条数/下标切片，并附带 swipes/swipe_id 等完整字段，避免大聊天每次全量传输。
+    func stChatMessageDicts(filteredBy args: [String: Any]) -> [[String: Any]] {
         let charName = currentCharacter?.name ?? currentGroup?.name ?? "角色"
-        let messages = currentSession?.messages ?? []
-        return messages.enumerated().map { idx, msg in
+        let all = currentSession?.messages ?? []
+        var start = 0
+        var end = max(0, all.count - 1)
+        var hasRange = false
+        if let rangeNum = args["range"] as? NSNumber {
+            let count = max(0, rangeNum.intValue)
+            start = max(0, all.count - count)
+            hasRange = true
+        } else if let rangeStr = args["range"] as? String, !rangeStr.isEmpty {
+            let parts = rangeStr.split(separator: "-").map { String($0).trimmingCharacters(in: .whitespaces) }
+            if parts.count == 2, let a = Int(parts[0]), let b = Int(parts[1]) {
+                start = min(a, b); end = max(a, b); hasRange = true
+            } else if parts.count == 1, let n = Int(parts[0]) {
+                start = n; end = n; hasRange = true
+            }
+        }
+        if let idRaw = args["id"] as? NSNumber, !hasRange { start = idRaw.intValue; end = start; hasRange = true }
+        if let countNum = args["count"] as? NSNumber, !hasRange {
+            start = max(0, all.count - max(0, countNum.intValue)); hasRange = true
+        }
+        if let limitNum = args["limit"] as? NSNumber, !hasRange {
+            start = max(0, all.count - max(0, limitNum.intValue)); hasRange = true
+        }
+        if let s = (args["start"] as? NSNumber)?.intValue { start = s; hasRange = true }
+        if let e = (args["end"] as? NSNumber)?.intValue { end = e; hasRange = true }
+        if args["page"] != nil, !hasRange, let page = (args["page"] as? NSNumber)?.intValue {
+            let ps = max(1, (args["pageSize"] as? NSNumber)?.intValue ?? 20)
+            start = page * ps; end = min(all.count - 1, start + ps - 1); hasRange = true
+        }
+        if all.isEmpty { return [] }
+        start = max(0, min(all.count - 1, start))
+        end = max(start, min(all.count - 1, end))
+        var out: [[String: Any]] = []
+        for idx in start...end {
+            let msg = all[idx]
             let role: String = msg.role == "user" ? "user" : (msg.role == "assistant" ? "assistant" : "system")
             let name: String
             if msg.role == "user" { name = personaName }
             else if msg.role == "assistant" { name = msg.speakerName.isEmpty ? charName : msg.speakerName }
             else { name = "System" }
-            return [
+            let swipes = msg.alternatives.isEmpty ? [msg.content] : msg.alternatives
+            out.append([
                 "message_id": idx,
                 "name": name,
                 "role": role,
                 "is_user": msg.role == "user",
                 "is_system": msg.role == "system",
                 "message": MessageTextSanitizer.displayText(msg.content),
+                "swipes": swipes,
+                "swipe_id": msg.versionIndex,
+                "is_hidden": msg.excludeFromContext,
+                "extra": ["type": msg.role],
                 "data": ["id": msg.id]
-            ]
+            ])
         }
+        return out
     }
 
     private func stApplyChatSet(_ args: [String: Any]) -> String {
@@ -227,52 +275,79 @@ extension Store {
         let incoming = args["entries"] as? [[String: Any]] ?? []
         guard !incoming.isEmpty else { return stJSONString(["ok": true, "updated": 0]) }
         var byId: [String: [String: Any]] = [:]
+        var byUid: [Int: [String: Any]] = [:]
+        let all = stWorldbookEntryDicts()
         for item in incoming {
             if let id = item["id"] as? String, !id.isEmpty { byId[id] = item }
-            else if let uid = (item["uid"] as? NSNumber)?.intValue {
-                let all = stWorldbookEntryDicts()
-                if all.indices.contains(uid), let id = all[uid]["id"] as? String { byId[id] = item }
-            }
+            if let uid = (item["uid"] as? NSNumber)?.intValue { byUid[uid] = item }
+            if let uid = item["uid"] as? Int { byUid[uid] = item }
         }
+        func patchFor(id: String, uid: Int) -> [String: Any]? {
+            byId[id] ?? byUid[uid]
+        }
+        // P1-12：独立更新全局世界书与角色卡内嵌世界书；不再因全局 updated == 0 而跳过内嵌词条。
         var updated = 0
         for bi in worldBooks.indices {
             for ei in worldBooks[bi].entries.indices {
-                let id = worldBooks[bi].entries[ei].id
-                guard let patch = byId[id] else { continue }
-                if let content = patch["content"] as? String, worldBooks[bi].entries[ei].content != content {
-                    worldBooks[bi].entries[ei].content = content
-                    updated += 1
-                }
-                if let enabled = patch["enabled"] as? Bool, worldBooks[bi].entries[ei].enabled != enabled {
-                    worldBooks[bi].entries[ei].enabled = enabled
-                    updated += 1
-                } else if let disable = patch["disable"] as? Bool, worldBooks[bi].entries[ei].enabled == disable {
-                    worldBooks[bi].entries[ei].enabled = !disable
-                    updated += 1
-                }
+                let e = worldBooks[bi].entries[ei]
+                let uid = all.first(where: { $0["id"] as? String == e.id })?["uid"] as? Int ?? -1
+                guard let patch = patchFor(id: e.id, uid: uid) else { continue }
+                let (patched, changed) = applyLorePatch(e, patch: patch)
+                if changed { worldBooks[bi].entries[ei] = patched; updated += 1 }
+            }
+        }
+        if let ci = characters.firstIndex(where: { $0.id == currentSession?.characterId }) {
+            for ei in characters[ci].loreEntries.indices {
+                let e = characters[ci].loreEntries[ei]
+                let uid = all.first(where: { $0["id"] as? String == e.id })?["uid"] as? Int ?? -1
+                guard let patch = patchFor(id: e.id, uid: uid) else { continue }
+                let (patched, changed) = applyLorePatch(e, patch: patch)
+                if changed { characters[ci].loreEntries[ei] = patched; updated += 1 }
             }
         }
         let key = currentSession?.key ?? ""
         if updated > 0 {
-            if let ci = characters.firstIndex(where: { $0.id == currentSession?.characterId }) {
-                for ei in characters[ci].loreEntries.indices {
-                    let id = characters[ci].loreEntries[ei].id
-                    guard let patch = byId[id] else { continue }
-                    if let content = patch["content"] as? String, characters[ci].loreEntries[ei].content != content {
-                        characters[ci].loreEntries[ei].content = content
-                        updated += 1
-                    }
-                    if let enabled = patch["enabled"] as? Bool {
-                        characters[ci].loreEntries[ei].enabled = enabled
-                    } else if let disable = patch["disable"] as? Bool {
-                        characters[ci].loreEntries[ei].enabled = !disable
-                    }
-                }
-            }
             _ = persistLibrary()
             if !key.isEmpty { _ = persistSession(key: key) }
         }
         return stJSONString(["ok": true, "updated": updated])
+    }
+
+    private func applyLorePatch(_ e: LoreEntry, patch: [String: Any]) -> (LoreEntry, Bool) {
+        var changed = false
+        var content = e.content
+        if let c = patch["content"] as? String, c != content { content = c; changed = true }
+        var enabled = e.enabled
+        if let en = patch["enabled"] as? Bool, en != enabled { enabled = en; changed = true }
+        else if let dis = patch["disable"] as? Bool, dis == enabled { enabled = !dis; changed = true }
+        var keys = e.keys
+        if let k = patch["key"] as? [String] ?? patch["keys"] as? [String], k != keys { keys = k; changed = true }
+        var secondary = e.secondaryKeys
+        if let k = patch["keysecondary"] as? [String] ?? patch["secondary_keys"] as? [String], k != secondary { secondary = k; changed = true }
+        var order = e.order
+        if let o = (patch["order"] as? NSNumber)?.intValue ?? patch["insertion_order"] as? Int, o != order { order = o; changed = true }
+        var depth = e.depth
+        if let d = (patch["depth"] as? NSNumber)?.intValue, d != depth { depth = d; changed = true }
+        var position = e.position
+        if let p = (patch["position"] as? NSNumber)?.intValue, p != position { position = p; changed = true }
+        var role = e.role
+        if let r = (patch["role"] as? NSNumber)?.intValue, r != role { role = r; changed = true }
+        var constant = e.constant
+        if let c = patch["constant"] as? Bool, c != constant { constant = c; changed = true }
+        var probability = e.probability
+        if let p = (patch["probability"] as? NSNumber)?.intValue, p != probability { probability = p; changed = true }
+        guard changed else { return (e, false) }
+        let out = LoreEntry(
+            id: e.id, title: e.title, keys: keys, content: content, enabled: enabled, constant: constant,
+            secondaryKeys: secondary, selectiveLogic: e.selectiveLogic, position: position, depth: depth,
+            role: role, order: order, probability: probability, group: e.group, groupWeight: e.groupWeight,
+            sticky: e.sticky, cooldown: e.cooldown, delay: e.delay, caseSensitive: e.caseSensitive,
+            wholeWord: e.wholeWord, excludeRecursion: e.excludeRecursion, preventRecursion: e.preventRecursion,
+            triggers: e.triggers, vectorized: e.vectorized, automationId: e.automationId,
+            groupOverride: e.groupOverride, useGroupScoring: e.useGroupScoring, groupScoring: e.groupScoring,
+            delayUntilRecursion: e.delayUntilRecursion
+        )
+        return (out, true)
     }
 
     // MARK: 斜杠命令 / 宏 / 正则
@@ -297,12 +372,22 @@ extension Store {
             }
         }
         let output = !result.output.isEmpty ? result.output : result.pipe
+        // P0-05：生成类动作（/send /sys /continue /regenerate /impersonate）真正交给统一动作执行器，不再假成功。
+        var triggered = false
+        var actionNote = ""
+        if result.errors.isEmpty && !result.actions.isEmpty {
+            let outcome = executeSlashActions(result.actions)
+            triggered = outcome.triggered
+            actionNote = outcome.note
+        }
         return stJSONString([
-            "ok": result.errors.isEmpty,
+            "ok": result.errors.isEmpty && actionNote.isEmpty,
             "output": output,
-            "error": result.errors.joined(separator: "；"),
+            "result": output,
+            "error": result.errors.isEmpty ? actionNote : result.errors.joined(separator: "；"),
             "executed": result.executed,
-            "deferredActions": result.actions.count
+            "triggered": triggered,
+            "deferredActions": 0
         ])
     }
 

@@ -83,15 +83,15 @@ struct ScriptModePanel: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Toggle("严格按剧本推进（自动纠偏拉回主线）", isOn: Binding(
                                 get: { st.strictMode },
-                                set: { v in store.updateScriptState(for: store.currentSession!.key) { $0.strictMode = v } }
+                                set: { v in guard let key = store.currentSession?.key else { return }; store.updateScriptState(for: key) { $0.strictMode = v } }
                             ))
                             Toggle("防剧透约束（禁止提前写出后续未发生剧情）", isOn: Binding(
                                 get: { st.antiSpoiler },
-                                set: { v in store.updateScriptState(for: store.currentSession!.key) { $0.antiSpoiler = v } }
+                                set: { v in guard let key = store.currentSession?.key else { return }; store.updateScriptState(for: key) { $0.antiSpoiler = v } }
                             ))
                             Toggle("回复后自动核对进度并推进片段", isOn: Binding(
                                 get: { st.autoAdvance },
-                                set: { v in store.updateScriptState(for: store.currentSession!.key) { $0.autoAdvance = v } }
+                                set: { v in guard let key = store.currentSession?.key else { return }; store.updateScriptState(for: key) { $0.autoAdvance = v } }
                             ))
                         }
                         .font(.caption)
@@ -729,10 +729,17 @@ struct CardFoundryPanel: View {
         }
     }
 
+    private var defaultCardFoundryValue: CardFoundryDraft {
+        CardFoundryDraft(name: "", description: "", personality: "", scenario: "", firstMessage: "", alternateGreetings: [], tags: [], exampleDialogues: "", creatorNotes: "", lore: [])
+    }
+
     private func bindingFor<K>(_ keyPath: WritableKeyPath<CardFoundryDraft, K>) -> Binding<K> {
         Binding(
-            get: { store.cardFoundryDraft![keyPath: keyPath] },
-            set: { v in store.cardFoundryDraft?[keyPath: keyPath] = v }
+            get: { store.cardFoundryDraft?[keyPath: keyPath] ?? defaultCardFoundryValue[keyPath: keyPath] },
+            set: { v in
+                guard store.cardFoundryDraft != nil else { return }
+                store.cardFoundryDraft?[keyPath: keyPath] = v
+            }
         )
     }
 

@@ -88,6 +88,8 @@ enum OpenAIStreamParse: Equatable {
     case ignore
     case done
     case delta(String)
+    case reasoning(String)
+    case usage(input: Int, output: Int)
     case error(String)
 }
 
@@ -111,9 +113,15 @@ struct ChatStreamConfig {
     var repetitionPenalty: Double? = nil
     var seed: Int? = nil
     var stopSequences: [String] = []
+    /// P0-07：用户显式关闭思考（Gemini 2.5 Flash 等默认开启思考的模型需要发送 thinkingBudget: 0）。
+    var thinkingDisabled: Bool = false
 }
 
 enum ChatEngine {
+    static func protoIsOpenAI(_ raw: String) -> Bool {
+        ["openai", "", "deepseek", "openrouter"].contains(raw.lowercased())
+    }
+
     static func parseOpenAILine(_ raw: String) -> OpenAIStreamParse {
         let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !line.isEmpty, !line.hasPrefix(":") else { return .ignore }
@@ -131,12 +139,28 @@ enum ChatEngine {
             if let s = err as? String { return .error(s) }
             return .error("上游返回错误")
         }
-        guard let choices = obj["choices"] as? [[String: Any]], let first = choices.first else { return .ignore }
-        if let delta = first["delta"] as? [String: Any], let content = delta["content"] as? String, !content.isEmpty {
-            return .delta(content)
+        // P2-01：流式 usage-only chunk 的 choices 为空数组，必须先读取 usage 再判断 choices。
+        if let usage = obj["usage"] as? [String: Any] {
+            let input = JSONField.int(usage["prompt_tokens"] ?? usage["input_tokens"], default: 0)
+            let output = JSONField.int(usage["completion_tokens"] ?? usage["output_tokens"], default: 0)
+            if let choicesCheck = obj["choices"] as? [[String: Any]], !choicesCheck.isEmpty {
+                // 带 choices 的 usage 附加在末尾 chunk 上，允许同时解析正文
+            } else if input > 0 || output > 0 {
+                return .usage(input: input, output: output)
+            }
         }
-        if let message = first["message"] as? [String: Any], let content = message["content"] as? String, !content.isEmpty {
-            return .delta(content)
+        guard let choices = obj["choices"] as? [[String: Any]], let first = choices.first else { return .ignore }
+        if let delta = first["delta"] as? [String: Any] {
+            if let content = delta["content"] as? String, !content.isEmpty { return .delta(content) }
+            if let reasoning = delta["reasoning_content"] as? String ?? delta["reasoning"] as? String, !reasoning.isEmpty {
+                return .reasoning(reasoning)
+            }
+        }
+        if let message = first["message"] as? [String: Any] {
+            if let content = message["content"] as? String, !content.isEmpty { return .delta(content) }
+            if let reasoning = message["reasoning_content"] as? String ?? message["reasoning"] as? String, !reasoning.isEmpty {
+                return .reasoning(reasoning)
+            }
         }
         if let text = first["text"] as? String, !text.isEmpty {
             return .delta(text)
@@ -152,9 +176,9 @@ enum ChatEngine {
         guard !line.isEmpty, let data = line.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return .ignore }
         if let err = obj["error"] as? String { return .error(err) }
-        if let message = obj["message"] as? [String: Any], let content = message["content"] as? String, !content.isEmpty {
-            if obj["done"] as? Bool == true { return .delta(content) }
-            return .delta(content)
+        if let message = obj["message"] as? [String: Any] {
+            if let content = message["content"] as? String, !content.isEmpty { return .delta(content) }
+            if let thinking = message["thinking"] as? String, !thinking.isEmpty { return .reasoning(thinking) }
         }
         if obj["done"] as? Bool == true { return .done }
         return .ignore
@@ -177,11 +201,19 @@ enum ChatEngine {
             return .error(JSONField.string(err["message"], default: "上游返回错误"))
         }
         if type == "message_stop" { return .done }
-        if type == "content_block_delta", let delta = obj["delta"] as? [String: Any], let text = delta["text"] as? String, !text.isEmpty {
-            return .delta(text)
+        if type == "message_delta", let usage = obj["usage"] as? [String: Any], let output = usage["output_tokens"] as? NSNumber {
+            return .usage(input: (usage["input_tokens"] as? NSNumber)?.intValue ?? 0, output: output.intValue)
+        }
+        if type == "content_block_delta", let delta = obj["delta"] as? [String: Any] {
+            if JSONField.string(delta["type"]) == "thinking_delta", let thinking = delta["thinking"] as? String, !thinking.isEmpty {
+                return .reasoning(thinking)
+            }
+            if let text = delta["text"] as? String, !text.isEmpty { return .delta(text) }
         }
         if let content = obj["content"] as? [[String: Any]] {
-            let text = content.compactMap { $0["text"] as? String }.joined()
+            let thinking = content.filter { JSONField.string($0["type"]) == "thinking" }.compactMap { $0["thinking"] as? String }.joined()
+            if !thinking.isEmpty { return .reasoning(thinking) }
+            let text = content.filter { JSONField.string($0["type"], default: "text") == "text" }.compactMap { $0["text"] as? String }.joined()
             if !text.isEmpty { return .delta(text) }
         }
         return .ignore
@@ -192,7 +224,12 @@ enum ChatEngine {
     static func buildOpenAIBody(config: ChatStreamConfig, messages: [ChatTurnMessage]) -> [String: Any] {
         var body: [String: Any] = [
             "model": config.model.trimmingCharacters(in: .whitespaces),
-            "messages": messages.map { ["role": $0.role, "content": $0.content] },
+            "messages": messages.map { m -> [String: Any] in
+                guard !m.images.isEmpty else { return ["role": m.role, "content": m.content] }
+                var parts: [[String: Any]] = [["type": "text", "text": m.content]]
+                for url in m.images { parts.append(["type": "image_url", "image_url": ["url": url]]) }
+                return ["role": m.role, "content": parts]
+            },
             "stream": config.stream
         ]
         if config.stream {
@@ -204,7 +241,14 @@ enum ChatEngine {
         } else if reasoning == "thinking" {
             body["thinking"] = ["type": "enabled"]
         }
-        if reasoning == nil {
+        // P2-02：只有 OpenAI 官方推理模型（o1/o3/o4/gpt-5）在 effort 模式下才必须省略采样参数；
+        // 本地/自建 OpenAI 兼容端点（vLLM/SGLang/Qwen 思考模式等）仍允许用户设置 temperature/top_p/惩罚/stop。
+        let modelLower = config.model.lowercased()
+        let host = URL(string: config.provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines))?.host?.lowercased() ?? ""
+        let isOfficialOpenAI = host == "api.openai.com"
+        let officialReasoning = isOfficialOpenAI && ["o1", "o3", "o4", "gpt-5"].contains(where: { modelLower.hasPrefix($0) })
+        let stripSampling = reasoning != nil && (officialReasoning || (reasoning == "effort" && isOfficialOpenAI))
+        if !stripSampling {
             body["temperature"] = config.temperature
             body["top_p"] = config.topP
             // 高级采样参数仅在用户显式设置时发送，避免严格端点在默认状态下拒绝未知字段。
@@ -243,7 +287,16 @@ enum ChatEngine {
         if !stops.isEmpty { options["stop"] = stops }
         var body: [String: Any] = [
             "model": config.model.trimmingCharacters(in: .whitespaces),
-            "messages": messages.map { ["role": $0.role, "content": $0.content] },
+            "messages": messages.map { m -> [String: Any] in
+                var d: [String: Any] = ["role": m.role, "content": m.content]
+                if !m.images.isEmpty {
+                    d["images"] = m.images.compactMap { url -> String? in
+                        guard let r = url.range(of: "base64,") else { return nil }
+                        return String(url[r.upperBound...])
+                    }
+                }
+                return d
+            },
             "stream": config.stream,
             "options": options
         ]
@@ -254,14 +307,47 @@ enum ChatEngine {
     }
 
     static func buildAnthropicBody(config: ChatStreamConfig, messages: [ChatTurnMessage]) -> [String: Any] {
-        let system = messages.filter { $0.role == "system" }.map { $0.content }.joined(separator: "\n\n")
-        let chat = messages.filter { $0.role != "system" }.map { ["role": $0.role, "content": $0.content] }
+        // P0-06：只有位于首条非 system 消息之前的系统段才提升到顶层 system；
+        // 对话中途/末尾的 system（深度注入、后置指令/jailbreak）保持在原位置转换为 user 轮次，
+        // 避免 Claude 丢失临近生成的注意力位置。
+        let leadingSystemCount = messages.prefix(while: { $0.role == "system" }).count
+        let leadingSystem = messages.prefix(leadingSystemCount).map { $0.content }.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let rest = messages.dropFirst(leadingSystemCount)
+        var chat: [[String: Any]] = []
+        for (idx, m) in rest.enumerated() {
+            let role = m.role == "assistant" ? "assistant" : "user"
+            var blocks: [[String: Any]] = [["type": "text", "text": m.content]]
+            // P1-24：用户消息附带图片时按 Anthropic image block 发送（data URL 走 base64，https 走 url）。
+            if role == "user" {
+                for img in m.images {
+                    if let r = img.range(of: "base64,") {
+                        let meta = String(img[..<r.lowerBound])
+                        let mime = meta.components(separatedBy: "data:").last?.components(separatedBy: ";").first ?? "image/png"
+                        blocks.append(["type": "image", "source": ["type": "base64", "media_type": mime.isEmpty ? "image/png" : mime, "data": String(img[r.upperBound...])]])
+                    } else if let u = img.range(of: "^https?://", options: .regularExpression) != nil ? img : nil {
+                        blocks.append(["type": "image", "source": ["type": "url", "url": u]])
+                    }
+                }
+            }
+            // P2-02：给最后一条消息加 prompt caching 断点（长系统提示+长历史每轮只增一条，命中缓存可降延迟与费用）。
+            if idx == rest.count - 1 && rest.count > 1 {
+                blocks[blocks.count - 1]["cache_control"] = ["type": "ephemeral"]
+            }
+            chat.append(["role": role, "content": blocks])
+        }
         var body: [String: Any] = [
             "model": config.model.trimmingCharacters(in: .whitespaces),
             "messages": chat,
             "stream": config.stream
         ]
-        if !system.isEmpty { body["system"] = system }
+        if !leadingSystem.isEmpty {
+            var blocks: [[String: Any]] = leadingSystem.enumerated().map { idx, text in
+                var b: [String: Any] = ["type": "text", "text": text]
+                if idx == leadingSystem.count - 1 { b["cache_control"] = ["type": "ephemeral"] }
+                return b
+            }
+            body["system"] = blocks
+        }
         if config.reasoningMode == "anthropic" {
             let budget = max(1024, config.thinkingBudget ?? 4096)
             body["thinking"] = ["type": "enabled", "budget_tokens": budget]
@@ -331,22 +417,22 @@ enum ChatEngine {
         return content
     }
 
-    static func stream(config: ChatStreamConfig, messages: [ChatTurnMessage]) -> AsyncThrowingStream<String, Error> {
+    static func stream(config: ChatStreamConfig, messages: [ChatTurnMessage], onReasoning: ((String) -> Void)? = nil, onUsage: ((Int, Int) -> Void)? = nil) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     let proto = config.provider.protocolName.lowercased()
                     switch proto {
                     case "openai", "":
-                        try await streamOpenAI(config: config, messages: messages) { continuation.yield($0) }
+                        try await streamOpenAI(config: config, messages: messages, onDelta: { continuation.yield($0) }, onReasoning: onReasoning, onUsage: onUsage)
                     case "ollama":
-                        try await streamOllama(config: config, messages: messages) { continuation.yield($0) }
+                        try await streamOllama(config: config, messages: messages, onDelta: { continuation.yield($0) }, onReasoning: onReasoning, onUsage: onUsage)
                     case "anthropic":
-                        try await streamAnthropic(config: config, messages: messages) { continuation.yield($0) }
+                        try await streamAnthropic(config: config, messages: messages, onDelta: { continuation.yield($0) }, onReasoning: onReasoning, onUsage: onUsage)
                     case "deepseek", "openrouter", "azure":
-                        try await ProviderAdapters.streamOpenAICompatible(config: config, messages: messages) { continuation.yield($0) }
+                        try await ProviderAdapters.streamOpenAICompatible(config: config, messages: messages, onDelta: { continuation.yield($0) }, onReasoning: onReasoning, onUsage: onUsage)
                     case "gemini", "vertex":
-                        try await ProviderAdapters.streamGemini(config: config, messages: messages) { continuation.yield($0) }
+                        try await ProviderAdapters.streamGemini(config: config, messages: messages, onDelta: { continuation.yield($0) }, onReasoning: onReasoning, onUsage: onUsage)
                     default:
                         throw ChatEngineError.unsupportedProtocol(config.provider.protocolName)
                     }
@@ -366,7 +452,8 @@ enum ChatEngine {
     private static func makeSession() -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 120
-        cfg.timeoutIntervalForResource = 600
+        // P2-09：不再设置 10 分钟总硬超时（长思考+长回复会被系统强制掐断）；单次请求超时仍限 120s。
+        cfg.timeoutIntervalForResource = 3600
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieStorage = nil
         return URLSession(configuration: cfg)
@@ -392,10 +479,10 @@ enum ChatEngine {
         return String(data: data, encoding: .utf8) ?? ""
     }
 
-    private static func streamOpenAI(config: ChatStreamConfig, messages: [ChatTurnMessage], onDelta: (String) -> Void) async throws {
-        let base = try normalizedBase(config.provider.baseURL)
+    private static func streamOpenAI(config: ChatStreamConfig, messages: [ChatTurnMessage], onDelta: (String) -> Void, onReasoning: ((String) -> Void)? = nil, onUsage: ((Int, Int) -> Void)? = nil) async throws {
+        // P2-08：统一 Base URL 归一化（剥离误粘贴的 /chat/completions 等后缀），与模型列表保持同一规则。
+        let url = try ProviderAdapters.openAIChatURL(base: config.provider.baseURL, proto: config.provider.protocolName, model: config.model)
         guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
-        guard let url = URL(string: base + "/chat/completions") else { throw ChatEngineError.invalidURL(base) }
         let body = buildOpenAIBody(config: config, messages: messages)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -412,20 +499,42 @@ enum ChatEngine {
             let text = await httpBodyText(bytes)
             throw ChatEngineError.http(status: http.statusCode, body: text)
         }
+        var pending: [String] = []
+        func consume(_ payload: String) throws -> Bool {
+            let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return false }
+            switch parseOpenAILine("data: " + trimmed) {
+            case .delta(let text): onDelta(text)
+            case .reasoning(let text): onReasoning?(text)
+            case .usage(let input, let output): onUsage?(input, output)
+            case .done: return true
+            case .error(let msg): throw ChatEngineError.server(msg)
+            case .ignore: break
+            }
+            return false
+        }
         for try await line in bytes.lines {
             if Task.isCancelled { throw CancellationError() }
-            switch parseOpenAILine(line) {
-            case .delta(let text): onDelta(text)
-            case .done: return
-            case .error(let msg): throw ChatEngineError.server(msg)
-            case .ignore: continue
+            if line.isEmpty {
+                if !pending.isEmpty { let joined = pending.joined(separator: "\n"); pending.removeAll(); if try consume(joined) { return } }
+                continue
+            }
+            if line.hasPrefix("data:") {
+                pending.append(String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces))
+            } else if line.hasPrefix(":") || line.hasPrefix("event:") || line.hasPrefix("id:") || line.hasPrefix("retry:") {
+                continue
+            } else {
+                if !pending.isEmpty { let joined = pending.joined(separator: "\n"); pending.removeAll(); if try consume(joined) { return } }
+                if try consume(line) { return }
             }
         }
+        if !pending.isEmpty { _ = try consume(pending.joined(separator: "\n")) }
     }
 
-    private static func streamOllama(config: ChatStreamConfig, messages: [ChatTurnMessage], onDelta: (String) -> Void) async throws {
-        let base = try normalizedBase(config.provider.baseURL)
+    private static func streamOllama(config: ChatStreamConfig, messages: [ChatTurnMessage], onDelta: (String) -> Void, onReasoning: ((String) -> Void)? = nil, onUsage: ((Int, Int) -> Void)? = nil) async throws {
+        var base = try normalizedBase(config.provider.baseURL)
         guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
+        if base.lowercased().hasSuffix("/v1") { base = String(base.dropLast(3)) }
         guard let url = URL(string: base + "/api/chat") else { throw ChatEngineError.invalidURL(base) }
         let body = buildOllamaBody(config: config, messages: messages)
         var req = URLRequest(url: url)
@@ -446,6 +555,8 @@ enum ChatEngine {
             if Task.isCancelled { throw CancellationError() }
             switch parseOllamaLine(line) {
             case .delta(let text): onDelta(text)
+            case .reasoning(let text): onReasoning?(text)
+            case .usage(let input, let output): onUsage?(input, output)
             case .done: return
             case .error(let msg): throw ChatEngineError.server(msg)
             case .ignore: continue
@@ -453,7 +564,7 @@ enum ChatEngine {
         }
     }
 
-    private static func streamAnthropic(config: ChatStreamConfig, messages: [ChatTurnMessage], onDelta: (String) -> Void) async throws {
+    private static func streamAnthropic(config: ChatStreamConfig, messages: [ChatTurnMessage], onDelta: (String) -> Void, onReasoning: ((String) -> Void)? = nil, onUsage: ((Int, Int) -> Void)? = nil) async throws {
         guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
         let url = try anthropicMessagesURL(base: config.provider.baseURL)
         let body = buildAnthropicBody(config: config, messages: messages)
@@ -476,6 +587,8 @@ enum ChatEngine {
             if Task.isCancelled { throw CancellationError() }
             switch parseAnthropicLine(line) {
             case .delta(let text): onDelta(text)
+            case .reasoning(let text): onReasoning?(text)
+            case .usage(let input, let output): onUsage?(input, output)
             case .done: return
             case .error(let msg): throw ChatEngineError.server(msg)
             case .ignore: continue
@@ -640,9 +753,8 @@ enum ChatEngine {
     }
 
     private static func completeOpenAI(config: ChatStreamConfig, messages: [ChatTurnMessage]) async throws -> String {
-        let base = try normalizedBase(config.provider.baseURL)
         guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
-        guard let url = URL(string: base + "/chat/completions") else { throw ChatEngineError.invalidURL(base) }
+        let url = try ProviderAdapters.openAIChatURL(base: config.provider.baseURL, proto: config.provider.protocolName, model: config.model)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -655,8 +767,9 @@ enum ChatEngine {
     }
 
     private static func completeOllama(config: ChatStreamConfig, messages: [ChatTurnMessage]) async throws -> String {
-        let base = try normalizedBase(config.provider.baseURL)
+        var base = try normalizedBase(config.provider.baseURL)
         guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
+        if base.lowercased().hasSuffix("/v1") { base = String(base.dropLast(3)) }
         guard let url = URL(string: base + "/api/chat") else { throw ChatEngineError.invalidURL(base) }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"

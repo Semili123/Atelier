@@ -174,8 +174,9 @@ enum STCompatSelfTests {
               && iso.currentSession?.macroVariables["等级"] == "7",
               "STCompat 宿主桥：slash.run 执行 /setvar 与 /echo，并写回会话 macro 变量")
         let sendSlash = json(iso.handleSTHostOp("slash.run", argsJSON: "{\"command\":\"/send 你好\"}"))
-        check((sendSlash["deferredActions"] as? Int ?? 0) >= 1 && (iso.currentSession?.messages.count ?? 0) == 2,
-              "STCompat 宿主桥：slash.run 遇到 /send 只返回 deferredActions，不递归触发生成")
+        check((sendSlash["triggered"] as? Bool) == true,
+              "STCompat 宿主桥：slash.run /send 真正触发生成动作（不再只返回 deferredActions）")
+        iso.stopGenerating()
     }
 
     // MARK: P0-4 TavernHelper JS API 在真实扩展运行时里调用

@@ -161,16 +161,32 @@ enum ProviderAdapters {
 
     static func buildGeminiBody(config: ChatStreamConfig, messages: [ChatTurnMessage]) -> [String: Any] {
         let systemText = messages.filter { $0.role == "system" }.map { $0.content }.joined(separator: "\n\n")
-        var merged: [(role: String, text: String)] = []
+        var merged: [(role: String, text: String, images: [String])] = []
         for m in messages where m.role != "system" {
             let role = m.role == "assistant" ? "model" : "user"
             if let last = merged.last, last.role == role {
                 merged[merged.count - 1].text += "\n" + m.content
+                merged[merged.count - 1].images.append(contentsOf: m.images)
             } else {
-                merged.append((role: role, text: m.content))
+                merged.append((role: role, text: m.content, images: m.images))
             }
         }
-        let contents: [[String: Any]] = merged.map { ["role": $0.role, "parts": [["text": $0.text]]] }
+        let contents: [[String: Any]] = merged.map { item in
+            var parts: [[String: Any]] = [["text": item.text]]
+            if item.role == "user" {
+                for img in item.images {
+                    if let r = img.range(of: "base64,") {
+                        let meta = String(img[..<r.lowerBound])
+                        let mime = meta.components(separatedBy: "data:").last?.components(separatedBy: ";").first ?? "image/png"
+                        parts.append(["inlineData": ["mimeType": mime.isEmpty ? "image/png" : mime, "data": String(img[r.upperBound...])]])
+                    } else if img.hasPrefix("https://") || img.hasPrefix("http://") {
+                        let mime = img.lowercased().hasSuffix(".png") ? "image/png" : "image/jpeg"
+                        parts.append(["fileData": ["mimeType": mime, "fileUri": img]])
+                    }
+                }
+            }
+            return ["role": item.role, "parts": parts]
+        }
         var generationConfig: [String: Any] = [
             "temperature": config.temperature,
             "topP": config.topP,
@@ -181,8 +197,27 @@ enum ProviderAdapters {
         if let minP = config.minP, minP > 0 { generationConfig["minP"] = minP }
         let stops = config.stopSequences.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         if !stops.isEmpty { generationConfig["stopSequences"] = stops }
-        if config.reasoningMode == "gemini", let budget = config.thinkingBudget {
-            generationConfig["thinkingConfig"] = ["thinkingBudget": budget]
+        // P0-07：Gemini 2.5 Flash 等默认开启思考，关闭时必须显式 thinkingBudget: 0；
+        // Gemini 3+ 使用 thinkingLevel（thinkingBudget 已弃用并可能 400），并允许 includeThoughts。
+        let modelLower = config.model.lowercased()
+        let isGemini3Plus = modelLower.contains("gemini-3") || modelLower.contains("gemini-4") || modelLower.contains("gemini-5")
+        if isGemini3Plus {
+            if config.thinkingDisabled {
+                generationConfig["thinkingConfig"] = ["thinkingLevel": "low", "includeThoughts": false]
+            } else if config.reasoningMode == "gemini" {
+                let budget = config.thinkingBudget ?? 4096
+                let fallbackLevel: String = budget >= 8192 ? "high" : (budget >= 4096 ? "medium" : "low")
+                let effort = (config.reasoningEffort ?? "").lowercased()
+                let level = ["high", "medium", "low"].contains(effort) ? effort : fallbackLevel
+                generationConfig["thinkingConfig"] = ["thinkingLevel": level, "includeThoughts": true]
+            }
+        } else if config.thinkingDisabled {
+            if !modelLower.contains("pro") {
+                generationConfig["thinkingConfig"] = ["thinkingBudget": 0]
+            }
+        } else if config.reasoningMode == "gemini" {
+            let budget = config.thinkingBudget ?? 4096
+            generationConfig["thinkingConfig"] = ["thinkingBudget": budget, "includeThoughts": true]
         }
         var body: [String: Any] = ["contents": contents, "generationConfig": generationConfig]
         if !systemText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -224,11 +259,21 @@ enum ProviderAdapters {
         }
         let content = JSONField.dict(first["content"])
         let parts = JSONField.list(content["parts"]).compactMap { $0 as? [String: Any] }
+        let thought = parts.compactMap { part -> String? in
+            guard JSONField.bool(part["thought"]) else { return nil }
+            return part["text"] as? String
+        }.joined()
         let text = parts.compactMap { part -> String? in
             if JSONField.bool(part["thought"]) { return nil }
             return part["text"] as? String
         }.joined()
         if !text.isEmpty { return .delta(text) }
+        if !thought.isEmpty { return .reasoning(thought) }
+        if let usage = obj["usageMetadata"] as? [String: Any] {
+            let input = JSONField.int(usage["promptTokenCount"], default: 0)
+            let output = JSONField.int(usage["candidatesTokenCount"], default: 0)
+            if input > 0 || output > 0 { return .usage(input: input, output: output) }
+        }
         return .ignore
     }
 
@@ -273,7 +318,7 @@ enum ProviderAdapters {
 
     // MARK: 网络执行封装
 
-    static func streamOpenAICompatible(config: ChatStreamConfig, messages: [ChatTurnMessage], onDelta: (String) -> Void) async throws {
+    static func streamOpenAICompatible(config: ChatStreamConfig, messages: [ChatTurnMessage], onDelta: (String) -> Void, onReasoning: ((String) -> Void)? = nil, onUsage: ((Int, Int) -> Void)? = nil) async throws {
         let base = config.provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !base.isEmpty else { throw ChatEngineError.missingBaseURL }
         guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
@@ -284,7 +329,7 @@ enum ProviderAdapters {
         req.httpBody = try JSONSerialization.data(withJSONObject: buildOpenAICompatibleBody(config: config, messages: messages))
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 120
-        cfg.timeoutIntervalForResource = 600
+        cfg.timeoutIntervalForResource = 3600
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieStorage = nil
         let session = URLSession(configuration: cfg)
@@ -296,15 +341,36 @@ enum ProviderAdapters {
             for try await b in bytes { data.append(b); if data.count >= 6000 { break } }
             throw ChatEngineError.http(status: http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
         }
+        var pending: [String] = []
+        func consume(_ payload: String) throws -> Bool {
+            let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return false }
+            switch ChatEngine.parseOpenAILine("data: " + trimmed) {
+            case .delta(let text): onDelta(text)
+            case .reasoning(let text): onReasoning?(text)
+            case .usage(let input, let output): onUsage?(input, output)
+            case .done: return true
+            case .error(let msg): throw ChatEngineError.server(msg)
+            case .ignore: break
+            }
+            return false
+        }
         for try await line in bytes.lines {
             if Task.isCancelled { throw CancellationError() }
-            switch ChatEngine.parseOpenAILine(line) {
-            case .delta(let text): onDelta(text)
-            case .done: return
-            case .error(let msg): throw ChatEngineError.server(msg)
-            case .ignore: continue
+            if line.isEmpty {
+                if !pending.isEmpty { let joined = pending.joined(separator: "\n"); pending.removeAll(); if try consume(joined) { return } }
+                continue
+            }
+            if line.hasPrefix("data:") {
+                pending.append(String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces))
+            } else if line.hasPrefix(":") || line.hasPrefix("event:") || line.hasPrefix("id:") || line.hasPrefix("retry:") {
+                continue
+            } else {
+                if !pending.isEmpty { let joined = pending.joined(separator: "\n"); pending.removeAll(); if try consume(joined) { return } }
+                if try consume(line) { return }
             }
         }
+        if !pending.isEmpty { _ = try consume(pending.joined(separator: "\n")) }
     }
 
     static func completeOpenAICompatible(config: ChatStreamConfig, messages: [ChatTurnMessage]) async throws -> String {
@@ -318,7 +384,7 @@ enum ProviderAdapters {
         req.httpBody = try JSONSerialization.data(withJSONObject: buildOpenAICompatibleBody(config: config, messages: messages))
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 120
-        cfg.timeoutIntervalForResource = 600
+        cfg.timeoutIntervalForResource = 3600
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieStorage = nil
         let session = URLSession(configuration: cfg)
@@ -331,7 +397,7 @@ enum ProviderAdapters {
         return try ChatEngine.parseOpenAICompletion(data)
     }
 
-    static func streamGemini(config: ChatStreamConfig, messages: [ChatTurnMessage], onDelta: (String) -> Void) async throws {
+    static func streamGemini(config: ChatStreamConfig, messages: [ChatTurnMessage], onDelta: (String) -> Void, onReasoning: ((String) -> Void)? = nil, onUsage: ((Int, Int) -> Void)? = nil) async throws {
         let url = try geminiEndpointURL(base: config.provider.baseURL, proto: config.provider.protocolName, model: config.model, stream: true)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -339,7 +405,7 @@ enum ProviderAdapters {
         req.httpBody = try JSONSerialization.data(withJSONObject: buildGeminiBody(config: config, messages: messages))
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 120
-        cfg.timeoutIntervalForResource = 600
+        cfg.timeoutIntervalForResource = 3600
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieStorage = nil
         let session = URLSession(configuration: cfg)
@@ -351,15 +417,36 @@ enum ProviderAdapters {
             for try await b in bytes { data.append(b); if data.count >= 6000 { break } }
             throw ChatEngineError.http(status: http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
         }
+        var pending: [String] = []
+        func consume(_ payload: String) throws -> Bool {
+            let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return false }
+            switch parseGeminiLine("data: " + trimmed) {
+            case .delta(let text): onDelta(text)
+            case .reasoning(let text): onReasoning?(text)
+            case .usage(let input, let output): onUsage?(input, output)
+            case .done: return true
+            case .error(let msg): throw ChatEngineError.server(msg)
+            case .ignore: break
+            }
+            return false
+        }
         for try await line in bytes.lines {
             if Task.isCancelled { throw CancellationError() }
-            switch parseGeminiLine(line) {
-            case .delta(let text): onDelta(text)
-            case .done: return
-            case .error(let msg): throw ChatEngineError.server(msg)
-            case .ignore: continue
+            if line.isEmpty {
+                if !pending.isEmpty { let joined = pending.joined(separator: "\n"); pending.removeAll(); if try consume(joined) { return } }
+                continue
+            }
+            if line.hasPrefix("data:") {
+                pending.append(String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces))
+            } else if line.hasPrefix(":") || line.hasPrefix("event:") || line.hasPrefix("id:") || line.hasPrefix("retry:") {
+                continue
+            } else {
+                if !pending.isEmpty { let joined = pending.joined(separator: "\n"); pending.removeAll(); if try consume(joined) { return } }
+                if try consume(line) { return }
             }
         }
+        if !pending.isEmpty { _ = try consume(pending.joined(separator: "\n")) }
     }
 
     static func completeGemini(config: ChatStreamConfig, messages: [ChatTurnMessage]) async throws -> String {
@@ -370,7 +457,7 @@ enum ProviderAdapters {
         req.httpBody = try JSONSerialization.data(withJSONObject: buildGeminiBody(config: config, messages: messages))
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 120
-        cfg.timeoutIntervalForResource = 600
+        cfg.timeoutIntervalForResource = 3600
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieStorage = nil
         let session = URLSession(configuration: cfg)

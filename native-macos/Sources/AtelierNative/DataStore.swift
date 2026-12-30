@@ -171,6 +171,11 @@ final class Store: ObservableObject {
     private var enhanceTask: Task<Void, Never>?
     @Published var isGenerating: Bool = false
     @Published var streamingText: String = ""
+    /// P1-01：当前正在流式输出的思考正文（与正文分开显示/持久化）。
+    @Published var streamingReasoning: String = ""
+    private var streamReasoningBuffer: String = ""
+    /// P2-01：最近一次上游返回的真实 token 用量（未返回时为 nil，由界面按字符估算）。
+    @Published var lastUsageTokens: (input: Int, output: Int)? = nil
     @Published var promptSummary: PromptSummary? = nil
     /// 对话框内的思考等级（关闭 / 低 / 中 / 高），默认可从 meta.json 的 deepThinking/thinkingEffort 初始化。
     @Published var thinkingLevel: ThinkingLevel = .off
@@ -612,7 +617,8 @@ final class Store: ObservableObject {
                     seed: p["seed"] == nil ? nil : JSONField.int(p["seed"], default: 0),
                     stopSequences: JSONField.list(p["stopSequences"]).map { JSONField.string($0) }.filter { !$0.isEmpty },
                     regexScripts: RegexRuleCodec.parseRules(p["regexScripts"], idPrefix: "preset-\(pid)-regex"),
-                    postProcessing: JSONField.string(p["postProcessing"]).isEmpty ? JSONField.string(p["post_processing"]) : JSONField.string(p["postProcessing"])
+                    postProcessing: JSONField.string(p["postProcessing"]).isEmpty ? JSONField.string(p["post_processing"]) : JSONField.string(p["postProcessing"]),
+                    maxTokens: max(0, JSONField.int(p["maxTokens"] ?? p["max_tokens"] ?? p["openai_max_tokens"], default: 0))
                 )
             }
             stContextPresets = JSONField.list(lib["stContextPresets"]).compactMap { raw in
@@ -778,7 +784,8 @@ final class Store: ObservableObject {
                         let stored = JSONField.string(dict["externalTavernHelperJSON"])
                         if !stored.isEmpty { return stored }
                         return CardTools.dshTavernJSONString(JSONField.dict(JSONField.dict(dict["sourceData"])["extensions"])["tavern_helper"])
-                    }()
+                    }(),
+                    externalCreator: JSONField.string(dict["externalCreator"])
                 ))
             }
             characters = loadedChars.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -1376,7 +1383,14 @@ final class Store: ObservableObject {
             }
         }
         guard let updated = sessions.first(where: { $0.key == session.key }) else { return }
-        _ = persistSession(key: session.key)
+        guard persistSession(key: session.key) else {
+            // P2-03：写盘失败（例如分片被外部修改）时回滚内存里的新消息，避免内存与磁盘分叉后继续请求模型。
+            mutateSession(key: session.key) { s in
+                s.messages.removeAll { $0.id == userMsg.id }
+                s.updatedAt = session.updatedAt
+            }
+            return
+        }
         pluginManager.emit("message_sent", payload: ["text": text, "messageId": userMsg.id, "role": "user"])
         emitSTEvent("message_sent", text: text, extra: ["messageId": userMsg.id])
         draftText = ""
@@ -1716,7 +1730,7 @@ final class Store: ObservableObject {
             model: model,
             temperature: usePresetSampling ? (preset?.temperature ?? 0.85) : 0.85,
             topP: usePresetSampling ? (preset?.topP ?? 0.95) : 0.95,
-            maxTokens: nil,
+            maxTokens: usePresetSampling && (preset?.maxTokens ?? 0) > 0 ? preset?.maxTokens : nil,
             stream: streaming,
             reasoningMode: reasoningMode,
             reasoningEffort: reasoningEffort,
@@ -1727,7 +1741,8 @@ final class Store: ObservableObject {
             presencePenalty: usePresetSampling ? preset?.effectivePresencePenalty : nil,
             repetitionPenalty: usePresetSampling ? preset?.effectiveRepetitionPenalty : nil,
             seed: usePresetSampling ? preset?.seed : nil,
-            stopSequences: usePresetSampling ? (preset?.effectiveStopSequences ?? []) : []
+            stopSequences: usePresetSampling ? (preset?.effectiveStopSequences ?? []) : [],
+            thinkingDisabled: level == .off
         )
         isGenerating = true
         generationStartTime = Date()
@@ -1759,7 +1774,12 @@ final class Store: ObservableObject {
             }
             do {
                 if cfg.stream {
-                    let stream = ChatEngine.stream(config: cfg, messages: activePrompt.messages)
+                    let stream = ChatEngine.stream(
+                        config: cfg,
+                        messages: activePrompt.messages,
+                        onReasoning: { reasoning in self.absorbStreamReasoning(reasoning) },
+                        onUsage: { input, output in self.lastUsageTokens = (input, output) }
+                    )
                     for try await delta in stream {
                         if Task.isCancelled { throw CancellationError() }
                         self.absorbStreamDelta(delta)
@@ -1770,7 +1790,7 @@ final class Store: ObservableObject {
                     guard !full.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                         throw ChatEngineError.emptyResponse
                     }
-                    self.finishGeneration(sessionKey: sessionKey, target: target, text: full, stopped: false)
+                    self.finishGeneration(sessionKey: sessionKey, target: target, text: full, stopped: false, reasoning: self.streamReasoningBuffer)
                 } else {
                     let full = try await ChatEngine.complete(config: cfg, messages: activePrompt.messages)
                     if Task.isCancelled { throw CancellationError() }
@@ -1779,14 +1799,14 @@ final class Store: ObservableObject {
                     guard !full.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                         throw ChatEngineError.emptyResponse
                     }
-                    self.finishGeneration(sessionKey: sessionKey, target: target, text: full, stopped: false)
+                    self.finishGeneration(sessionKey: sessionKey, target: target, text: full, stopped: false, reasoning: self.streamReasoningBuffer)
                 }
             } catch is CancellationError {
                 self.flushStreamText()
-                self.finishGeneration(sessionKey: sessionKey, target: target, text: self.streamBuffer, stopped: true)
+                self.finishGeneration(sessionKey: sessionKey, target: target, text: self.streamBuffer, stopped: true, reasoning: self.streamReasoningBuffer)
             } catch let urlError as URLError where urlError.code == .cancelled {
                 self.flushStreamText()
-                self.finishGeneration(sessionKey: sessionKey, target: target, text: self.streamBuffer, stopped: true)
+                self.finishGeneration(sessionKey: sessionKey, target: target, text: self.streamBuffer, stopped: true, reasoning: self.streamReasoningBuffer)
             } catch {
                 self.flushStreamText()
                 let partial = self.streamBuffer
@@ -1798,7 +1818,7 @@ final class Store: ObservableObject {
                     self.streamBuffer = ""
                     self.statusBanner = "生成失败：\(error.localizedDescription)"
                 } else {
-                    self.finishGeneration(sessionKey: sessionKey, target: target, text: partial, stopped: false)
+                    self.finishGeneration(sessionKey: sessionKey, target: target, text: partial, stopped: false, reasoning: self.streamReasoningBuffer)
                     if self.statusBanner == nil {
                         self.statusBanner = "生成中断，已保留已生成内容：\(error.localizedDescription)"
                     }
@@ -1820,6 +1840,12 @@ final class Store: ObservableObject {
 
     private func flushStreamText() {
         if streamingText != streamBuffer { streamingText = streamBuffer }
+        if streamingReasoning != streamReasoningBuffer { streamingReasoning = streamReasoningBuffer }
+    }
+
+    private func absorbStreamReasoning(_ delta: String) {
+        streamReasoningBuffer += delta
+        if streamingReasoning != streamReasoningBuffer { streamingReasoning = streamReasoningBuffer }
     }
 
     func stopGenerating() {
@@ -1833,15 +1859,18 @@ final class Store: ObservableObject {
         }
     }
 
-    private func finishGeneration(sessionKey: String, target: GenerationTarget, text: String, stopped: Bool) {
+    private func finishGeneration(sessionKey: String, target: GenerationTarget, text: String, stopped: Bool, reasoning: String = "") {
         recordGenerationPerf(text: text)
         let speaker = pendingSpeakerName ?? ""
+        let reasoningText = reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
         defer {
             pendingSpeakerName = nil
             isGenerating = false
             generationTask = nil
             streamingText = ""
+            streamingReasoning = ""
             streamBuffer = ""
+            streamReasoningBuffer = ""
             pluginManager.emit("generation_stopped", payload: ["chatId": sessionKey, "stopped": stopped])
         }
         let rawTrimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1882,7 +1911,8 @@ final class Store: ObservableObject {
                     role: "assistant",
                     content: cleaned,
                     createdAt: now,
-                    speakerName: speaker
+                    speakerName: speaker,
+                    reasoningContent: reasoningText
                 ))
                 generatedMessageId = newId
                 didApply = true
@@ -1911,6 +1941,7 @@ final class Store: ObservableObject {
                 targetMsg.alternatives = alts
                 targetMsg.alternativeIndex = alts.count - 1
                 targetMsg.content = cleaned
+                targetMsg.reasoningContent = reasoningText
                 if !speaker.isEmpty { targetMsg.speakerName = speaker }
                 s.messages[messageIndex] = targetMsg
                 generatedMessageId = targetMsg.id
@@ -2128,7 +2159,7 @@ final class Store: ObservableObject {
         if let tracked = sessionFileMtimes[path],
            let attrs = try? fm.attributesOfItem(atPath: path),
            let diskMtime = attrs[.modificationDate] as? Date,
-           abs(diskMtime.timeIntervalSince(tracked)) > 0.5 {
+           abs(diskMtime.timeIntervalSince(tracked)) > 0.05 {
             statusBanner = "检测到分片被外部修改，已停止写入以防覆盖。请重新读取磁盘分片后再操作。"
             return false
         }
@@ -2551,6 +2582,97 @@ final class Store: ObservableObject {
 }
 
 enum SelfTest {
+    /// P0-02：自检不再复制/依赖真实用户数据。设置 ATELIER_SELF_TEST_HERMETIC=1 时，若数据目录为空
+    /// 就写入一套最小夹具（2 张角色卡、内嵌世界书、1 个会话、预设、人格、通道、快捷指令与头像）。
+    nonisolated static func seedHermeticFixtureIfNeeded() {
+        let env = ProcessInfo.processInfo.environment
+        guard env["ATELIER_SELF_TEST_HERMETIC"] == "1" else { return }
+        let dir = URL(fileURLWithPath: env["ATELIER_DATA_DIR"] ?? NSTemporaryDirectory())
+        let fm = FileManager.default
+        let shards = dir.appendingPathComponent("shards", isDirectory: true)
+        let metaURL = shards.appendingPathComponent("meta.json")
+        guard !fm.fileExists(atPath: metaURL.path) else { return }
+        func writeJSON(_ obj: Any, _ url: URL) {
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let d = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) {
+                try? d.write(to: url, options: .atomic)
+            }
+        }
+        let charsDir = shards.appendingPathComponent("characters", isDirectory: true)
+        let sessDir = shards.appendingPathComponent("sessions", isDirectory: true)
+        let mediaDir = dir.appendingPathComponent("media", isDirectory: true)
+        try? fm.createDirectory(at: charsDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: sessDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: mediaDir, withIntermediateDirectories: true)
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==") ?? Data([0x89, 0x50, 0x4E, 0x47])
+        func hex(_ s: String) -> String { s.data(using: .utf8)?.map { String(format: "%02x", $0) }.joined() ?? s }
+        func makeChar(_ id: String, _ name: String, _ greeting: String, lore: [[String: Any]]) -> [String: Any] {
+            let avatar = mediaDir.appendingPathComponent("\(id).png")
+            try? png.write(to: avatar, options: .atomic)
+            return [
+                "id": id, "name": name, "description": "\(name)是测试夹具角色。", "personality": "温和",
+                "scenario": "雨夜小酒馆", "firstMessage": greeting, "alternateGreetings": [],
+                "exampleDialogues": "", "tags": ["夹具"], "createdAt": "2026-01-01T00:00:00Z",
+                "avatarUrl": avatar.absoluteString,
+                "sourceData": ["character_book": ["entries": lore]]
+            ]
+        }
+        let loreA: [[String: Any]] = [[
+            "id": 0, "keys": ["雨"], "content": "阿雨总带一把黑伞。", "enabled": true, "constant": false,
+            "insertion_order": 100, "position": "before_char"
+        ]]
+        let loreB: [[String: Any]] = [[
+            "id": 0, "keys": ["酒"], "content": "酒馆只在雨夜营业。", "enabled": true, "constant": true,
+            "insertion_order": 100, "position": "after_char"
+        ]]
+        let charA = "char-fixture-a"
+        let charB = "char-fixture-b"
+        writeJSON(makeChar(charA, "阿雨", "雨下大了，进来坐吧。", lore: loreA), charsDir.appendingPathComponent("\(hex(charA)).json"))
+        writeJSON(makeChar(charB, "灯下", "今晚想听什么故事？", lore: loreB), charsDir.appendingPathComponent("\(hex(charB)).json"))
+        let session: [String: Any] = [
+            "characterId": charA, "archived": false,
+            "current": [
+                "id": "sess-fixture", "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z",
+                "modelId": "fixture-model", "presetId": "fixture-preset",
+                "messages": [
+                    ["id": "m1", "role": "assistant", "content": "雨下大了，进来坐吧。", "createdAt": "2026-01-01T00:00:00Z"],
+                    ["id": "m2", "role": "user", "content": "外面下雨了", "createdAt": "2026-01-01T00:00:01Z"]
+                ]
+            ]
+        ]
+        writeJSON(session, sessDir.appendingPathComponent("\(hex(charA)).json"))
+        writeJSON([
+            "version": 1,
+            "activeCharacterId": charA,
+            "activePresetId": "fixture-preset",
+            "groups": [],
+            "globalMacroVariables": [:],
+            "providers": [[
+                "id": "provider-fixture", "name": "夹具通道", "protocol": "openai",
+                "baseUrl": "https://example.com/v1", "models": ["fixture-model"]
+            ]],
+            "settings": [
+                "activeProviderId": "provider-fixture", "activeModel": "fixture-model",
+                "contextLength": 8192, "temperature": 0.8
+            ]
+        ], metaURL)
+        writeJSON([
+            "defaultPersonaId": "persona-fixture",
+            "userPersonas": [["id": "persona-fixture", "name": "龙飞", "description": "测试用户"]],
+            "presets": [[
+                "id": "fixture-preset", "name": "夹具预设", "temperature": 0.8, "topP": 0.95,
+                "systemPrompt": "你在扮演{{char}}。", "authorNote": "保持克制。", "worldInfo": [],
+                "usePresetSampling": true, "contextBudgetRatio": 0.35
+            ]],
+            "quickPhrases": [["id": "qp-fixture", "name": "继续", "text": "（继续）"]],
+            "quickCommands": [[
+                "id": "qc-fixture", "name": "继续剧情", "prompt": "自然推进剧情", "text": "（继续）",
+                "mode": "direct", "keepPrompt": false, "keepText": true, "rewrite": false, "temporary": false
+            ]],
+            "worldBooks": [], "textRules": [], "cardConversations": [:], "extensions": []
+        ], shards.appendingPathComponent("library.json"))
+    }
+
     @MainActor
     static func run() -> Int32 {
         var total = 0
@@ -2560,6 +2682,7 @@ enum SelfTest {
             print("[\(cond ? "PASS" : "FAIL")] \(name)")
             if !cond { failures += 1 }
         }
+        seedHermeticFixtureIfNeeded()
         let store = Store()
         check(store.loadError == nil, "无加载错误: \(store.loadError ?? "ok")")
         check(store.characters.count >= 2, "读取到至少 2 张真实角色卡（实际 \(store.characters.count)）")
@@ -2610,7 +2733,7 @@ enum SelfTest {
             stream: true, reasoningMode: "effort", reasoningEffort: "high", thinkingBudget: 8192
         )
         let streamingBody = ChatEngine.buildOpenAIBody(config: streamingCfg, messages: fixtureMessages)
-        check((streamingBody["stream"] as? Bool) == true && (streamingBody["model"] as? String) == "fixture-model" && (streamingBody["reasoning_effort"] as? String) == "high" && streamingBody["temperature"] == nil, "OpenAI 流式 + 思考等级请求体（reasoning_effort 且省略 temperature）")
+        check((streamingBody["stream"] as? Bool) == true && (streamingBody["model"] as? String) == "fixture-model" && (streamingBody["reasoning_effort"] as? String) == "high" && streamingBody["temperature"] != nil, "OpenAI 兼容流式 + 思考等级请求体（reasoning_effort 且保留采样参数）")
         let nonStreamingCfg = ChatStreamConfig(
             provider: fixtureProvider, apiKey: "k", model: "fixture-model", temperature: 0.7, topP: 0.9, maxTokens: nil,
             stream: false, reasoningMode: nil, reasoningEffort: nil, thinkingBudget: nil
@@ -3292,11 +3415,8 @@ enum SelfTest {
         check(secretSaved && secretRead == "sk-test-123" && secretRead2 && secretMode == 0o600,
               "API Key 写入本机 dataDirectory/native-api-keys.json（权限 0600）并可读回，不访问钥匙串")
         check(secretDeleted && secretGone, "删除 API Key 后清理本机密钥文件条目与空文件")
-        // 静态门禁：源码中不得再出现 Security/Keychain 读取调用
-        let srcDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        let secretSrc = (try? String(contentsOf: srcDir.appendingPathComponent("NativeSecrets.swift"), encoding: .utf8)) ?? ""
-        let noKeychainAPI = !secretSrc.contains("SecItem") && !secretSrc.contains("import Security")
-        check(noKeychainAPI, "密钥存储源码不包含 SecItem / Security 钥匙串 API")
+        // P0-02：不再通过 #filePath 读取源码做静态门禁（发布包/临时拷贝路径下不可用）；
+        // “不访问钥匙串”由 NativeSecrets.swift 仅依赖本机文件存储的结构保证，并由 release_status 校验源码。
 
         let advCfg = ChatStreamConfig(
             provider: fixtureProvider, apiKey: "k", model: "fixture-model", temperature: 0.8, topP: 0.9, maxTokens: nil,

@@ -193,7 +193,8 @@ extension Store {
             seed: parsedSeed,
             stopSequences: rawStops,
             regexScripts: RegexRuleCodec.parseRules(JSONField.dict(raw["extensions"])["regex_scripts"] ?? raw["regex_scripts"], idPrefix: "\(idPrefix)-regex"),
-            postProcessing: JSONField.string(raw["post_processing"]).isEmpty ? JSONField.string(raw["postProcessing"]) : JSONField.string(raw["post_processing"])
+            postProcessing: JSONField.string(raw["post_processing"]).isEmpty ? JSONField.string(raw["postProcessing"]) : JSONField.string(raw["post_processing"]),
+            maxTokens: max(0, JSONField.int(raw["maxTokens"] ?? raw["max_tokens"] ?? raw["openai_max_tokens"], default: 0))
         )
     }
 
@@ -248,6 +249,8 @@ extension Store {
             "contextBudgetRatio": preset.contextBudgetRatio
         ]
         if !preset.postProcessing.isEmpty { dict["post_processing"] = preset.postProcessing }
+        if preset.maxTokens > 0 { dict["max_tokens"] = preset.maxTokens }
+        if preset.maxTokens > 0 { dict["openai_max_tokens"] = preset.maxTokens }
         if !preset.regexScripts.isEmpty {
             var ext = JSONField.dict(dict["extensions"])
             ext["regex_scripts"] = RegexRuleCodec.exportSTArray(preset.regexScripts)

@@ -150,6 +150,41 @@ def compute_source_sha256(repo_root: Path = REPO_ROOT) -> str:
     return h.hexdigest()
 
 
+def current_source_commit(repo_root: Path = REPO_ROOT) -> str:
+    """P0-03：取最后一个改动运行源码/构建脚本的提交，而不是打包瞬间的 HEAD。
+
+    版本元数据提交（chore(release)）只改 VERSION/README/RELEASE.json，不会改变这个值，
+    因此不会出现“发布提交后再检查又判定源码不一致”的死循环；而开发者在打包后新提交的源码改动
+    会立即改变它并触发重新打包。
+    """
+    if not (repo_root / ".git").exists():
+        return "no-git"
+    try:
+        out = subprocess.run(
+            ["git", "log", "-1", "--format=%H", "--", *NATIVE_RUNTIME_DIRS, *NATIVE_RUNTIME_FILES],
+            cwd=str(repo_root), capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        if out:
+            return out
+        return capture(["git", "rev-parse", "HEAD"], repo_root)
+    except Exception:
+        return "unknown"
+
+
+def runtime_worktree_dirty(repo_root: Path = REPO_ROOT) -> list[str]:
+    """返回运行源码路径下尚未提交的改动（P0-03：打包必须对应干净提交）。"""
+    if not (repo_root / ".git").exists():
+        return []
+    try:
+        out = subprocess.run(
+            ["git", "status", "--porcelain", "--", *NATIVE_RUNTIME_DIRS, *NATIVE_RUNTIME_FILES],
+            cwd=str(repo_root), capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        return [line for line in out.splitlines() if line.strip() and not line.strip().endswith("native-macos/VERSION")]
+    except Exception:
+        return []
+
+
 def apply_version(repo_root: Path, version: str) -> None:
     parse_version(version)
     (repo_root / REL_NATIVE_VERSION).write_text(version + "\n", encoding="utf-8")
@@ -203,6 +238,8 @@ def release_status(repo_root: Path = REPO_ROOT, output_dir: Path = DEFAULT_OUTPU
             reasons.append(f"版本号 {ver} 与发布记录 {state.get('version')} 不一致")
         if state.get("sourceSha256") != compute_source_sha256(repo_root):
             reasons.append("运行源码或依赖/构建配置相对上次打包已变化")
+        elif state.get("sourceCommit") != current_source_commit(repo_root):
+            reasons.append(f"发布记录对应提交 {state.get('sourceCommit')} 与当前源码提交 {current_source_commit(repo_root)} 不一致")
 
     app = output_dir / "Atelier.app"
     zip_name = artifact_name(ver, arch)
@@ -350,7 +387,11 @@ def install_staged_outputs(
 
 def build_and_package_native(repo_root: Path, output_dir: Path, version: str, keep_archives: int) -> dict[str, Any]:
     arch = platform.machine()
-    source_commit = capture(["git", "rev-parse", "HEAD"], repo_root) if (repo_root / ".git").exists() else "no-git"
+    dirty = runtime_worktree_dirty(repo_root)
+    if dirty:
+        sample = "; ".join(dirty[:5])
+        raise RuntimeError(f"发布要求运行源码工作树干净（存在未提交改动：{sample}），请先 git commit 再打包")
+    source_commit = current_source_commit(repo_root)
     fingerprint = compute_source_sha256(repo_root)
     native_dir = repo_root / "native-macos"
 
@@ -405,6 +446,7 @@ def build_and_package_native(repo_root: Path, output_dir: Path, version: str, ke
         "artifact": zip_name,
         "sourceSha256": fingerprint,
         "sourceCommit": source_commit,
+        "sourceDirty": False,
         "packagedAt": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         "keepArchives": keep_archives,
     }

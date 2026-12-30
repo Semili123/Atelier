@@ -47,6 +47,7 @@ extension Store {
             if let seed = p.seed { d["seed"] = seed }
             if !p.regexScripts.isEmpty { d["regexScripts"] = RegexRuleCodec.storedArray(p.regexScripts) }
             if !p.postProcessing.isEmpty { d["post_processing"] = p.postProcessing }
+            if p.maxTokens > 0 { d["max_tokens"] = p.maxTokens; d["openai_max_tokens"] = p.maxTokens }
             d["prompts"] = p.prompts.map { item -> [String: Any] in
                 var pd: [String: Any] = [
                     "id": item.id, "identifier": item.identifier, "name": item.name, "role": item.role, "content": item.content,
@@ -242,6 +243,7 @@ extension Store {
         d["sourceData"] = src
         if !card.externalDshTavernJSON.isEmpty { d["externalDshTavernJSON"] = card.externalDshTavernJSON } else { d.removeValue(forKey: "externalDshTavernJSON") }
         if !card.externalTavernHelperJSON.isEmpty { d["externalTavernHelperJSON"] = card.externalTavernHelperJSON } else { d.removeValue(forKey: "externalTavernHelperJSON") }
+        if !card.externalCreator.isEmpty { d["externalCreator"] = card.externalCreator } else { d.removeValue(forKey: "externalCreator") }
         if !card.regexScripts.isEmpty { d["regexScripts"] = RegexRuleCodec.storedArray(card.regexScripts) } else { d.removeValue(forKey: "regexScripts") }
         if let v = card.avatarURL?.absoluteString, !v.isEmpty { d["avatarUrl"] = v }
         if let v = card.portraitURL?.absoluteString, !v.isEmpty { d["portraitUrl"] = v }
@@ -296,7 +298,10 @@ extension Store {
             exampleDialogues: exampleDialogues, depthPrompt: depthPrompt,
             depthPromptDepth: depthPromptDepth, depthPromptRole: depthPromptRole,
             characterVersion: original.characterVersion, sourceCharacterBookName: original.sourceCharacterBookName,
-            regexScripts: original.regexScripts
+            regexScripts: original.regexScripts,
+            externalDshTavernJSON: original.externalDshTavernJSON,
+            externalTavernHelperJSON: original.externalTavernHelperJSON,
+            externalCreator: original.externalCreator
         )
     }
 }

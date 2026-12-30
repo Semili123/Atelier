@@ -258,7 +258,9 @@ enum GroupChatEngine {
     }
 
     static func autoChainCount(_ group: GroupInfo) -> Int {
-        group.autoChain ? max(0, min(8, group.autoChainReplies)) : 0
+        // P1-16：手动模式不自动连发。
+        if group.speakingMode == "manual" { return 0 }
+        return group.autoChain ? max(0, min(8, group.autoChainReplies)) : 0
     }
 }
 

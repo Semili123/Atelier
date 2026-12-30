@@ -392,13 +392,17 @@ enum RegexTextEngine {
         return out
     }
 
-    private static func compile(_ pattern: String, flags: String) throws -> (NSRegularExpression, Bool) {
+    private static func compile(_ pattern: String, flags: String) throws -> (NSRegularExpression, Bool, Bool) {
         var opts: NSRegularExpression.Options = []
         if flags.contains("i") { opts.insert(.caseInsensitive) }
         if flags.contains("m") { opts.insert(.anchorsMatchLines) }
         if flags.contains("s") { opts.insert(.dotMatchesLineSeparators) }
         let regex = try NSRegularExpression(pattern: pattern, options: opts)
-        return (regex, flags.contains("g"))
+        return (regex, flags.contains("g"), flags.contains("y"))
+    }
+
+    private struct RegexTimeoutError: LocalizedError {
+        var errorDescription: String? { "正则匹配超过 1.5 秒上限，已中止（请简化嵌套量词或缩短文本）" }
     }
 
     private static func runRule(_ text: String, rule: TextRule, identity: RegexIdentity) throws -> (String, Int) {
@@ -414,9 +418,32 @@ enum RegexTextEngine {
             pattern = substituteIdentity(pattern, identity: identity, pattern: true, escape: rule.substituteRegex == 2)
         }
         let trims = rule.trimStrings.map { substituteIdentity($0, identity: identity, pattern: false, escape: false) }
-        let (regex, global) = try compile(pattern, flags: flags)
+        let (regex, global, sticky) = try compile(pattern, flags: flags)
         let ns = text as NSString
-        let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: ns.length))
+        let fullRange = NSRange(location: 0, length: ns.length)
+        var matches: [NSTextCheckingResult] = []
+        if sticky {
+            // P3-03：y（sticky）语义——从 lastIndex（首轮 0）处锚定匹配，失败即停止；配合 g 连续推进。
+            var cursor = 0
+            let deadline = Date().addingTimeInterval(1.5)
+            while cursor <= ns.length {
+                if Date() > deadline { throw RegexTimeoutError() }
+                guard let m = regex.firstMatch(in: text, options: [.anchored], range: NSRange(location: cursor, length: ns.length - cursor)) else { break }
+                matches.append(m)
+                if !global { break }
+                let next = m.range.location + m.range.length
+                if next == cursor { cursor += 1 } else { cursor = next }
+            }
+        } else {
+            // P1-19：通过 reportProgress 回调设置执行时限，防止灾难性回溯卡死主线程。
+            var timedOut = false
+            let deadline = Date().addingTimeInterval(1.5)
+            regex.enumerateMatches(in: text, options: [.reportProgress], range: fullRange) { result, _, stop in
+                if Date() > deadline { timedOut = true; stop.pointee = true; return }
+                if let result { matches.append(result) }
+            }
+            if timedOut { throw RegexTimeoutError() }
+        }
         guard !matches.isEmpty else { return (text, 0) }
         let limit = global ? matches.count : 1
         let tokens = parseReplacementTemplate(rule.replacement)
@@ -427,7 +454,11 @@ enum RegexTextEngine {
             if m.range.location > cursor {
                 out += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
             }
-            out += replacementString(for: m, in: text, tokens: tokens, trims: trims)
+            var rep = replacementString(for: m, in: text, tokens: tokens, trims: trims)
+            // P1-08：替换文本里的 {{char}} / {{user}} 宏按当前身份展开。
+            if !identity.charName.isEmpty { rep = rep.replacingOccurrences(of: "{{char}}", with: identity.charName) }
+            if !identity.userName.isEmpty { rep = rep.replacingOccurrences(of: "{{user}}", with: identity.userName) }
+            out += rep
             cursor = m.range.location + m.range.length
         }
         if cursor < ns.length { out += ns.substring(from: cursor) }

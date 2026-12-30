@@ -13,6 +13,11 @@ let package = Package(
         .executableTarget(
             name: "AtelierNative",
             path: "Sources/AtelierNative"
+        ),
+        .testTarget(
+            name: "AtelierNativeTests",
+            dependencies: ["AtelierNative"],
+            path: "Tests/AtelierNativeTests"
         )
     ]
 )

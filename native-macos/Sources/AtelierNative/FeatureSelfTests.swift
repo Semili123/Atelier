@@ -95,6 +95,9 @@ enum FeatureSelfTests {
         if case .delta(let t) = ProviderAdapters.parseGeminiLine(lineOK) { deltaText = t }
         var thoughtText = ""
         if case .delta(let t) = ProviderAdapters.parseGeminiLine(lineThought) { thoughtText = t }
+        let onlyThoughtLine = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"只思考\",\"thought\":true}]}}]}"
+        var reasoningOnly = ""
+        if case .reasoning(let t) = ProviderAdapters.parseGeminiLine(onlyThoughtLine) { reasoningOnly = t }
         var safetyErr = false
         if case .error = ProviderAdapters.parseGeminiLine(lineSafety) { safetyErr = true }
         var blockedErr = false
@@ -103,8 +106,8 @@ enum FeatureSelfTests {
             if case .done = ProviderAdapters.parseGeminiLine("data: [DONE]") { return true }
             return false
         }()
-        check(deltaText == "你好" && thoughtText == "正式回复" && safetyErr && blockedErr && doneOK,
-              "A7 Gemini SSE 解析：正常增量 / 跳过 thought 思考段 / SAFETY 与 promptFeedback 拦截报错 / [DONE] 结束")
+        check(deltaText == "你好" && thoughtText == "正式回复" && reasoningOnly == "只思考" && safetyErr && blockedErr && doneOK,
+              "A7 Gemini SSE 解析：正常增量 / 正文与 thought 分开返回 / SAFETY 与 promptFeedback 拦截报错 / [DONE] 结束")
 
         let modelsJSON = "{\"models\":[{\"name\":\"models/gemini-2.5-pro\",\"supportedGenerationMethods\":[\"generateContent\",\"countTokens\"]},{\"name\":\"models/text-embedding-004\",\"supportedGenerationMethods\":[\"embedContent\"]},{\"name\":\"models/imagen-3\",\"supportedGenerationMethods\":[\"generateContent\"]},{\"name\":\"models/gemini-2.5-flash\",\"supportedGenerationMethods\":[\"generateContent\"]}]}"
         let modelList = ProviderAdapters.parseGeminiModelsResponse(Data(modelsJSON.utf8))

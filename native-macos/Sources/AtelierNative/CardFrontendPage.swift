@@ -118,6 +118,9 @@ struct CardFrontendWebView: NSViewRepresentable {
 
     func updateNSView(_ nsView: WKWebView, context: Context) {
         context.coordinator.onApplied = onApplied
+        // P2-05：会话消息增减后同步最新消息下标，避免注入值长期陈旧。
+        let lastIndex = max(0, (store.currentSession?.messages.count ?? 1) - 1)
+        context.coordinator.webView?.evaluateJavaScript("window.__atelierCardLastMessageId = \(lastIndex);", completionHandler: nil)
     }
 
     static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
@@ -135,6 +138,9 @@ struct CardFrontendWebView: NSViewRepresentable {
         weak var webView: WKWebView?
         private var fetchTask: URLSessionDataTask?
         private var didApply = false
+        private var trustedHost: String {
+            (page.externalURL?.host ?? page.hosts.first ?? "").lowercased()
+        }
 
         init(page: CardFrontendPage, store: Store, onApplied: @escaping () -> Void) {
             self.page = page
@@ -192,15 +198,24 @@ struct CardFrontendWebView: NSViewRepresentable {
         // MARK: JS -> 原生
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            // P0-01：只接受主 frame、且来自当前卡页面可信来源的桥消息；第三方 iframe / 跳转后的外域页面一律拒绝。
             guard message.name == "atelierCard",
-                  let body = message.body as? [String: Any],
+                  let webView, message.webView === webView,
+                  message.frameInfo.isMainFrame else { return }
+            let origin = message.frameInfo.securityOrigin
+            let originHost = origin.host.lowercased()
+            let originScheme = origin.protocol.lowercased()
+            let hostOK = trustedHost.isEmpty ? (originHost.isEmpty || originHost == "localhost") : originHost == trustedHost
+            let schemeOK = originScheme.isEmpty || originScheme == "https" || originScheme == "about" || (originScheme == "http" && trustedHost == "localhost")
+            guard hostOK, schemeOK else { return }
+            guard let body = message.body as? [String: Any],
                   let op = body["op"] as? String else { return }
             let requestId = String(describing: body["id"] ?? "")
             let args = body["args"] as? [String: Any] ?? [:]
             let payload = handle(op: op, args: args)
             // payload 已是 JSON 文本：直接作为 JS 对象字面量传入，不能当字符串传，否则页面收到的是字符串而非对象。
             let script = CardFrontendPageBridge.resolveScript(requestId: requestId, payload: payload)
-            webView?.evaluateJavaScript(script, completionHandler: nil)
+            webView.evaluateJavaScript(script, completionHandler: nil)
         }
 
         private func handle(op: String, args: [String: Any]) -> String {
@@ -212,16 +227,16 @@ struct CardFrontendWebView: NSViewRepresentable {
                 let content = args["content"] as? String
                 let options = args["options"] as? [String: Any] ?? [:]
                 let swipeId = (options["swipe_id"] as? NSNumber)?.intValue
+                // P2-05：支持前端显式指定的目标消息（消息 id 或下标），缺省才落到当前卡片所在消息。
+                let targetId = resolveTargetMessageId(args["id"])
                 let result = store.applyCardFrontendSetMessage(
-                    messageId: page.messageId,
+                    messageId: targetId,
                     content: content,
                     swipeId: swipeId
                 )
                 if result.ok, swipeId != nil, !didApply {
                     didApply = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
-                        self?.onApplied?()
-                    }
+                    // 不自动收起页面：让用户能在互动页里连续查看结果和多点分支。
                 }
                 return CardFrontendPageBridge.jsonString([
                     "ok": result.ok,
@@ -240,14 +255,64 @@ struct CardFrontendWebView: NSViewRepresentable {
                 return store.handleSTHostOp("slash.run", argsJSON: argsJSON)
             case "openURL":
                 let raw = String(describing: args["url"] ?? "")
-                if let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
-                   scheme == "http" || scheme == "https" {
-                    NSWorkspace.shared.open(url)
+                guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https" else {
+                    return CardFrontendPageBridge.jsonString(["ok": false, "error": "仅支持打开 http/https 链接"])
                 }
+                NSWorkspace.shared.open(url)
                 return CardFrontendPageBridge.jsonString(["ok": true])
             default:
                 return CardFrontendPageBridge.jsonString(["ok": false, "error": "未知页面操作：\(op)"])
             }
+        }
+
+        /// 将前端传入的消息 id（字符串消息 id 或数字下标）解析为真实消息 id；越界/非法时回落到当前卡片消息。
+        private func resolveTargetMessageId(_ raw: Any?) -> String {
+            guard let session = store.currentSession else { return page.messageId }
+            if let n = raw as? NSNumber {
+                let idx = n.intValue
+                if session.messages.indices.contains(idx) { return session.messages[idx].id }
+            }
+            if let s = raw as? String {
+                if session.messages.contains(where: { $0.id == s }) { return s }
+                if let idx = Int(s), session.messages.indices.contains(idx) { return session.messages[idx].id }
+            }
+            return page.messageId
+        }
+
+        // MARK: 导航策略（P0-01）
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            guard let url = navigationAction.request.url else {
+                decisionHandler(navigationAction.navigationType == .other ? .allow : .cancel)
+                return
+            }
+            let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "about" || scheme == "data" || scheme == "blob" {
+                decisionHandler(.allow)
+                return
+            }
+            if url.isFileURL {
+                decisionHandler(navigationAction.navigationType == .other ? .allow : .cancel)
+                return
+            }
+            let host = (url.host ?? "").lowercased()
+            let sameHost = !trustedHost.isEmpty && host == trustedHost
+            if navigationAction.navigationType == .other && sameHost {
+                decisionHandler(.allow)
+                return
+            }
+            // 其余导航（点击链接、JS 跳转、表单提交等）不在内嵌页面打开；外链交给系统浏览器。
+            if navigationAction.navigationType == .linkActivated && (scheme == "http" || scheme == "https") {
+                NSWorkspace.shared.open(url)
+            }
+            decisionHandler(.cancel)
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            decisionHandler(.allow)
         }
 
         // MARK: JS 弹窗与窗口
@@ -371,15 +436,38 @@ enum CardFrontendPageBridge {
         """
     }
 
-    static func preparedFetchedHTML(_ html: String) -> String {
-        guard !html.contains("jquery") && html.contains("$(") else { return html }
-        let jquery = #"<script src="https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js"></script>"#
+    static let cspMeta = #"<meta http-equiv="Content-Security-Policy" content="default-src 'self' https: data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https:; img-src 'self' https: data: blob:; connect-src 'self' https:; frame-src 'none'; object-src 'none'; base-uri 'self'">"#
+    // 固定版本并附带 SRI，避免 CDN 内容被替换后在内嵌页面执行。
+    static let jqueryTag = #"<script src="https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js" integrity="sha256-/JqT3SQfawRcv/BIHPThkBvs0OEvtFFmqPF/lYI/Cxo=" crossorigin="anonymous"></script>"#
+
+    static func injectingCSP(_ html: String) -> String {
+        if html.range(of: "Content-Security-Policy", options: .caseInsensitive) != nil { return html }
         if let range = html.range(of: "<head>", options: [.caseInsensitive]) {
             var out = html
-            out.insert(contentsOf: jquery, at: range.upperBound)
+            out.insert(contentsOf: cspMeta, at: range.upperBound)
             return out
         }
-        return jquery + html
+        if let range = html.range(of: "<html", options: [.caseInsensitive]) {
+            var out = html
+            let tail = out[range.upperBound...]
+            if let close = tail.firstIndex(of: ">") {
+                out.insert(contentsOf: "<head>\(cspMeta)</head>", at: out.index(after: close))
+                return out
+            }
+        }
+        return cspMeta + html
+    }
+
+    static func preparedFetchedHTML(_ html: String) -> String {
+        var out = injectingCSP(html)
+        if !out.contains("jquery") && out.contains("$(") {
+            if let range = out.range(of: "<head>", options: [.caseInsensitive]) {
+                out.insert(contentsOf: jqueryTag, at: range.upperBound)
+            } else {
+                out = jqueryTag + out
+            }
+        }
+        return out
     }
 
     static func preparedInlineHTML(for page: CardFrontendPage) -> String {
@@ -403,8 +491,9 @@ enum CardFrontendPageBridge {
         <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
+        \(cspMeta)
         \(baseHref)
-        <script src="https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js"></script>
+        \(jqueryTag)
         <style>html,body{margin:0;padding:0;background:transparent;} body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;}</style>
         </head>
         <body>

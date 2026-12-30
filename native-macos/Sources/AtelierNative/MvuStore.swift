@@ -46,7 +46,8 @@ extension Store {
         let cardEntries = card?.loreEntries ?? []
         let initVarEntries = (cardEntries + linkedEntries).filter { MvuEngine.isInitVarEntry($0.title) }
 
-        let assistantMessages = session.messages.filter { $0.role == "assistant" && !$0.excludeFromContext }
+        // P1-20：excludeFromContext 只影响提示词上下文，不影响状态初始化回放；否则首轮隐藏的初始化消息会被跳过。
+        let assistantMessages = session.messages.filter { $0.role == "assistant" }
         var greetingCandidates: [String] = assistantMessages.map { $0.content }
         if let c = card {
             greetingCandidates.append(c.firstMessage)
@@ -130,6 +131,36 @@ extension Store {
                         id: "mvu-\(UUID().uuidString.lowercased())",
                         at: FormattingHelpers.nowISO(),
                         messageId: msg.id,
+                        analysis: analysis ?? "",
+                        changes: payload.changes
+                    ))
+                }
+            }
+        }
+
+        // P1-20（补充）：会话里没有把开场白保存为消息时，也要回放卡片 firstMessage / alternateGreetings 中的内嵌 JSONPatch。
+        if let c = card {
+            let existingBodies = Set(assistantMessages.map { $0.content })
+            var greetingsToReplay: [String] = []
+            if !c.firstMessage.isEmpty && !existingBodies.contains(c.firstMessage) { greetingsToReplay.append(c.firstMessage) }
+            for g in c.alternateGreetings where !g.isEmpty && !existingBodies.contains(g) { greetingsToReplay.append(g) }
+            for greeting in greetingsToReplay {
+                guard case .success(let analysis, let operations) = MvuEngine.parsePatches(inMessage: greeting), !operations.isEmpty else { continue }
+                var result = MvuRules.applyHostPatches(state: state, operations: operations, source: .opening, external: dshExt)
+                if case .failure = result, !state.isEmpty,
+                   case .success(let retry) = MvuRules.applyHostPatches(state: [:], operations: operations, source: .opening, external: dshExt) {
+                    result = .success(retry)
+                }
+                switch result {
+                case .failure(let error):
+                    recallNotice = "变量结算失败：\(error.localizedDescription)"
+                case .success(let payload):
+                    state = payload.next
+                    patchApplied = true
+                    receipts.append(MvuReceipt(
+                        id: "mvu-\(UUID().uuidString.lowercased())",
+                        at: FormattingHelpers.nowISO(),
+                        messageId: "opening",
                         analysis: analysis ?? "",
                         changes: payload.changes
                     ))

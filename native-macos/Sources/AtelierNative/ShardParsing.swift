@@ -65,17 +65,18 @@ enum ShardParsing {
                 constant: JSONField.bool(e["constant"], default: false),
                 secondaryKeys: secondaryResolved.map { JSONField.string($0) }.filter { !$0.isEmpty },
                 selectiveLogic: JSONField.int(e["selectiveLogic"], default: 0),
-                position: JSONField.int(e["position"], default: 0),
+                position: parseLorePosition(e["position"]),
                 depth: JSONField.int(e["depth"], default: 4),
                 role: JSONField.int(e["role"], default: 0),
                 order: JSONField.int(e["order"], default: JSONField.int(e["insertion_order"], default: 100)),
                 probability: probability,
+                useProbability: e["useProbability"] == nil ? true : JSONField.bool(e["useProbability"], default: true),
                 group: groupName,
                 groupWeight: max(1, JSONField.int(groupWeightRaw ?? e["groupWeight"], default: 100)),
                 sticky: max(0, JSONField.int(e["sticky"], default: 0)),
                 cooldown: max(0, JSONField.int(e["cooldown"], default: 0)),
                 delay: max(0, JSONField.int(e["delay"], default: 0)),
-                caseSensitive: JSONField.bool(e["caseSensitive"], default: false),
+                caseSensitive: JSONField.bool(e["caseSensitive"], default: JSONField.bool(ext["case_sensitive"], default: JSONField.bool(e["case_sensitive"], default: false))),
                 wholeWord: JSONField.bool(e["wholeWord"], default: JSONField.bool(e["matchWholeWords"], default: JSONField.bool(e["match_whole_words"], default: false))),
                 excludeRecursion: JSONField.bool(e["excludeRecursion"], default: false),
                 preventRecursion: JSONField.bool(e["preventRecursion"], default: false),
@@ -88,6 +89,18 @@ enum ShardParsing {
                 delayUntilRecursion: delayUntilRecursion
             )
         }
+    }
+
+    /// P0-08：兼容 V2 Character Book 的字符串 position（"before_char"/"after_char"）与旧整数位置。
+    static func parseLorePosition(_ raw: Any?) -> Int {
+        if let s = raw as? String {
+            switch s.lowercased() {
+            case "before_char": return 0
+            case "after_char": return 1
+            default: break
+            }
+        }
+        return JSONField.int(raw, default: 0)
     }
 
     static func parsePresetPrompts(_ raw: Any?, presetId: String) -> [PresetPromptItem] {
@@ -145,7 +158,8 @@ enum ShardParsing {
                 alternatives: JSONField.list(md["alternatives"]).map { JSONField.string($0) },
                 alternativeIndex: JSONField.int(md["alternativeIndex"], default: 0),
                 speakerName: JSONField.string(md["speakerName"]),
-                translation: JSONField.string(md["translation"])
+                translation: JSONField.string(md["translation"]),
+                reasoningContent: JSONField.string(md["reasoningContent"])
             ))
         }
         return out
@@ -173,6 +187,7 @@ enum ShardParsing {
         }
         if !msg.speakerName.isEmpty { d["speakerName"] = msg.speakerName } else { d.removeValue(forKey: "speakerName") }
         if !msg.translation.isEmpty { d["translation"] = msg.translation } else { d.removeValue(forKey: "translation") }
+        if !msg.reasoningContent.isEmpty { d["reasoningContent"] = msg.reasoningContent } else { d.removeValue(forKey: "reasoningContent") }
         return d
     }
 

@@ -6,10 +6,11 @@ import JavaScriptCore
 struct PluginPermissions: Equatable {
     /// 允许访问的网络域名白名单（支持精确域名与 *.example.com / .example.com）。为空表示禁止全部网络请求。
     var network: [String] = []
-    var storage: Bool = true
-    var readLibrary: Bool = true
+    // P1-14：未声明即视为无权限（最小权限原则）。
+    var storage: Bool = false
+    var readLibrary: Bool = false
     var writeData: Bool = false
-    var promptInject: Bool = true
+    var promptInject: Bool = false
     var modelCall: Bool = false
 
     static func parse(_ raw: Any?) -> PluginPermissions {
@@ -20,10 +21,10 @@ struct PluginPermissions: Equatable {
         } else if let net = dict["network"] as? [String] {
             p.network = net
         }
-        if dict["storage"] != nil { p.storage = JSONField.bool(dict["storage"], default: true) }
-        if dict["readLibrary"] != nil { p.readLibrary = JSONField.bool(dict["readLibrary"], default: true) }
+        if dict["storage"] != nil { p.storage = JSONField.bool(dict["storage"], default: false) }
+        if dict["readLibrary"] != nil { p.readLibrary = JSONField.bool(dict["readLibrary"], default: false) }
         if dict["writeData"] != nil { p.writeData = JSONField.bool(dict["writeData"], default: false) }
-        if dict["promptInject"] != nil { p.promptInject = JSONField.bool(dict["promptInject"], default: true) }
+        if dict["promptInject"] != nil { p.promptInject = JSONField.bool(dict["promptInject"], default: false) }
         if dict["modelCall"] != nil { p.modelCall = JSONField.bool(dict["modelCall"], default: false) }
         return p
     }
@@ -884,20 +885,26 @@ final class PluginManager {
             }
             guard let realURL = URL(string: url) else { return reply(["error": "URL 无效"]) }
             recordAudit(pluginId: pluginId, op: "http.get", allowed: true, detail: String(url.prefix(160)))
-            let sem = DispatchSemaphore(value: 0)
-            var box: [String: Any] = ["error": "请求失败"]
-            var req = URLRequest(url: realURL, timeoutInterval: 8)
+            // P1-13：独立 delegate 校验重定向目标仍处于插件网络白名单；流式累计上限 256KB；超时后取消任务并用锁保护结果，消除数据竞态。
+            let guardDelegate = PluginHTTPGuard(permissions: manifest.permissions)
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 6
+            cfg.timeoutIntervalForResource = 6
+            let session = URLSession(configuration: cfg, delegate: guardDelegate, delegateQueue: nil)
+            var req = URLRequest(url: realURL, timeoutInterval: 6)
             req.httpMethod = "GET"
             req.setValue("Atelier-Plugin/\(manifest.id)", forHTTPHeaderField: "User-Agent")
-            URLSession.shared.dataTask(with: req) { data, resp, err in
-                defer { sem.signal() }
-                if let err { box = ["error": err.localizedDescription]; return }
-                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                let text = data.flatMap { String(data: $0.prefix(262_144), encoding: .utf8) } ?? ""
-                box = ["status": status, "body": text]
-            }.resume()
-            _ = sem.wait(timeout: .now() + 9)
-            return reply(box)
+            let task = session.dataTask(with: req)
+            guardDelegate.task = task
+            task.resume()
+            let completedInTime = guardDelegate.wait(timeout: 7)
+            if !completedInTime {
+                task.cancel()
+                session.invalidateAndCancel()
+                return reply(["error": "请求超时"])
+            }
+            session.finishTasksAndInvalidate()
+            return reply(guardDelegate.snapshot())
         case "fate.roll":
             let rule = JSONField.string(args["rule"], default: "2d6")
             let difficulty = JSONField.string(args["difficulty"], default: "moderate")
@@ -1116,16 +1123,8 @@ final class PluginManager {
     // MARK: 安装器（ZIP / GitHub）与更新检查
 
     private func unzip(_ zip: URL, to destination: URL) throws {
-        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        p.arguments = ["-q", "-o", zip.path, "-d", destination.path]
-        let err = Pipe()
-        p.standardError = err
-        try p.run()
-        _ = err.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        guard p.terminationStatus == 0 else { throw PluginInstallError.message("解压失败：压缩包可能已损坏") }
+        do { try SafeArchive.unzip(zip: zip, to: destination) }
+        catch { throw PluginInstallError.message(error.localizedDescription) }
     }
 
     func findPluginRoot(_ dir: URL, depth: Int = 0) -> URL? {
@@ -1165,17 +1164,42 @@ final class PluginManager {
         if manifest.builtin {
             throw PluginInstallError.message("安装包不能声明 builtin: true，内置标识只保留给随酒馆分发的插件。")
         }
-        try? fm.removeItem(at: dest)
-        try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-        let items = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-        for item in items where item.lastPathComponent != "manifest.json" && !item.lastPathComponent.hasPrefix(".") {
-            let target = dest.appendingPathComponent(item.lastPathComponent)
-            if item.lastPathComponent == "index.js", let fresh = try? String(contentsOf: item, encoding: .utf8) { try fresh.write(to: dest.appendingPathComponent("index.js"), atomically: true, encoding: .utf8) }
-            else { try? fm.copyItem(at: item, to: target) }
-        }
-        // 重新写入已清洗的清单（防止 builtin / entry 路径注入）
-        if let clean = try? JSONSerialization.data(withJSONObject: manifest.toDict(), options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) {
-            try? clean.write(to: dest.appendingPathComponent("manifest.json"), options: .atomic)
+        // P1-14：先完整复制到临时目录并校验清单写入，成功后再原子换入，失败保留旧版本。
+        let staging = pluginsRoot.appendingPathComponent(".\(manifest.id).staging-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let backup = pluginsRoot.appendingPathComponent(".\(manifest.id).old-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try? fm.removeItem(at: staging)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        do {
+            let items = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            for item in items where item.lastPathComponent != "manifest.json" && !item.lastPathComponent.hasPrefix(".") {
+                let target = staging.appendingPathComponent(item.lastPathComponent)
+                if item.lastPathComponent == "index.js", let fresh = try? String(contentsOf: item, encoding: .utf8) {
+                    try fresh.write(to: staging.appendingPathComponent("index.js"), atomically: true, encoding: .utf8)
+                } else {
+                    try fm.copyItem(at: item, to: target)
+                }
+            }
+            // 重新写入已清洗的清单（防止 builtin / entry 路径注入）
+            let clean = try JSONSerialization.data(withJSONObject: manifest.toDict(), options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            try clean.write(to: staging.appendingPathComponent("manifest.json"), options: .atomic)
+            guard fm.fileExists(atPath: staging.appendingPathComponent(manifest.entry).path) else {
+                throw PluginInstallError.message("入口脚本复制失败：\(manifest.entry)")
+            }
+            if fm.fileExists(atPath: dest.path) {
+                try? fm.removeItem(at: backup)
+                try fm.moveItem(at: dest, to: backup)
+            }
+            do {
+                try fm.moveItem(at: staging, to: dest)
+            } catch {
+                try? fm.moveItem(at: backup, to: dest)
+                throw error
+            }
+            try? fm.removeItem(at: backup)
+        } catch {
+            try? fm.removeItem(at: staging)
+            if let err = error as? PluginInstallError { throw err }
+            throw PluginInstallError.message("安装失败（已保留旧版本）：\(error.localizedDescription)")
         }
         let now = isoNowString()
         var p = InstalledPlugin(manifest: manifest, enabled: true, builtin: false, sourceURL: sourceURL, installedAt: now)
@@ -1368,5 +1392,82 @@ final class PluginManager {
         case .failure(let e):
             store.pluginNotice = "更新失败：\(e.localizedDescription)"
         }
+    }
+}
+
+/// P1-13：插件 http.get 的受限 URLSession delegate（重定向白名单校验 + 大小上限 + 线程安全结果）。
+final class PluginHTTPGuard: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let permissions: PluginPermissions
+    private let lock = NSLock()
+    private let sem = DispatchSemaphore(value: 0)
+    private var finished = false
+    private var data = Data()
+    private var status = 0
+    private var errorText: String?
+    private var redirectBlocked = false
+    private let maxBytes = 262_144
+    weak var task: URLSessionTask?
+
+    init(permissions: PluginPermissions) { self.permissions = permissions }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        let target = request.url?.absoluteString ?? ""
+        if PluginSandbox.networkAllowed(url: target, permissions: permissions) {
+            completionHandler(request)
+        } else {
+            lock.lock(); redirectBlocked = true; lock.unlock()
+            completionHandler(nil)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        lock.lock()
+        status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let expected = response.expectedContentLength
+        lock.unlock()
+        if expected > Int64(maxBytes * 4) {
+            // 不下载超大响应（上限约为所需 256KB 的 4 倍时提前中止）。
+            completionHandler(.cancel)
+        } else {
+            completionHandler(.allow)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        lock.lock()
+        if data.count < maxBytes {
+            let room = maxBytes - data.count
+            data.append(chunk.prefix(room))
+        }
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        if let error {
+            if redirectBlocked { errorText = "重定向目标不在网络白名单内，已阻止" }
+            else { errorText = error.localizedDescription }
+        }
+        if !finished {
+            finished = true
+            lock.unlock()
+            sem.signal()
+        } else {
+            lock.unlock()
+        }
+    }
+
+    /// 返回是否在超时前完成。
+    func wait(timeout: TimeInterval) -> Bool {
+        let r = sem.wait(timeout: .now() + timeout)
+        return r == .success
+    }
+
+    func snapshot() -> [String: Any] {
+        lock.lock(); defer { lock.unlock() }
+        if let errorText { return ["error": errorText] }
+        if redirectBlocked { return ["error": "重定向目标不在网络白名单内，已阻止"] }
+        let text = String(data: data, encoding: .utf8) ?? ""
+        return ["status": status, "body": text]
     }
 }

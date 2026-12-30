@@ -259,10 +259,23 @@ extension Store {
             return
         }
 
+        let outcome = executeSlashActions(result.actions)
+        if !outcome.pendingExtra.isEmpty {
+            pendingSystemInstruction = outcome.pendingExtra.joined(separator: "\n")
+            statusBanner = "已记录系统指令（/sys），将在下一条消息、续写或重生成时附带生效。"
+        }
+        if outcome.truncated {
+            statusBanner = "STScript 已执行；一次操作只能触发一个生成动作，后续动作已忽略。"
+        }
+    }
+
+    /// 统一消费 STScript 动作（快捷回复、酒馆助手桥、卡前端 triggerSlash 共用）。
+    /// 返回是否触发了生成动作、被截断的后续动作与待附带系统指令。
+    func executeSlashActions(_ actions: [StScriptAction]) -> (triggered: Bool, truncated: Bool, pendingExtra: [String], note: String) {
         var pendingExtra: [String] = []
         var triggered = false
         var truncated = false
-        for action in result.actions {
+        for action in actions {
             switch action {
             case .system(let text):
                 pendingExtra.append(text)
@@ -290,13 +303,18 @@ extension Store {
                 stopGenerating()
             }
         }
-        if !pendingExtra.isEmpty {
+        if !pendingExtra.isEmpty && !triggered {
             pendingSystemInstruction = pendingExtra.joined(separator: "\n")
-            statusBanner = "已记录系统指令（/sys），将在下一条消息、续写或重生成时附带生效。"
         }
-        if truncated {
-            statusBanner = "STScript 已执行；一次快捷回复只能触发一个生成动作，后续动作已忽略。"
-        }
+        let note: String
+        if isGenerating && !triggered && actions.contains(where: { action in
+            switch action { case .send, .continueGeneration, .impersonate, .regenerate: return true; default: return false }
+        }) {
+            note = "正在生成中，无法立即触发新的生成动作"
+        } else if truncated {
+            note = "一次操作只能触发一个生成动作，后续动作已忽略"
+        } else { note = "" }
+        return (triggered, truncated, pendingExtra, note)
     }
 }
 // MARK: - 输入框上方的快捷回复按钮栏

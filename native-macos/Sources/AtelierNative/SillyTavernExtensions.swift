@@ -103,17 +103,8 @@ enum STExtensionInstaller {
     }
 
     private static func extractZip(_ zip: URL, to destination: URL) throws {
-        let fm = FileManager.default
-        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        p.arguments = ["-q", "-o", zip.path, "-d", destination.path]
-        let err = Pipe()
-        p.standardError = err
-        try p.run()
-        _ = err.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        guard p.terminationStatus == 0 else { throw STExtensionInstallerError.badArchive("解压失败") }
+        do { try SafeArchive.unzip(zip: zip, to: destination) }
+        catch { throw STExtensionInstallerError.badArchive(error.localizedDescription) }
     }
 
     static func readManifest(root: URL) throws -> STExtensionManifest {

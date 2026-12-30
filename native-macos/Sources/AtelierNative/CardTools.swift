@@ -95,7 +95,8 @@ enum CardTools {
             sourceCharacterBookName: JSONField.string(book["name"]),
             regexScripts: RegexRuleCodec.parseRules(ext["regex_scripts"], idPrefix: "card-\(id)-regex"),
             externalDshTavernJSON: dshTavernJSON,
-            externalTavernHelperJSON: tavernHelperJSON
+            externalTavernHelperJSON: tavernHelperJSON,
+            externalCreator: pick(["creator"])
         )
     }
 
@@ -200,9 +201,9 @@ enum CardTools {
             "system_prompt": card.systemPrompt,
             "post_history_instructions": card.postHistoryInstructions,
             "alternate_greetings": card.alternateGreetings,
-            "character_book": ["name": card.sourceCharacterBookName.isEmpty ? "\(card.name) 世界书" : card.sourceCharacterBookName, "entries": card.loreEntries.map(ShardParsing.loreDictForCard)],
+            "character_book": ["name": card.sourceCharacterBookName.isEmpty ? "\(card.name) 世界书" : card.sourceCharacterBookName, "entries": card.loreEntries.enumerated().map { idx, e in ShardParsing.loreDictForCard(e, index: idx) }],
             "tags": card.tags,
-            "creator": "灯下 Fablewick",
+            "creator": card.externalCreator.isEmpty ? "灯下 Fablewick" : card.externalCreator,
             "character_version": card.characterVersion,
             "extensions": {
                 var ext: [String: Any] = ["depth_prompt": ["prompt": card.depthPrompt, "depth": card.depthPromptDepth, "role": card.depthPromptRole]]
@@ -235,7 +236,10 @@ enum CardTools {
             base = raw
         }
         guard let json = exportJSONData(for: card) else { return nil }
-        return embedTextChunk(into: base, keyword: "ccv3", text: json.base64EncodedString())
+        // P0-08：同时写入 chara（V2 兼容，SillyTavern 等只认 chara）与 ccv3 两个数据块。
+        let b64 = json.base64EncodedString()
+        let withChara = embedTextChunk(into: base, keyword: "chara", text: b64)
+        return embedTextChunk(into: withChara, keyword: "ccv3", text: b64)
     }
 
     static func embedTextChunk(into png: Data, keyword: String, text: String) -> Data {
@@ -399,19 +403,54 @@ enum CardTools {
             default: break
             }
         }
-        return CharacterCard(id: original.id, name: name, description: desc, personality: pers, scenario: scen, firstMessage: first, alternateGreetings: alt, tags: tags, avatarURL: original.avatarURL, portraitURL: original.portraitURL, loreEntries: original.loreEntries, creatorNotes: original.creatorNotes, systemPrompt: sys, postHistoryInstructions: phi, exampleDialogues: ex, depthPrompt: depth, depthPromptDepth: original.depthPromptDepth, depthPromptRole: original.depthPromptRole, characterVersion: original.characterVersion, sourceCharacterBookName: original.sourceCharacterBookName, regexScripts: original.regexScripts, externalDshTavernJSON: original.externalDshTavernJSON, externalTavernHelperJSON: original.externalTavernHelperJSON)
+        return CharacterCard(id: original.id, name: name, description: desc, personality: pers, scenario: scen, firstMessage: first, alternateGreetings: alt, tags: tags, avatarURL: original.avatarURL, portraitURL: original.portraitURL, loreEntries: original.loreEntries, creatorNotes: original.creatorNotes, systemPrompt: sys, postHistoryInstructions: phi, exampleDialogues: ex, depthPrompt: depth, depthPromptDepth: original.depthPromptDepth, depthPromptRole: original.depthPromptRole, characterVersion: original.characterVersion, sourceCharacterBookName: original.sourceCharacterBookName, regexScripts: original.regexScripts, externalDshTavernJSON: original.externalDshTavernJSON, externalTavernHelperJSON: original.externalTavernHelperJSON, externalCreator: original.externalCreator)
     }
 }
 
 extension ShardParsing {
-    static func loreDictForCard(_ e: LoreEntry) -> [String: Any] {
-        var d: [String: Any] = ["id": e.id, "comment": e.title, "keys": e.keys, "content": e.content, "enabled": e.enabled, "constant": e.constant, "order": e.order, "position": e.position, "depth": e.depth, "role": e.role, "probability": e.probability]
-        if !e.secondaryKeys.isEmpty { d["secondaryKeys"] = e.secondaryKeys; d["selectiveLogic"] = e.selectiveLogic }
-        if !e.group.isEmpty { d["group"] = e.group; d["groupWeight"] = e.groupWeight }
-        if e.caseSensitive { d["caseSensitive"] = true }
-        if e.wholeWord { d["wholeWord"] = true }
-        if e.vectorized { d["vectorized"] = true }
-        return d
+    /// P0-08：按 SillyTavern Character Card V2 Character Book Entry 标准导出，完整字段写入 extensions。
+    static func loreDictForCard(_ e: LoreEntry, index: Int = 0) -> [String: Any] {
+        var ext: [String: Any] = [
+            "position": e.position,
+            "exclude_recursion": e.excludeRecursion,
+            "prevent_recursion": e.preventRecursion,
+            "delay_until_recursion": e.delayUntilRecursion,
+            "depth": e.depth,
+            "role": e.role,
+            "selectiveLogic": e.selectiveLogic,
+            "probability": e.probability,
+            "useProbability": e.useProbability,
+            "group": e.group,
+            "group_override": e.groupOverride,
+            "group_weight": e.groupWeight,
+            "use_group_scoring": e.useGroupScoring,
+            "group_scoring": e.groupScoring,
+            "sticky": e.sticky,
+            "cooldown": e.cooldown,
+            "delay": e.delay,
+            "case_sensitive": e.caseSensitive,
+            "match_whole_words": e.wholeWord,
+            "triggers": e.triggers,
+            "vectorized": e.vectorized,
+            "automation_id": e.automationId,
+            "order": e.order
+        ]
+        if e.groupScoring.isEmpty { ext.removeValue(forKey: "group_scoring") }
+        if e.automationId.isEmpty { ext.removeValue(forKey: "automation_id") }
+        return [
+            "id": index,
+            "keys": e.keys,
+            "secondary_keys": e.secondaryKeys,
+            "comment": e.title,
+            "content": e.content,
+            "constant": e.constant,
+            "selective": !e.secondaryKeys.isEmpty,
+            "insertion_order": e.order,
+            "enabled": e.enabled,
+            "position": e.position == 0 ? "before_char" : "after_char",
+            "use_regex": true,
+            "extensions": ext
+        ]
     }
 }
 

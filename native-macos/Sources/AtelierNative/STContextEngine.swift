@@ -69,6 +69,7 @@ enum STContextEngine {
         if let seed = p.seed { d["seed"] = seed }
         if !p.regexScripts.isEmpty { d["regexScripts"] = RegexRuleCodec.storedArray(p.regexScripts) }
         if !p.postProcessing.isEmpty { d["post_processing"] = p.postProcessing }
+        if p.maxTokens > 0 { d["max_tokens"] = p.maxTokens; d["openai_max_tokens"] = p.maxTokens }
         d["prompts"] = p.prompts.map { item -> [String: Any] in
             var pd: [String: Any] = [
                 "id": item.id, "identifier": item.identifier, "name": item.name, "role": item.role,
@@ -108,7 +109,8 @@ enum STContextEngine {
             seed: p["seed"] == nil ? nil : JSONField.int(p["seed"], default: 0),
             stopSequences: JSONField.list(p["stopSequences"]).map { JSONField.string($0) }.filter { !$0.isEmpty },
             regexScripts: RegexRuleCodec.parseRules(p["regexScripts"], idPrefix: "stcontext-\(pid)-regex"),
-            postProcessing: JSONField.string(p["postProcessing"]).isEmpty ? JSONField.string(p["post_processing"]) : JSONField.string(p["postProcessing"])
+            postProcessing: JSONField.string(p["postProcessing"]).isEmpty ? JSONField.string(p["post_processing"]) : JSONField.string(p["postProcessing"]),
+            maxTokens: max(0, JSONField.int(p["maxTokens"] ?? p["max_tokens"] ?? p["openai_max_tokens"], default: 0))
         )
     }
 
