@@ -3,4 +3,4 @@ description: 每次代码迭代后必须迭代打包并清理旧版本（强制�
 alwaysApply: true
 ---
 
-在 Atelier 项目中完成任何代码迭代（src/、atelier-core/src、src-tauri/src、配置或依赖变更）后，结束任务前必须执行 `python3 scripts/iterate_release.py`（若从外层 Atelier 目录打开则为 `python3 source/scripts/iterate_release.py`），随后执行 `python3 scripts/check_release_needed.py` 确认退出码为 0。禁止手动复制 .app 或手动删版本包；旧包归档与清理只能由脚本完成。若用户直接提交代码，.githooks/post-commit 也会自动打包，但不得因此故意省略验证。
+在 Atelier 项目中完成任何原生运行时迭代（`native-macos/Sources/`、`Resources/`、`Package.swift`、构建配置或依赖变更）后，结束任务前必须执行 `python3 scripts/iterate_release.py`（若从外层 Atelier 目录打开则为 `python3 source/scripts/iterate_release.py`），随后执行 `python3 scripts/check_release_needed.py` 确认退出码为 0。禁止手动复制 .app 或手动删版本包；旧包归档与清理只能由脚本完成。若用户直接提交代码，.githooks/post-commit 也会自动打包，但不得因此故意省略验证。

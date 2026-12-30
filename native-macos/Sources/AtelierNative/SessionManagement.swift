@@ -703,7 +703,7 @@ extension Store {
                 throw NSError(domain: "AtelierNative", code: 2, userInfo: [NSLocalizedDescriptionKey: "这不是灯下（Fablewick）备份文件。"])
             }
             if root["state"] != nil {
-                throw NSError(domain: "AtelierNative", code: 3, userInfo: [NSLocalizedDescriptionKey: "这是旧 Tauri 状态备份，请在旧版导入后使用原生版重新导出备份。"])
+                throw NSError(domain: "AtelierNative", code: 3, userInfo: [NSLocalizedDescriptionKey: "这是旧版状态备份格式，原生版不再支持直接导入，请使用原生备份包。"])
             }
             guard JSONField.int(root["version"], default: 0) == 1,
                   let shards = root["shards"] as? [String: String],

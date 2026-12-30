@@ -11,7 +11,6 @@ import unittest
 from iterate_release import (
     REPO_ROOT,
     TARGET_NATIVE,
-    TARGET_TAURI,
     apply_version,
     bump_version,
     compute_source_sha256,
@@ -29,21 +28,8 @@ class ReleaseHelpersTest(unittest.TestCase):
         (repo / "native-macos" / "Package.swift").write_text("// swift-tools-version:5.9\n", encoding="utf-8")
         (repo / "native-macos" / "scripts" / "build_app.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
         (repo / "native-macos" / "Sources" / "AtelierNative" / "App.swift").write_text("print(1)\n", encoding="utf-8")
-        return repo
-
-    def make_fake_tauri_repo(self, root: Path) -> Path:
-        repo = root / "source"
-        (repo / "atelier-mac" / "src").mkdir(parents=True)
-        (repo / "atelier-core" / "src").mkdir(parents=True)
-        (repo / "atelier-mac" / "src-tauri").mkdir(parents=True)
-        (repo / "atelier-mac" / "package.json").write_text(json.dumps({"name": "atelier-mac", "version": "0.1.0", "scripts": {"dev": "vite"}}), encoding="utf-8")
-        (repo / "atelier-mac" / "package-lock.json").write_text(json.dumps({"version": "0.1.0", "packages": {"": {"version": "0.1.0"}}}), encoding="utf-8")
-        (repo / "atelier-mac" / "src-tauri" / "tauri.conf.json").write_text(json.dumps({"version": "0.1.0", "bundle": {"targets": ["app"]}}), encoding="utf-8")
-        (repo / "atelier-mac" / "src-tauri" / "Cargo.toml").write_text('[package]\nname = "atelier-mac"\nversion = "0.1.0"\n\n[dependencies]\nserde = "1"\n', encoding="utf-8")
-        (repo / "atelier-mac" / "src-tauri" / "Cargo.lock").write_text('[[package]]\nname = "atelier-mac"\nversion = "0.1.0"\n\n[[package]]\nname = "tauri"\nversion = "2.0.0"\n', encoding="utf-8")
-        (repo / "atelier-mac" / "index.html").write_text("<div>app</div>", encoding="utf-8")
-        (repo / "atelier-mac" / "src" / "main.ts").write_text("console.log('v1')", encoding="utf-8")
-        (repo / "atelier-core" / "src" / "core.ts").write_text("export const x = 1;", encoding="utf-8")
+        (repo / "native-macos" / "Resources").mkdir(parents=True)
+        (repo / "native-macos" / "Resources" / "AppIcon.icns").write_bytes(b"icon-v1")
         return repo
 
     def test_bump_version_semver(self) -> None:
@@ -66,15 +52,10 @@ class ReleaseHelpersTest(unittest.TestCase):
             pkg = repo / "native-macos" / "Package.swift"
             pkg.write_text(pkg.read_text() + "// changed\n")
             self.assertNotEqual(compute_source_sha256(repo), fp2)
-
-    def test_tauri_fingerprint_still_tracks_legacy_runtime(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = self.make_fake_tauri_repo(Path(tmp))
-            before = compute_source_sha256(repo, TARGET_TAURI)
-            apply_version(repo, "0.2.0", TARGET_TAURI)
-            self.assertEqual(compute_source_sha256(repo, TARGET_TAURI), before)
-            (repo / "atelier-mac" / "src" / "main.ts").write_text("console.log('v2')\n")
-            self.assertNotEqual(compute_source_sha256(repo, TARGET_TAURI), before)
+            fp3 = compute_source_sha256(repo)
+            icon = repo / "native-macos" / "Resources" / "AppIcon.icns"
+            icon.write_bytes(b"icon-v2")
+            self.assertNotEqual(compute_source_sha256(repo), fp3)
 
     def test_release_status_catches_stale_top_level_zip_for_native(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

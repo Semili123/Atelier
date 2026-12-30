@@ -1145,7 +1145,7 @@ struct DataSettingsPane: View {
                             }
                             .lmButton(.secondary, size: .small)
                         }
-                        Text("分片被外部修改时会拒绝写入并提示，避免覆盖磁盘上的新内容；导入旧 Tauri 的 state 备份前需先在旧版导出为新格式。")
+                        Text("分片被外部修改时会拒绝写入并提示，避免覆盖磁盘上的新内容；旧版状态备份格式不再支持直接导入，请使用原生备份包。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)

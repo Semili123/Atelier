@@ -1,6 +1,6 @@
 import Foundation
 
-/// 原生分片与 SillyTavern / 旧 Tauri 数据之间的解析、序列化工具。
+/// 原生分片与 SillyTavern 及既有数据格式之间的解析、序列化工具。
 enum ShardParsing {
     static func parseLoreEntries(from raw: Any?, prefix: String) -> [LoreEntry] {
         var items: [(String, [String: Any])] = []

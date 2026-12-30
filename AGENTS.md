@@ -4,14 +4,14 @@
 
 ## 每次代码迭代后必须迭代打包并清理旧版本
 
-当前对外发布目标是 **方案 B 纯原生 macOS 版（`native-macos/`，AppKit/SwiftUI，无 WKWebView）**。只要改动了以下原生运行时范围：`native-macos/Sources/`、`native-macos/Package.swift`、`native-macos/scripts/build_app.sh`、图标 `atelier-mac/src-tauri/icons/icon.icns`，在**向用户宣布完成之前**必须保证已经用统一脚本完成新版本打包和旧版本清理。（`native-macos/VERSION` 由脚本写入，指纹会忽略纯版本号变化。）
+当前唯一发布目标是 **纯原生 macOS 版（`native-macos/`，AppKit/SwiftUI）**。仓库已移除旧 Tauri / TypeScript / Rust 源码与旧打包链路，只维护原生 Swift 实现与发布工具。
 
-旧 Tauri 版源码（`atelier-core/src/`、`atelier-mac/src/`、`atelier-mac/src-tauri/src/` 等）保留作参考与回退，不再默认打包；如需发布旧版，显式运行 `iterate_release.py --target tauri`。
+只要改动了以下原生运行时范围：`native-macos/Sources/`、`native-macos/Resources/`、`native-macos/Package.swift`、`native-macos/scripts/build_app.sh`，在**向用户宣布完成之前**必须保证已经用统一脚本完成新版本打包和旧版本清理。（`native-macos/VERSION` 由脚本写入，指纹会忽略纯版本号变化。）
 
 唯一标准命令（在 `source/` 下执行）：
 
 ```bash
-# 原生版自动模式：源码变了自动升 patch；首次从 Tauri 切换目标自动升 minor；代码没变只补齐缺失包/清理残留；已最新则秒退
+# 原生版自动模式：源码/资源变化自动升 patch；代码没变只补齐缺失包/清理残留；已最新则秒退
 python3 scripts/iterate_release.py
 
 # 里程碑或用户要求升次/主版本时：
@@ -20,9 +20,6 @@ python3 scripts/iterate_release.py --bump major
 
 # 减少/清空历史归档回滚包（默认保留 1 个）：
 python3 scripts/iterate_release.py --keep-archives 0 --force
-
-# 旧 Tauri 遗留打包链路：
-python3 scripts/iterate_release.py --target tauri
 ```
 
 执行规则：

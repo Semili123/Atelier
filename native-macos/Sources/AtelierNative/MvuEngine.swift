@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - MVU 变量引擎（纯 Swift，移植自旧 Tauri 版 atelier-core/src/mvu.ts）
+// MARK: - MVU 变量引擎（纯 Swift 实现）
 
 /// 任意 JSON 值（用于变量树与 Patch 值，避免 NSDictionary/NSNumber 的可变性陷阱）。
 enum MvuValue: Equatable {

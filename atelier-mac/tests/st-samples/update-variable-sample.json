@@ -1,5 +1,0 @@
-{
-  "name": "状态变量样本卡",
-  "first_mes": "妈妈回来了。\n<UpdateVariable>\n<Analysis>\n关系升温，好感 +5\n</Analysis>\n<JSONPatch>\n[ { \"op\": \"replace\", \"path\": \"/角色/好感\", \"value\": 55 }, { \"op\": \"add\", \"path\": \"/角色/心情\", \"value\": \"愉快\" } ]\n</JSONPatch>\n</UpdateVariable>\n<StatusPlaceHolderImpl/>",
-  "extensions": {}
-}

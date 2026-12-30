@@ -8,7 +8,7 @@ struct LoreEntry: Identifiable, Hashable {
     var content: String
     var enabled: Bool
     let constant: Bool
-    // 批次2：世界书完整匹配字段（兼容 SillyTavern / 旧 Tauri 分片）
+    // 批次2：世界书完整匹配字段（兼容 SillyTavern 与既有分片格式）
     let secondaryKeys: [String]
     let selectiveLogic: Int
     let position: Int
@@ -199,12 +199,12 @@ struct ChatMessage: Identifiable, Hashable {
     var content: String
     let createdAt: String
     var imageURLs: [URL]
-    /// 持久化的 media:// 引用（与 Tauri 版 ChatMessage.images 一致）
+    /// 持久化的 media:// 引用（与既有数据格式兼容）
     var imageRefs: [String]
     var imageMeta: MessageImageMeta?
     /// AI 配图等独立展示消息不进入模型上下文
     let excludeFromContext: Bool
-    /// 多版本回复（与 Tauri 侧 alternatives / alternativeIndex 字段一致，对齐 SillyTavern swipes）
+    /// 多版本回复（对齐 SillyTavern swipes，兼容既有 alternatives / alternativeIndex 字段）
     var alternatives: [String]
     var alternativeIndex: Int
     /// 群聊发言者（单聊为空）

@@ -1,1 +1,1 @@
-每次代码迭代完成后，结束前必须执行 `python3 scripts/iterate_release.py`（若当前目录是外层 Atelier，则为 `python3 source/scripts/iterate_release.py`）完成自动版本升级、全量测试、Tauri 打包和旧版本归档/清理，并用 `python3 scripts/check_release_needed.py` 验证通过。不要手动复制 .app 或手动删除旧版本包。完整规则见 AGENTS.md。
+每次代码迭代完成后，结束前必须执行 `python3 scripts/iterate_release.py`（若当前目录是外层 Atelier，则为 `python3 source/scripts/iterate_release.py`）完成自动版本升级、隔离自检、原生 macOS 打包和旧版本归档/清理，并用 `python3 scripts/check_release_needed.py` 验证通过。不要手动复制 .app 或手动删除旧版本包。完整规则见 AGENTS.md。
