@@ -161,8 +161,27 @@ extension Store {
     }
 
     private func currentSessionRawMessages(key: String?) -> [String: Any]? {
-        // 分支复制暂时不依赖旧消息未知字段；保留占位以便后续优化。
-        return nil
+        // P2-14：从磁盘分片当前会话槽位读取原始消息字典，供分支复制/编辑往返透传未知元数据。
+        guard let key else { return nil }
+        guard let path = sessionFilePathByKey[key], let fileDict = rawFileDicts[path] else { return nil }
+        let cur: [String: Any]?
+        if let c = fileDict["current"] as? [String: Any], JSONField.string(c["id"]) == key.components(separatedBy: ":").last {
+            cur = c
+        } else if let active = fileDict["active"] as? [[String: Any]],
+                  let slot = active.first(where: { JSONField.string($0["id"]) == key.components(separatedBy: ":").last }) {
+            cur = slot
+        } else {
+            cur = fileDict["current"] as? [String: Any]
+        }
+        guard let cur else { return nil }
+        var map: [String: Any] = [:]
+        for raw in JSONField.list(cur["messages"]) {
+            if let md = raw as? [String: Any] {
+                let mid = JSONField.string(md["id"])
+                if !mid.isEmpty { map[mid] = md }
+            }
+        }
+        return map
     }
 
     @discardableResult
@@ -663,7 +682,15 @@ extension Store {
             try fm.copyItem(at: shardsDirectory, to: shardDst)
             let mediaSrc = dataDirectory.appendingPathComponent("media")
             if fm.fileExists(atPath: mediaSrc.path) {
-                try fm.copyItem(at: mediaSrc, to: dir.appendingPathComponent("media"))
+                // P2-04：媒体文件优先使用硬链接去重（同一卷上不重复占用空间），失败时回退为复制。
+                let mediaDst = dir.appendingPathComponent("media")
+                try fm.createDirectory(at: mediaDst, withIntermediateDirectories: true)
+                let files = (try? fm.contentsOfDirectory(at: mediaSrc, includingPropertiesForKeys: nil)) ?? []
+                for file in files {
+                    let target = mediaDst.appendingPathComponent(file.lastPathComponent)
+                    do { try fm.linkItem(at: file, to: target) }
+                    catch { try? fm.copyItem(at: file, to: target) }
+                }
             }
             // 仅保留最近 N 份 auto 备份
             let autos = (try? fm.contentsOfDirectory(at: backupsDirectory, includingPropertiesForKeys: nil))?.filter { $0.lastPathComponent.hasPrefix("auto-") }.sorted { $0.lastPathComponent > $1.lastPathComponent } ?? []

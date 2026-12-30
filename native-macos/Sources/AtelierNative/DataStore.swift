@@ -32,6 +32,10 @@ final class Store: ObservableObject {
     @Published var providerName: String = "自定义"
     @Published var personaName: String = "玩家"
     @Published var contextLength: Int = 8192
+    /// P2-11：连接配置档案与按模型自动上下文窗口。
+    @Published var connectionProfiles: [ConnectionProfile] = []
+    @Published var activeConnectionProfileId: String = ""
+    @Published var autoContextLength: Bool = true
     @Published var quickPhrases: [QuickPhrase] = []
     @Published var quickCommands: [QuickCommand] = []
     @Published var worldBooks: [WorldBookInfo] = []
@@ -565,6 +569,7 @@ final class Store: ObservableObject {
             if activeProvider == nil { activeProviderId = parsedProviders.first?.id ?? "" }
             providerName = activeProvider?.name ?? "默认接口"
             contextLength = max(2048, JSONField.int(settings["contextLength"], default: 8192))
+            loadConnectionProfiles(from: settings)
             let am = JSONField.string(settings["activeModel"], default: "默认模型")
             if !modelSet.contains(am) { modelSet.insert(am, at: 0) }
             models = modelSet
@@ -919,7 +924,8 @@ final class Store: ObservableObject {
             npcProfiles: NPCProfile.parseList(s["npcProfiles"]),
             bookmarks: SessionBookmark.parseList(s["bookmarks"]),
             isTemporary: JSONField.bool(s["isTemporary"]),
-            autoCaptionImages: JSONField.bool(s["autoCaptionImages"])
+            autoCaptionImages: JSONField.bool(s["autoCaptionImages"]),
+            authorNoteOverride: JSONField.string(s["authorNoteOverride"])
         )
     }
 
@@ -1018,6 +1024,8 @@ final class Store: ObservableObject {
             mutateSession(key: session.key) { $0.modelId = previous }
             return
         }
+        // P2-11：换模型后按模型自动匹配上下文窗口。
+        autoApplyContextWindow(for: target)
         // 换模型是无感操作：不在对话栏弹提示，同时清掉之前遗留的旧横幅，仅让模型胶囊与菜单勾选即时更新。
         statusBanner = nil
     }
@@ -1227,6 +1235,7 @@ final class Store: ObservableObject {
         providerName = p.name
         rebuildModels()
         applyActiveProviderModelToCurrentSession(p)
+        autoApplyContextWindow(for: newModel)
         if announce { statusBanner = "当前 API 通道已切换为 \(p.name)" }
         return true
     }
@@ -1311,8 +1320,15 @@ final class Store: ObservableObject {
     }
 
     func sendCurrentDraft() {
-        let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        // P1-08：placement 3（斜杠命令）正则在命令识别/执行前作用于以 / 开头的输入。
+        if text.hasPrefix("/"), let session = currentSession {
+            let rules = resolvedRegexRules(for: session)
+            let identity = RegexIdentity(charName: currentCharacter?.name ?? currentGroup?.name ?? "角色", userName: personaName)
+            text = RegexTextEngine.apply(text, rules: rules, placement: 3, depth: 0, isMarkdown: false, identity: identity)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         if StScriptEngine.isStScriptInput(text, extraCommands: pluginManager.registeredSlashCommands()) {
             draftText = ""
             executeStScript(text)
@@ -1756,6 +1772,7 @@ final class Store: ObservableObject {
         clearCompletionPulse()
         statusBanner = nil
         pluginManager.emit("generation_started", payload: ["model": model, "chatId": sessionKey])
+        STScriptAutoRunner.shared.run(event: "generation_started", store: self)
         var activePrompt = prompt
         promptSummary = makePromptSummary(prompt: activePrompt, model: model, level: level, reasoningMode: reasoningMode, streaming: streaming)
 
@@ -1862,7 +1879,14 @@ final class Store: ObservableObject {
     private func finishGeneration(sessionKey: String, target: GenerationTarget, text: String, stopped: Bool, reasoning: String = "") {
         recordGenerationPerf(text: text)
         let speaker = pendingSpeakerName ?? ""
-        let reasoningText = reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+        // P1-08：placement 6（思考/推理）正则在存储思考正文前应用。
+        var reasoningText = reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !reasoningText.isEmpty, let session = sessions.first(where: { $0.key == sessionKey }) {
+            let rules = resolvedRegexRules(for: session)
+            let identity = RegexIdentity(charName: currentCharacter?.name ?? currentGroup?.name ?? "角色", userName: personaName)
+            reasoningText = RegexTextEngine.apply(reasoningText, rules: rules, placement: 6, depth: 0, isMarkdown: false, identity: identity)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         defer {
             pendingSpeakerName = nil
             isGenerating = false
@@ -1872,6 +1896,7 @@ final class Store: ObservableObject {
             streamBuffer = ""
             streamReasoningBuffer = ""
             pluginManager.emit("generation_stopped", payload: ["chatId": sessionKey, "stopped": stopped])
+            STScriptAutoRunner.shared.run(event: stopped ? "generation_stopped" : "generation_ended", store: self)
         }
         let rawTrimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let withoutNoise = UpstreamNoiseFilter.strip(rawTrimmed)
@@ -2196,6 +2221,7 @@ final class Store: ObservableObject {
         if !session.bookmarks.isEmpty { current["bookmarks"] = session.bookmarks.map { $0.toDict() } } else { current.removeValue(forKey: "bookmarks") }
         if session.isTemporary { current["isTemporary"] = true } else { current.removeValue(forKey: "isTemporary") }
         if session.autoCaptionImages { current["autoCaptionImages"] = true } else { current.removeValue(forKey: "autoCaptionImages") }
+        if !session.authorNoteOverride.isEmpty { current["authorNoteOverride"] = session.authorNoteOverride } else { current.removeValue(forKey: "authorNoteOverride") }
         if !session.backgroundTasks.isEmpty { current["backgroundTasks"] = session.backgroundTasks.map { $0.toDict() } } else { current.removeValue(forKey: "backgroundTasks") }
         if !session.autoCheckResults.isEmpty { current["autoCheckResults"] = session.autoCheckResults.map { $0.toDict() } } else { current.removeValue(forKey: "autoCheckResults") }
         if !session.compactedThroughMessageId.isEmpty { current["compactedThroughMessageId"] = session.compactedThroughMessageId } else { current.removeValue(forKey: "compactedThroughMessageId") }
@@ -2719,7 +2745,8 @@ enum SelfTest {
         let built = PromptBuilder.build(card: fixtureCard, preset: fixturePreset, userName: "龙飞", history: history, contextLength: 4096)
         check(built.matchedLoreTitles.contains("雨伞") && built.matchedLoreTitles.contains("常驻设定"), "关键词世界书与常驻词条触发正确（\(built.matchedLoreTitles.joined(separator: "、"))）")
         let sys = built.messages.first?.content ?? ""
-        check(sys.contains("龙飞") && sys.contains("阿雨") && sys.contains("保持克制") && !sys.contains("{{"), "宏 {{char}}/{{user}}、角色设定与作者注均已进入系统提示词")
+        let allPrompt = built.messages.map { $0.content }.joined(separator: "\n")
+        check(sys.contains("龙飞") && sys.contains("阿雨") && allPrompt.contains("保持克制") && !allPrompt.contains("{{"), "宏 {{char}}/{{user}}、角色设定与作者注均已进入提示词（作者注按 ST 深度 4 注入）")
         let noHit = PromptBuilder.triggeredLore(card: fixtureCard, preset: nil, history: [ChatMessage(id: "m2", role: "user", content: "今天晴天", createdAt: FormattingHelpers.nowISO())])
         check(noHit.isEmpty, "未命中关键词时不注入非世界书词条")
         check(ChatEngine.parseOpenAILine("data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}") == .delta("你好"), "OpenAI SSE delta 解析")

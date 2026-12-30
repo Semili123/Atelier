@@ -357,6 +357,10 @@ extension Store {
     }
 
     func emitSTEvent(_ event: String, text: String? = nil, speakerName: String? = nil, extra: [String: Any] = [:]) {
+        // P1-10：酒馆助手脚本与 ST 扩展一起响应会话/消息生命周期事件（chat_changed / message_received 在调用点单独触发，这里避免重复）。
+        if event != "chat_id_changed" && event != "chat_changed" && event != "message_received" {
+            STScriptAutoRunner.shared.run(event: event, store: self)
+        }
         let stExts = extensions.filter { $0.enabled && $0.isSillyTavern && !$0.entryJS.isEmpty }
         guard !stExts.isEmpty else { return }
         let payload = stEventBasePayload(text: text, speakerName: speakerName, extra: extra)

@@ -504,12 +504,12 @@ enum STHelperScriptJSRunner {
             MainActor.assumeIsolated { store.handleSTHostOp(op, argsJSON: args) }
         }
         ctx.setObject(unsafeBitCast(hostBlock, to: AnyObject.self), forKeyedSubscript: "__stNativeHost" as NSString)
-        _ = ctx.evaluateScript(STExtensionJSRuntime.bootstrap)
+        _ = ctx.atelierEvaluate(STExtensionJSRuntime.bootstrap)
         if let evData = try? JSONSerialization.data(withJSONObject: STExtensionJSRuntime.eventTypes),
            let evJSON = String(data: evData, encoding: .utf8) {
-            _ = ctx.evaluateScript("__stSetEvents(\(Self.jsLiteral(evJSON)));")
+            _ = ctx.atelierEvaluate("__stSetEvents(\(Self.jsLiteral(evJSON)));")
         }
-        _ = ctx.evaluateScript("""
+        _ = ctx.atelierEvaluate("""
         globalThis.__atelierHelperLogs = [];
         globalThis.console = (function(){
           function mk(level){ return function(){ try { globalThis.__atelierHelperLogs.push(level + ': ' + Array.prototype.slice.call(arguments).map(function(x){ return typeof x === 'string' ? x : (function(){ try { return JSON.stringify(x); } catch(e) { return String(x); } })(); }).join(' ')); } catch(e) {} }; }
@@ -518,9 +518,9 @@ enum STHelperScriptJSRunner {
         """)
         let transformed = STExtensionJSRuntime.preprocess(source: script.content)
         let wrapped = "globalThis.__atelierScriptDone = false;\ntry {\n" + transformed + "\n;globalThis.__atelierScriptDone = true; } catch (__atelierScriptErr) { globalThis.__atelierScriptError = String(__atelierScriptErr && __atelierScriptErr.message ? (__atelierScriptErr.name ? __atelierScriptErr.name + ': ' : '') + __atelierScriptErr.message : __atelierScriptErr); globalThis.__atelierScriptDone = true; }"
-        _ = ctx.evaluateScript(wrapped)
-        var evalErr = (ctx.evaluateScript("globalThis.__atelierScriptError || ''")?.toString() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let done = ctx.evaluateScript("globalThis.__atelierScriptDone === true")?.toBool() ?? false
+        _ = ctx.atelierEvaluate(wrapped)
+        var evalErr = (ctx.atelierEvaluate("globalThis.__atelierScriptError || ''")?.toString() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let done = ctx.atelierEvaluate("globalThis.__atelierScriptDone === true")?.toBool() ?? false
         var err: String
         if !evalErr.isEmpty {
             err = evalErr
@@ -537,11 +537,11 @@ enum STHelperScriptJSRunner {
                let ps = String(data: pd, encoding: .utf8) { payloadJSON = ps }
             let evLit = Self.jsLiteral(event)
             let pLit = Self.jsLiteral(payloadJSON)
-            _ = ctx.evaluateScript("try { __stDispatch(\(evLit), \(pLit)); } catch (__evtErr) { globalThis.__atelierScriptError = String(__evtErr && __evtErr.message ? __evtErr.message : __evtErr); }")
-            evalErr = (ctx.evaluateScript("globalThis.__atelierScriptError || ''")?.toString() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            _ = ctx.atelierEvaluate("try { __stDispatch(\(evLit), \(pLit)); } catch (__evtErr) { globalThis.__atelierScriptError = String(__evtErr && __evtErr.message ? __evtErr.message : __evtErr); }")
+            evalErr = (ctx.atelierEvaluate("globalThis.__atelierScriptError || ''")?.toString() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if !evalErr.isEmpty { err = "\(event) 事件处理出错：\(evalErr)" }
         }
-        let logsRaw = (ctx.evaluateScript("JSON.stringify(globalThis.__atelierHelperLogs || [])")?.toString() ?? "[]")
+        let logsRaw = (ctx.atelierEvaluate("JSON.stringify(globalThis.__atelierHelperLogs || [])")?.toString() ?? "[]")
         var logs: [String] = []
         if let d = logsRaw.data(using: .utf8), let arr = try? JSONSerialization.jsonObject(with: d) as? [String] { logs = arr }
         return (err.isEmpty, logs, err)
@@ -555,7 +555,12 @@ final class STScriptAutoRunner: ObservableObject {
     static let enabledKey = "atelier.stScriptAutoRun"
     @Published var logs: [String] = []
 
-    var isEnabled: Bool { UserDefaults.standard.bool(forKey: Self.enabledKey) }
+    /// P1-10：默认开启（与酒馆助手预期一致）；用户仍可在设置中关闭。
+    var isEnabled: Bool {
+        let d = UserDefaults.standard
+        if d.object(forKey: Self.enabledKey) == nil { return true }
+        return d.bool(forKey: Self.enabledKey)
+    }
 
     func append(_ line: String) {
         logs.append(line)
@@ -586,7 +591,7 @@ final class STScriptAutoRunner: ObservableObject {
 struct STCompatCards: View {
     @EnvironmentObject var store: Store
     @AppStorage("atelier.stScriptSandboxEnabled") private var sandboxEnabled = false
-    @AppStorage(STScriptAutoRunner.enabledKey) private var autoRunEnabled = false
+    @AppStorage(STScriptAutoRunner.enabledKey) private var autoRunEnabled = true
     @StateObject private var sandbox = STScriptSandboxModel()
     @ObservedObject private var autoRunner = STScriptAutoRunner.shared
     @State private var scripts: [STHelperScript] = []

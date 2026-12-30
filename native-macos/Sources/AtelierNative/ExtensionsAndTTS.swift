@@ -51,7 +51,7 @@ enum ExtensionRuntime {
         guard let js = JSContext() else { return ExtensionHookResult(text: text, error: "JavaScriptCore 初始化失败") }
         var evalError: JSValue?
         js.exceptionHandler = { _, value in evalError = value }
-        let result = js.evaluateScript(bootstrap)
+        let result = js.atelierEvaluate(bootstrap)
         if let evalError { return ExtensionHookResult(text: text, error: evalError.toString() ?? "扩展脚本异常") }
         guard let jsonString = result?.toString(),
               let data = jsonString.data(using: .utf8),

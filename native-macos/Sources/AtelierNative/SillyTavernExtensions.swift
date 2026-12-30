@@ -256,7 +256,7 @@ final class STExtensionInstance {
 
     func listenerStats() -> (total: Int, events: [String: Int])? {
         guard loaded, let js = context,
-              let raw = js.evaluateScript("globalThis.__stListenerStats ? globalThis.__stListenerStats() : null;")?.toString(),
+              let raw = js.atelierEvaluate("globalThis.__stListenerStats ? globalThis.__stListenerStats() : null;")?.toString(),
               let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         var events: [String: Int] = [:]
@@ -272,12 +272,12 @@ final class STExtensionInstance {
         js.exceptionHandler = { _, value in
             exceptionText = value?.toString() ?? "JavaScript 异常"
         }
-        _ = js.evaluateScript(STExtensionJSRuntime.bootstrap)
+        _ = js.atelierEvaluate(STExtensionJSRuntime.bootstrap)
         if let err = exceptionText { loadError = "兼容层初始化失败：\(err)"; return nil }
         if let eventsData = try? JSONSerialization.data(withJSONObject: STExtensionJSRuntime.eventTypes),
            let eventsJSON = String(data: eventsData, encoding: .utf8) {
             let eventsLiteral = jsLiteral(eventsJSON)
-            _ = js.evaluateScript("__stSetEvents(\(eventsLiteral));")
+            _ = js.atelierEvaluate("__stSetEvents(\(eventsLiteral));")
         }
         // 宿主桥：JS 端 `__atelierHost(op, argsJSON)` 同步调用 Swift，用于 TavernHelper / 变量 / 消息 / 世界书 / 斜杠 / 正则。
         let hostBlock: @convention(block) (String, String) -> String = { op, args in
@@ -298,13 +298,13 @@ final class STExtensionInstance {
         let transformed = STExtensionJSRuntime.preprocess(source: raw)
         var exceptionText: String?
         js.exceptionHandler = { _, value in exceptionText = value?.toString() ?? "JavaScript 异常" }
-        _ = js.evaluateScript(transformed)
+        _ = js.atelierEvaluate(transformed)
         if let err = exceptionText {
             loadError = "脚本加载失败：\(err)"
             return
         }
         if let activate = hooks["activate"], !activate.isEmpty {
-            if let result = js.evaluateScript("__stRunHook(\(jsLiteral(activate)))"),
+            if let result = js.atelierEvaluate("__stRunHook(\(jsLiteral(activate)))"),
                let json = result.toString(),
                let data = json.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -341,7 +341,7 @@ final class STExtensionInstance {
         var exceptionText: String?
         js.exceptionHandler = { _, value in exceptionText = value?.toString() ?? "JavaScript 异常" }
         let pLit = payloadLiteral(payload)
-        guard let result = js.evaluateScript("__stDispatch(\(jsLiteral(event)), \(pLit))"),
+        guard let result = js.atelierEvaluate("__stDispatch(\(jsLiteral(event)), \(pLit))"),
               let json = result.toString(),
               let data = json.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -639,6 +639,13 @@ enum STExtensionJSRuntime {
       const extensionSettings = {};
       const settings = { power_user: {}, world_info: {}, extension_settings: extensionSettings, user_avatar: 'user' };
       const noop = function() {};
+      // P1-11：不支持的兼容 API 不再静默 noop，而是记录明确诊断，方便 UI/日志定位扩展失效原因。
+      const unsupported = function(name, fallback) {
+        return function() {
+          capture('unsupported', [name]);
+          return fallback;
+        };
+      };
       const capture = function(kind, args) {
         try {
           const text = Array.prototype.slice.call(args || []).map(function(x) {
@@ -701,8 +708,9 @@ enum STExtensionJSRuntime {
         powerUserSettings: settings.power_user, world_info: {}, worldInfo: {},
         max_context: 4096, maxContext: 4096, main_api: 'openai', online_status: 'no_connection',
         menu_type: 'chat', isGenerating: false, streamingProcessor: null,
-        saveSettingsDebounced: noop, saveSettings: noop, saveMetadata: noop, saveMetadataDebounced: noop,
-        saveChatDebounced: noop, saveChatConditional: function() { return Promise.resolve(); },
+        saveSettingsDebounced: unsupported('saveSettingsDebounced'), saveSettings: unsupported('saveSettings'),
+        saveMetadata: unsupported('saveMetadata'), saveMetadataDebounced: unsupported('saveMetadataDebounced'),
+        saveChatDebounced: unsupported('saveChatDebounced'), saveChatConditional: function() { capture('unsupported', ['saveChatConditional']); return Promise.resolve(); },
         substituteParams: function(s) {
           return String(s == null ? '' : s)
             .replace(/\{\{char\}\}/gi, contextObj.name2)
@@ -720,17 +728,30 @@ enum STExtensionJSRuntime {
         getRequestHeaders: function() { return { 'Content-Type': 'application/json' }; },
         callPopup: function() { return Promise.resolve(1); },
         callGenericPopup: function() { return Promise.resolve(1); },
-        registerSlashCommand: noop, unregisterSlashCommand: noop,
-        generateQuietPrompt: function() { return Promise.resolve(''); },
-        generateRaw: function() { return Promise.resolve(''); },
-        sendSystemMessage: noop, sendMessageAsUser: noop,
-        reloadCurrentChat: noop, sendChatInput: noop,
+        registerSlashCommand: unsupported('registerSlashCommand'), unregisterSlashCommand: unsupported('unregisterSlashCommand'),
+        generateQuietPrompt: unsupported('generateQuietPrompt', Promise.resolve('')),
+        generateRaw: unsupported('generateRaw', Promise.resolve('')),
+        sendSystemMessage: unsupported('sendSystemMessage'), sendMessageAsUser: unsupported('sendMessageAsUser'),
+        reloadCurrentChat: unsupported('reloadCurrentChat'), sendChatInput: unsupported('sendChatInput'),
         getCharacters: function() { return contextObj.characters; },
         getCurrentChatId: function() { return contextObj.chatId; },
-        getCharacterCardFields: function() { return { description: '', personality: '', scenario: '' }; },
-        updateMessageBlock: noop, addOneMessage: noop, printMessages: noop,
-        saveReply: noop, deleteLastMessage: noop, clearChat: noop,
-        showSwipeButtons: noop, hideSwipeButtons: noop
+        getCharacterCardFields: function() {
+          const list = contextObj.characters || [];
+          const idx = Number(contextObj.characterId) || 0;
+          const c = list[idx] || list[0] || {};
+          return {
+            description: String(c.description || c.data?.description || ''),
+            personality: String(c.personality || c.data?.personality || ''),
+            scenario: String(c.scenario || c.data?.scenario || ''),
+            first_mes: String(c.first_mes || c.firstMessage || c.data?.first_mes || ''),
+            mes_example: String(c.mes_example || c.exampleDialogues || c.data?.mes_example || ''),
+            system_prompt: String(c.system_prompt || c.systemPrompt || ''),
+            creator_notes: String(c.creator_notes || c.creatorNotes || '')
+          };
+        },
+        updateMessageBlock: unsupported('updateMessageBlock'), addOneMessage: unsupported('addOneMessage'), printMessages: unsupported('printMessages'),
+        saveReply: unsupported('saveReply'), deleteLastMessage: unsupported('deleteLastMessage'), clearChat: unsupported('clearChat'),
+        showSwipeButtons: unsupported('showSwipeButtons'), hideSwipeButtons: unsupported('hideSwipeButtons')
       };
       function getContext() { return contextObj; }
       const SillyTavern = { getContext: getContext, getContextSafe: getContext };
@@ -783,10 +804,10 @@ enum STExtensionJSRuntime {
       global.extension_settings = extensionSettings;
       global.extensionSettings = extensionSettings;
       global.settings = settings;
-      global.saveSettingsDebounced = noop;
-      global.saveMetadata = noop;
-      global.saveMetadataDebounced = noop;
-      global.saveChatDebounced = noop;
+      global.saveSettingsDebounced = contextObj.saveSettingsDebounced;
+      global.saveMetadata = contextObj.saveMetadata;
+      global.saveMetadataDebounced = contextObj.saveMetadataDebounced;
+      global.saveChatDebounced = contextObj.saveChatDebounced;
       global.saveChatConditional = contextObj.saveChatConditional;
       global.substituteParams = contextObj.substituteParams;
       global.substituteParamsExtended = contextObj.substituteParamsExtended;

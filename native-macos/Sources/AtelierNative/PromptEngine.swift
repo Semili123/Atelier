@@ -1,120 +1,5 @@
 import Foundation
 
-/// 近似 BPE Token 计数（纯 Swift、零依赖）：
-/// - CJK / 假名 / 韩文按 1 字 ≈ 1 token；
-/// - ASCII 按词/子词块估算（常见词 1 token、长词按 6 字符切分、连续空白合并、标点与数字单独计费），贴近 cl100k/o200k 等 BPE 词表分布；
-/// - 支持按模型族做校准系数（OpenAI / DeepSeek / Gemini ≈1.0，Claude ≈1.08，Llama/Qwen 本地 ≈1.12）。
-/// 对短文本保持与旧版一致的输出（"你好世界"=4，"hello world"=3），保证预算与既有自检兼容。
-enum TokenEstimator {
-    struct Profile: Equatable {
-        let family: String
-        let factor: Double
-        let cjkFactor: Double
-    }
-
-    static func profile(for model: String?) -> Profile {
-        let m = (model ?? "").lowercased()
-        if m.contains("claude") || m.contains("anthropic") { return Profile(family: "claude", factor: 1.08, cjkFactor: 1.05) }
-        if m.contains("llama") || m.contains("qwen") || m.contains("mistral") || m.contains("local") { return Profile(family: "local", factor: 1.12, cjkFactor: 1.12) }
-        if m.contains("gemini") || m.contains("google") { return Profile(family: "gemini", factor: 0.98, cjkFactor: 0.95) }
-        if m.contains("deepseek") { return Profile(family: "deepseek", factor: 1.0, cjkFactor: 1.0) }
-        if m.contains("gpt") || m.contains("o1") || m.contains("o3") || m.contains("o4") || m.contains("openai") { return Profile(family: "openai", factor: 1.0, cjkFactor: 1.0) }
-        return Profile(family: "generic", factor: 1.0, cjkFactor: 1.0)
-    }
-
-    /// 文本基础 token 数（不套模型系数）。
-    static func baseCount(_ text: String) -> Int {
-        guard !text.isEmpty else { return 0 }
-        var cjk = 0
-        var other = 0
-        var words: [String] = []
-        var punct = 0
-        var digits = 0
-        var whitespaceRuns = 0
-        var currentWord = ""
-        var inWhitespace = false
-        func flushWord() {
-            if !currentWord.isEmpty {
-                let len = currentWord.count
-                words.append(currentWord)
-                _ = len
-                currentWord = ""
-            }
-        }
-        for scalar in text.unicodeScalars {
-            let v = scalar.value
-            let isCJK = (v >= 0x4E00 && v <= 0x9FFF) || (v >= 0x3040 && v <= 0x30FF) || (v >= 0xAC00 && v <= 0xD7AF) || (v >= 0x3400 && v <= 0x4DBF)
-            if isCJK {
-                flushWord(); inWhitespace = false; cjk += 1
-            } else if scalar.isASCII {
-                let ch = Character(scalar)
-                if ch.isLetter {
-                    inWhitespace = false
-                    currentWord.append(ch)
-                } else if ch.isNumber {
-                    flushWord(); inWhitespace = false; digits += 1
-                } else if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" {
-                    flushWord()
-                    if !inWhitespace { whitespaceRuns += 1; inWhitespace = true }
-                } else {
-                    flushWord(); inWhitespace = false; punct += 1
-                }
-            } else {
-                flushWord(); inWhitespace = false; other += 1
-            }
-        }
-        flushWord()
-        var count = cjk + other / 2
-        for w in words {
-            // 常见短词 1 token；较长词按 6 字符一个子词切分（模拟 BPE 词根/子词合并）
-            count += max(1, (w.count + 5) / 6)
-        }
-        count += (digits + 1) / 2
-        count += punct
-        count += max(0, (whitespaceRuns + 1) / 2)
-        return max(1, count)
-    }
-
-    /// 近似 Token 估算（兼容旧签名）。
-    static func estimate(_ text: String) -> Int {
-        baseCount(text)
-    }
-
-    /// 带模型校准的精确估算（B1）：返回面向具体模型族的 token 预算值。
-    static func estimate(_ text: String, model: String?) -> Int {
-        guard !text.isEmpty else { return 0 }
-        guard let model, !model.isEmpty else { return baseCount(text) }
-        let p = profile(for: model)
-        if p.factor == 1.0 && p.cjkFactor == 1.0 { return baseCount(text) }
-        // 仅对 CJK 部分用 cjkFactor，其余用 factor，四舍五入至少 1
-        var cjk = 0
-        var rest = 0
-        for scalar in text.unicodeScalars {
-            let v = scalar.value
-            if (v >= 0x4E00 && v <= 0x9FFF) || (v >= 0x3040 && v <= 0x30FF) || (v >= 0xAC00 && v <= 0xD7AF) || (v >= 0x3400 && v <= 0x4DBF) { cjk += 1 } else { rest += 1 }
-        }
-        let base = Double(baseCount(text))
-        if base <= 0 { return 1 }
-        let cjkShare = min(1.0, Double(cjk) / max(1.0, Double(cjk + rest)))
-        let adjusted = base * ((1.0 - cjkShare) * p.factor + cjkShare * p.cjkFactor * p.factor)
-        return max(1, Int(adjusted.rounded()))
-    }
-
-    static func estimate(_ messages: [ChatTurnMessage]) -> Int {
-        messages.reduce(0) { $0 + 4 + estimate($1.content) }
-    }
-
-    static func estimate(_ messages: [ChatTurnMessage], model: String?) -> Int {
-        messages.reduce(0) { $0 + 4 + estimate($1.content, model: model) }
-    }
-
-    /// 预算诊断：同时给基础值、模型校准值与模型族，便于在提示词诊断中展示。
-    static func breakdown(_ text: String, model: String?) -> (base: Int, calibrated: Int, family: String) {
-        let p = profile(for: model)
-        return (baseCount(text), estimate(text, model: model), p.family)
-    }
-}
-
 struct MacroContext {
     var charName: String = "角色"
     var userName: String = "玩家"
@@ -781,6 +666,8 @@ enum PromptEngine {
         let ragDocuments: [RagDocument]
         let sessionMacroVariables: [String: String]
         let globalMacroVariables: [String: String]
+        /// P1-07：会话级作者注覆盖（非空时优先于预设作者注）。
+        var sessionAuthorNote: String = ""
         let extensions: [ExtensionInfo]
         let textRules: [TextRule]
         let model: String
@@ -1026,10 +913,12 @@ enum PromptEngine {
         addSection("rag", "RAG 文档召回", ragBlock, detail: ragDocs.map { $0.title }.joined(separator: "、"))
 
         // 8) 作者注 / 扩展提示词 / 本轮指令
-        let authorRaw = (preset?.authorNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        // P1-07：会话级作者注优先于预设；作者注默认按 ST @D 语义注入到历史深度 4（system 角色），而非顶部系统提示。
+        let sessionAuthorRaw = input.sessionAuthorNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let authorRaw = sessionAuthorRaw.isEmpty ? (preset?.authorNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : sessionAuthorRaw
         let authorText = authorRaw.isEmpty ? "" : expand(authorRaw)
         let authorBlock = authorText.isEmpty ? "" : "[作者注]\n" + authorText
-        addSection("author", "作者注", authorBlock)
+        addSection("author", "作者注", authorBlock, detail: authorText.isEmpty ? "" : "深度 4 · system")
 
         // P2-10：扩展提示词与注入段共享同一 token 预算（totalBudget 的 3%，120..2000），按顺序先到先得。
         var extBudget = max(120, min(2000, totalBudget / 100 * 3))
@@ -1137,7 +1026,7 @@ enum PromptEngine {
             if !memoryBlock.isEmpty { systemParts.append(memoryBlock) }
             if !ragBlock.isEmpty { systemParts.append(ragBlock) }
             if !recallBlock.isEmpty { systemParts.append(recallBlock) }
-            if !authorBlock.isEmpty { systemParts.append(authorBlock) }
+            if !authorBlock.isEmpty { depthBlocks.append(InjectionBlock(content: authorBlock, depth: 4, role: "system", name: "作者注")) }
             if !extText.isEmpty { systemParts.append(extText) }
             if !extraSystemBlock.isEmpty { systemParts.append(extraSystemBlock) }
             if !mvuBlock.isEmpty { systemParts.append(mvuBlock) }
@@ -1205,7 +1094,8 @@ enum PromptEngine {
                     case "dialogueexamples", "dialogue_examples":
                         sawExamples = true; pushText(exampleExpanded.isEmpty ? "" : "[示例对话]\n" + exampleExpanded)
                     case "authornote", "author_note", "authornotetop", "author_note_top", "authornotebottom", "author_note_bottom":
-                        sawAuthor = true; pushText(authorBlock)
+                        // P1-07：作者注统一走 depthBlocks 深度注入（默认深度 4，system 角色），这里不重复进顶部系统提示。
+                        sawAuthor = true
                     case "jailbreak":
                         break
                     default:

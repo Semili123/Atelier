@@ -1,4 +1,5 @@
 import XCTest
+import JavaScriptCore
 @testable import AtelierNative
 
 final class SmokeTests: XCTestCase {
@@ -18,6 +19,29 @@ final class SmokeTests: XCTestCase {
         let data = try! JSONEncoder().encode(msg)
         let back = try! JSONDecoder().decode(ChatTurnMessage.self, from: data)
         XCTAssertEqual(back, msg)
+    }
+
+    func testModelContextWindowHeuristic() {
+        XCTAssertEqual(ConnectionProfileEngine.recommendedContextWindow(for: "gemini-2.5-pro"), 1_048_576)
+        XCTAssertEqual(ConnectionProfileEngine.recommendedContextWindow(for: "claude-sonnet-4"), 200_000)
+        XCTAssertEqual(ConnectionProfileEngine.recommendedContextWindow(for: "deepseek-chat"), 64_000)
+        XCTAssertEqual(ConnectionProfileEngine.recommendedContextWindow(for: "unknown-local-model"), 8_192)
+    }
+
+    func testVersionCompare() {
+        XCTAssertEqual(UpdateChecker.compare("0.9.0", "0.8.54"), 1)
+        XCTAssertEqual(UpdateChecker.compare("0.8.54", "0.8.54"), 0)
+        XCTAssertEqual(UpdateChecker.compare("0.8.9", "0.8.10"), -1)
+    }
+
+    func testJSExecutionTimeoutStopsInfiniteLoop() throws {
+        guard JSExecutionTimeout.isAvailable else { throw XCTSkip("当前系统未导出 JavaScriptCore 执行时限符号") }
+        let ctx = JSContext()!
+        let start = Date()
+        _ = ctx.atelierEvaluate("while(true){}", timeout: 0.15)
+        let err = ctx.exception?.toString() ?? ""
+        XCTAssertTrue(err.contains("terminated") || err.contains("terminate"), "exception=\(err)")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2.0)
     }
 
     func testRegexStickyAnchorsAtStart() {

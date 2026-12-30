@@ -30,8 +30,8 @@ enum PromptTemplateEngine {
         context.exceptionHandler = { _, value in
             exceptionText = value?.toString() ?? "JavaScript 异常"
         }
-        _ = context.evaluateScript("var console = { log: function(){}, info: function(){}, warn: function(){}, error: function(){}, debug: function(){} };")
-        guard context.evaluateScript("var __atelierTpl = " + fnSource) != nil, exceptionText == nil else { return nil }
+        _ = context.atelierEvaluate("var console = { log: function(){}, info: function(){}, warn: function(){}, error: function(){}, debug: function(){} };")
+        guard context.atelierEvaluate("var __atelierTpl = " + fnSource) != nil, exceptionText == nil else { return nil }
         var ctx: [String: Any] = [:]
         for (k, v) in statData where ctx[k] == nil { ctx[k] = v }
         for (k, v) in variables where ctx[k] == nil { ctx[k] = v }
@@ -43,7 +43,7 @@ enum PromptTemplateEngine {
         ctx["userName"] = userName
         guard let data = try? JSONSerialization.data(withJSONObject: sanitizeJSON(ctx), options: []),
               let json = String(data: data, encoding: .utf8) else { return nil }
-        guard let value = context.evaluateScript("__atelierTpl(\(json))") else { return nil }
+        guard let value = context.atelierEvaluate("__atelierTpl(\(json))") else { return nil }
         if let err = exceptionText, !err.isEmpty { return nil }
         guard !value.isUndefined, !value.isNull else { return nil }
         return value.toString()

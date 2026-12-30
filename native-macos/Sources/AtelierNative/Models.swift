@@ -221,6 +221,8 @@ struct ChatMessage: Identifiable, Hashable {
     var translation: String = ""
     /// P1-01：模型思考正文（reasoning_content / thinking_delta / thought part），与正文分开存储与展示。
     var reasoningContent: String = ""
+    /// P2-14：原始分片里未识别的字段（JSON 对象字符串），编辑/分支写回时透传，避免丢失 ST 元数据。
+    var rawExtraJSON: String = ""
 
     init(
         id: String,
@@ -235,7 +237,8 @@ struct ChatMessage: Identifiable, Hashable {
         alternativeIndex: Int = 0,
         speakerName: String = "",
         translation: String = "",
-        reasoningContent: String = ""
+        reasoningContent: String = "",
+        rawExtraJSON: String = ""
     ) {
         self.id = id
         self.role = role
@@ -250,6 +253,7 @@ struct ChatMessage: Identifiable, Hashable {
         self.speakerName = speakerName
         self.translation = translation
         self.reasoningContent = reasoningContent
+        self.rawExtraJSON = rawExtraJSON
     }
 
     var versionCount: Int { max(alternatives.count, 1) }
@@ -338,6 +342,8 @@ struct SessionItem: Identifiable, Hashable {
     var isTemporary: Bool = false
     /// B7 图片描述扩展
     var autoCaptionImages: Bool = false
+    /// P1-07：本局作者注覆盖（空串表示沿用预设作者注）。
+    var authorNoteOverride: String = ""
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)

@@ -172,6 +172,7 @@ struct ModelSettingsPane: View {
     @State private var pendingDelete: ProviderConfig? = nil
     @State private var didLoadInitial: Bool = false
     @State private var hoveredModel: String? = nil
+    @State private var newProfileName: String = ""
 
     var body: some View {
         HStack(spacing: 0) {
@@ -366,6 +367,7 @@ struct ModelSettingsPane: View {
                     if let warning = store.secretStorageNotice, !warning.isEmpty {
                         SettingsNotice(text: warning)
                     }
+                    profilesCard
                     connectionCard
                     modelsCard
                 }
@@ -423,6 +425,51 @@ struct ModelSettingsPane: View {
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 13)
+    }
+
+    private var profilesCard: some View {
+        SettingsCard("连接配置档案", subtitle: "保存「通道 + 模型 + 提示词预设 + 思考等级 + 流式」组合并一键切换；开启自动上下文窗口后，切换模型会按模型能力自动匹配上下文长度。", icon: "square.stack.3d.up") {
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle("按模型自动匹配上下文窗口（当前 \(store.contextLength) tokens）", isOn: Binding(
+                    get: { store.autoContextLength },
+                    set: { v in
+                        store.autoContextLength = v
+                        store.saveSettingsPatch(["autoContextLength": v])
+                        if v { store.autoApplyContextWindow(for: store.currentModelForSession, force: true) }
+                    }
+                )).font(.caption).toggleStyle(.checkbox)
+                HStack(spacing: 8) {
+                    TextField("新配置名称（可留空）", text: $newProfileName)
+                        .textFieldStyle(.roundedBorder).font(.caption).frame(maxWidth: 240)
+                    Button("保存当前配置") {
+                        store.saveConnectionProfile(name: newProfileName)
+                        newProfileName = ""
+                    }.lmButton(.primary, size: .small)
+                }
+                if store.connectionProfiles.isEmpty {
+                    Text("还没有保存的连接配置。").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ForEach(store.connectionProfiles) { p in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(p.name).font(.system(size: 12.5, weight: .medium))
+                                Text([p.model.isEmpty ? "默认模型" : p.model, p.thinkingLevel, p.streamEnabled ? "流式" : "非流式"].joined(separator: " · "))
+                                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                            if store.activeConnectionProfileId == p.id {
+                                SettingsTag(text: "当前", color: Brand.accent)
+                            }
+                            Button("切换") { _ = store.applyConnectionProfile(p.id) }
+                                .lmButton(.secondary, size: .small)
+                                .disabled(store.isGenerating)
+                            Button(role: .destructive) { store.deleteConnectionProfile(p.id) } label: { Image(systemName: "trash") }
+                                .buttonStyle(.borderless)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private var connectionCard: some View {
@@ -1074,6 +1121,8 @@ private func importBackupFromPanel(_ store: Store) {
 struct DataSettingsPane: View {
     @EnvironmentObject var store: Store
     @State private var notice: String? = nil
+    @StateObject private var updater = UpdateChecker.shared
+    @State private var updateRepo: String = UpdateChecker.shared.repository
 
     var body: some View {
         let visibleCount = store.providers.reduce(0) { $0 + $1.visibleModels.count }
@@ -1083,6 +1132,28 @@ struct DataSettingsPane: View {
             + store.worldBooks.reduce(0) { $0 + $1.entries.count }
         SettingsPageScaffold("数据与备份", subtitle: "本地优先：数据保存在本机数据目录，提供分片重载、备份恢复与一键打开。") {
             if let notice { SettingsNotice(text: notice) }
+
+            SettingsCard("版本更新", subtitle: "开源版不内置远端地址，也不自动安装更新；填写 GitHub 仓库（如 owner/repo）后通过 GitHub Releases 检查最新版本，并前往发布页手动下载。当前版本 v\(updater.currentVersion)。", icon: "arrow.triangle.2.circlepath") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        TextField("GitHub 仓库 owner/repo", text: $updateRepo)
+                            .textFieldStyle(.roundedBorder).font(.caption).frame(maxWidth: 260)
+                        Button("检查更新") {
+                            updater.repository = updateRepo
+                            updater.check()
+                        }
+                        .lmButton(.primary, size: .small)
+                        .disabled(updater.checking)
+                        if let url = updater.latestURL {
+                            Button("打开发布页") { NSWorkspace.shared.open(url) }
+                                .lmButton(.secondary, size: .small)
+                        }
+                    }
+                    if !updater.statusText.isEmpty {
+                        Text(updater.statusText).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
 
             HStack(alignment: .top, spacing: 14) {
                 SettingsCard("本地数据", subtitle: "分片 JSON + media 原图；写入采用原子替换并保留未知字段。", icon: "folder.fill") {

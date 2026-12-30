@@ -36,6 +36,7 @@ extension Store {
             ragDocuments: ragEnabled ? ragDocuments : [],
             sessionMacroVariables: session?.macroVariables ?? [:],
             globalMacroVariables: globalMacroVariables,
+            sessionAuthorNote: session?.authorNoteOverride ?? "",
             extensions: extensions,
             textRules: resolvedRegexRules(for: session),
             model: currentModelForSession,

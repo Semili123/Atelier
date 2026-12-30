@@ -302,23 +302,23 @@ final class PluginInstance {
 
         let boot = PluginJSRuntime.bootstrap.replacingOccurrences(of: "__PLUGIN_ID__", with: manifest.id)
             .replacingOccurrences(of: "__PLUGIN_VERSION__", with: manifest.version)
-        ctx.evaluateScript(boot)
+        ctx.atelierEvaluate(boot)
         if let storageData = try? JSONSerialization.data(withJSONObject: storage),
            let storageJSON = String(data: storageData, encoding: .utf8) {
-            ctx.evaluateScript("Atelier.__setStore(\(storageJSON));")
+            ctx.atelierEvaluate("Atelier.__setStore(\(storageJSON));")
         }
-        ctx.evaluateScript(source)
+        ctx.atelierEvaluate(source)
         if let ex = ctx.exception {
             logs.append("脚本异常：\(ex.toString() ?? "未知")")
             ctx.exception = nil
         }
-        ctx.evaluateScript("globalThis.__atelierExports = (typeof exports !== 'undefined' && exports) ? exports : {};")
+        ctx.atelierEvaluate("globalThis.__atelierExports = (typeof exports !== 'undefined' && exports) ? exports : {};")
     }
 
     func dispatch(event: String, payloadJSON: String) -> [String: Any] {
         let ev = PluginManager.jsLiteral(event)
         let pl = PluginManager.jsLiteral(payloadJSON)
-        guard let raw = js.evaluateScript("__atelierDispatch(\(ev), \(pl));")?.toString(),
+        guard let raw = js.atelierEvaluate("__atelierDispatch(\(ev), \(pl));")?.toString(),
               let data = raw.data(using: .utf8),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return ["ok": false, "error": "插件脚本返回了无法解析的结果"]
@@ -330,7 +330,7 @@ final class PluginInstance {
     func runAction(_ actionId: String, stateJSON: String) -> [String: Any] {
         let a = PluginManager.jsLiteral(actionId)
         let s = PluginManager.jsLiteral(stateJSON)
-        guard let raw = js.evaluateScript("__atelierRunAction(\(a), \(s));")?.toString(),
+        guard let raw = js.atelierEvaluate("__atelierRunAction(\(a), \(s));")?.toString(),
               let data = raw.data(using: .utf8),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return ["ok": false, "error": "插件动作返回了无法解析的结果"]
@@ -342,7 +342,7 @@ final class PluginInstance {
     func runCommand(_ name: String, args: String) -> [String: Any] {
         let n = PluginManager.jsLiteral(name)
         let a = PluginManager.jsLiteral(args)
-        guard let raw = js.evaluateScript("__atelierRunCommand(\(n), \(a));")?.toString(),
+        guard let raw = js.atelierEvaluate("__atelierRunCommand(\(n), \(a));")?.toString(),
               let data = raw.data(using: .utf8),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return ["ok": false, "error": "插件命令返回了无法解析的结果"]
@@ -352,7 +352,7 @@ final class PluginInstance {
     }
 
     func panelSpec() -> PluginPanelSpec? {
-        guard let raw = js.evaluateScript("JSON.stringify((globalThis.__atelierExports && globalThis.__atelierExports.panel) || null);")?.toString(),
+        guard let raw = js.atelierEvaluate("JSON.stringify((globalThis.__atelierExports && globalThis.__atelierExports.panel) || null);")?.toString(),
               raw != "null", let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) else { return nil }
         return PluginPanelSpec.parse(obj)

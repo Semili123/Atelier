@@ -146,6 +146,14 @@ enum ShardParsing {
                 negativePrompt: JSONField.string(metaDict["negativePrompt"]),
                 caption: JSONField.string(metaDict["caption"], default: "剧情配图")
             )
+            // P2-14：收集未识别的原始字段（swipe_info / extra / 扩展字段等），写回时原样透传。
+            let knownKeys: Set<String> = ["id","role","content","createdAt","images","imageMeta","excludeFromContext","alternatives","alternativeIndex","speakerName","translation","reasoningContent","rawExtraJSON"]
+            let extras = md.filter { !knownKeys.contains($0.key) }
+            let extraJSON: String = {
+                guard !extras.isEmpty, let data = try? JSONSerialization.data(withJSONObject: extras, options: [.sortedKeys]),
+                      let str = String(data: data, encoding: .utf8) else { return "" }
+                return str
+            }()
             out.append(ChatMessage(
                 id: JSONField.string(md["id"], default: UUID().uuidString),
                 role: JSONField.string(md["role"], default: "assistant"),
@@ -159,7 +167,8 @@ enum ShardParsing {
                 alternativeIndex: JSONField.int(md["alternativeIndex"], default: 0),
                 speakerName: JSONField.string(md["speakerName"]),
                 translation: JSONField.string(md["translation"]),
-                reasoningContent: JSONField.string(md["reasoningContent"])
+                reasoningContent: JSONField.string(md["reasoningContent"]),
+                rawExtraJSON: extraJSON
             ))
         }
         return out
@@ -167,6 +176,11 @@ enum ShardParsing {
 
     static func messageDict(_ msg: ChatMessage, old: [String: Any]?) -> [String: Any] {
         var d = old ?? ["id": msg.id, "role": msg.role, "createdAt": msg.createdAt]
+        // P2-14：先铺回原始未知字段，再由已知字段覆盖权威值。
+        if !msg.rawExtraJSON.isEmpty, let data = msg.rawExtraJSON.data(using: .utf8),
+           let extra = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for (k, v) in extra where d[k] == nil { d[k] = v }
+        }
         d["id"] = msg.id
         d["role"] = msg.role
         d["content"] = msg.content
