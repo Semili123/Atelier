@@ -725,15 +725,59 @@ enum STExtensionJSRuntime {
       }
       const chain = makeChain();
       const storageData = {};
-      function makeStorage() {
+      function makeStorage(persistent, prefix) {
+        const local = {};
+        function fullKey(k) { return String(prefix || '') + String(k); }
+        function read(k) {
+          const key = fullKey(k);
+          if (persistent) {
+            const r = stHost('storage.get', { key: key });
+            if (r && r.ok) return (typeof r.value === 'string') ? r.value : null;
+          }
+          return Object.prototype.hasOwnProperty.call(local, key) ? local[key] : null;
+        }
+        function write(k, v) {
+          const key = fullKey(k);
+          local[key] = String(v);
+          if (persistent) stHost('storage.set', { key: key, value: String(v) });
+        }
+        function erase(k) {
+          const key = fullKey(k);
+          delete local[key];
+          if (persistent) stHost('storage.remove', { key: key });
+        }
         return {
-          getItem: function(k) { return Object.prototype.hasOwnProperty.call(storageData, k) ? storageData[k] : null; },
-          setItem: function(k, v) { storageData[String(k)] = String(v); },
-          removeItem: function(k) { delete storageData[String(k)]; },
-          clear: function() { for (const k in storageData) delete storageData[k]; },
-          key: function(i) { return Object.keys(storageData)[i] || null; },
-          get length() { return Object.keys(storageData).length; }
+          getItem: function(k) { return read(k); },
+          setItem: function(k, v) { write(k, v); },
+          removeItem: function(k) { erase(k); },
+          clear: function() {
+            const keys = Object.keys(local);
+            for (let i = 0; i < keys.length; i++) erase(keys[i].slice(String(prefix || '').length - String(prefix || '').length));
+          },
+          key: function(i) {
+            const keys = Object.keys(local);
+            return i >= 0 && i < keys.length ? keys[i].slice(String(prefix || '').length) : null;
+          },
+          get length() { return Object.keys(local).length; }
         };
+      }
+      function stSaveSettings() { stHost('settings.save', {}); return Promise.resolve(true); }
+      function stSaveChat() { stHost('chat.save', {}); return Promise.resolve(true); }
+      function stSendUserMessage(text) {
+        const r = stHost('chat.sendUser', { text: String(text == null ? '' : text) });
+        stHost('chat.reload', {});
+        return r || { ok: false, error: '宿主不可用' };
+      }
+      function stSendSystemMessage(text) {
+        const r = stHost('chat.sendSystem', { text: String(text == null ? '' : text) });
+        stHost('chat.reload', {});
+        return r || { ok: false, error: '宿主不可用' };
+      }
+      function stReloadChat() { stHost('chat.reload', {}); return true; }
+      function stDeleteLastMessage() {
+        const r = stHost('chat.deleteLast', {});
+        stHost('chat.reload', {});
+        return Promise.resolve(!!(r && r.ok));
       }
       const eventSource = {
         on: function(e, f) { if (typeof f === 'function') { (listeners[e] = listeners[e] || []).push(f); } return f; },
@@ -758,9 +802,9 @@ enum STExtensionJSRuntime {
         powerUserSettings: settings.power_user, world_info: {}, worldInfo: {},
         max_context: 4096, maxContext: 4096, main_api: 'openai', online_status: 'no_connection',
         menu_type: 'chat', isGenerating: false, streamingProcessor: null,
-        saveSettingsDebounced: unsupported('saveSettingsDebounced'), saveSettings: unsupported('saveSettings'),
-        saveMetadata: unsupported('saveMetadata'), saveMetadataDebounced: unsupported('saveMetadataDebounced'),
-        saveChatDebounced: unsupported('saveChatDebounced'), saveChatConditional: function() { capture('unsupported', ['saveChatConditional']); return Promise.resolve(); },
+        saveSettingsDebounced: function() { return stSaveSettings(); }, saveSettings: function() { return stSaveSettings(); },
+        saveMetadata: function() { return stSaveSettings(); }, saveMetadataDebounced: function() { return stSaveSettings(); },
+        saveChatDebounced: function() { return stSaveChat(); }, saveChatConditional: function() { return stSaveChat(); },
         substituteParams: function(s) {
           return String(s == null ? '' : s)
             .replace(/\{\{char\}\}/gi, contextObj.name2)
@@ -804,8 +848,9 @@ enum STExtensionJSRuntime {
           capture('error', ['generateRaw: ' + ((r && r.error) || '生成失败')]);
           return Promise.resolve('');
         },
-        sendSystemMessage: unsupported('sendSystemMessage'), sendMessageAsUser: unsupported('sendMessageAsUser'),
-        reloadCurrentChat: unsupported('reloadCurrentChat'), sendChatInput: unsupported('sendChatInput'),
+        sendSystemMessage: function(text) { stSendSystemMessage(text); return Promise.resolve(); },
+        sendMessageAsUser: function(text) { stSendUserMessage(text); return Promise.resolve(); },
+        reloadCurrentChat: function() { return stReloadChat(); }, sendChatInput: unsupported('sendChatInput'),
         getCharacters: function() { return contextObj.characters; },
         getCurrentChatId: function() { return contextObj.chatId; },
         getCharacterCardFields: function() {
@@ -823,7 +868,7 @@ enum STExtensionJSRuntime {
           };
         },
         updateMessageBlock: unsupported('updateMessageBlock'), addOneMessage: unsupported('addOneMessage'), printMessages: unsupported('printMessages'),
-        saveReply: unsupported('saveReply'), deleteLastMessage: unsupported('deleteLastMessage'), clearChat: unsupported('clearChat'),
+        saveReply: unsupported('saveReply'), deleteLastMessage: function() { return stDeleteLastMessage(); }, clearChat: unsupported('clearChat'),
         showSwipeButtons: unsupported('showSwipeButtons'), hideSwipeButtons: unsupported('hideSwipeButtons')
       };
       function getContext() { return contextObj; }
@@ -845,8 +890,9 @@ enum STExtensionJSRuntime {
         clearTimeout: noop, setInterval: function() { return 1; }, clearInterval: noop,
         requestAnimationFrame: function(fn) { try { if (typeof fn === 'function') fn(Date.now()); } catch (e) {} return 1; },
         cancelAnimationFrame: noop, getComputedStyle: function() { return chain; },
-        localStorage: makeStorage(), sessionStorage: makeStorage()
+        localStorage: makeStorage(true, 'st:'), sessionStorage: makeStorage(false, 'sess:')
       };
+      global.saveSettingsDebounced = contextObj.saveSettingsDebounced;
       win.window = win;
       dom.defaultView = win;
       global.window = win;
@@ -934,8 +980,8 @@ enum STExtensionJSRuntime {
         if (name === 'extension_settings') return extensionSettings;
         if (name === 'SillyTavern') return SillyTavern;
         if (name === 'getContext') return getContext;
-        if (name === 'saveSettingsDebounced') return noop;
-        if (name === 'saveSettings') return noop;
+        if (name === 'saveSettingsDebounced') return contextObj.saveSettingsDebounced;
+        if (name === 'saveSettings') return contextObj.saveSettings;
         if (name === 'substituteParams') return contextObj.substituteParams;
         if (name === 'setExtensionPrompt') return contextObj.setExtensionPrompt;
         if (Object.prototype.hasOwnProperty.call(global, name)) return global[name];

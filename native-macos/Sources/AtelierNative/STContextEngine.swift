@@ -59,7 +59,7 @@ enum STContextEngine {
     static func presetToStoredDict(_ p: PresetInfo) -> [String: Any]? {
         var d: [String: Any] = [
             "id": p.id, "name": p.name, "temperature": p.temperature, "topP": p.topP,
-            "systemPrompt": p.systemPrompt, "authorNote": ["content": p.authorNote],
+            "systemPrompt": p.systemPrompt, "authorNote": ["content": p.authorNote, "depth": p.authorNoteDepth, "role": p.authorNoteRole],
             "worldInfo": p.worldEntries.map { loreDict($0) },
             "usePresetSampling": p.usePresetSampling, "contextBudgetRatio": p.contextBudgetRatio,
             "topK": p.topK, "minP": p.minP,
@@ -110,7 +110,17 @@ enum STContextEngine {
             stopSequences: JSONField.list(p["stopSequences"]).map { JSONField.string($0) }.filter { !$0.isEmpty },
             regexScripts: RegexRuleCodec.parseRules(p["regexScripts"], idPrefix: "stcontext-\(pid)-regex"),
             postProcessing: JSONField.string(p["postProcessing"]).isEmpty ? JSONField.string(p["post_processing"]) : JSONField.string(p["postProcessing"]),
-            maxTokens: max(0, JSONField.int(p["maxTokens"] ?? p["max_tokens"] ?? p["openai_max_tokens"], default: 0))
+            maxTokens: max(0, JSONField.int(p["maxTokens"] ?? p["max_tokens"] ?? p["openai_max_tokens"], default: 0)),
+            authorNoteDepth: max(0, JSONField.int((p["authorNote"] as? [String: Any])?["depth"], default: 4)),
+            authorNoteRole: {
+                let an = (p["authorNote"] as? [String: Any]) ?? [:]
+                if let s = an["role"] as? String, !s.isEmpty { return s }
+                switch JSONField.int(an["role"], default: 0) {
+                case 1: return "user"
+                case 2: return "assistant"
+                default: return "system"
+                }
+            }()
         )
     }
 
@@ -348,6 +358,7 @@ extension Store {
             loreScanDepth: loreScanDepth,
             loreBudgetRatio: loreBudgetRatio,
             loreMaxEntries: loreMaxEntries,
+            loreRecursive: loreRecursive,
             generationType: generationType,
             mvuSnapshot: MvuEngine.buildContextPrompt(statData: session?.mvuStatData ?? [:], external: character.parsedDshTavernExtension()),
             mvuStatData: session?.mvuStatData ?? [:],

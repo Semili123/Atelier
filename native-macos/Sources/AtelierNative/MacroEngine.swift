@@ -361,6 +361,8 @@ struct InjectionBlock {
     let depth: Int
     let role: String
     let name: String
+    /// P1-08：世界书深度注入（position 4）在 ST 中对应 placement 5，覆盖按角色映射的默认 placement。
+    var regexPlacement: Int? = nil
 }
 
 struct ResolvedWorld {
@@ -396,72 +398,76 @@ struct WorldEngine {
         model: String = "",
         /// P1-03：按历史消息回放 sticky/cooldown 状态（每条为一条历史消息的纯文本）
         historyTexts: [String] = [],
-        scanDepth: Int = 2
+        scanDepth: Int = 2,
+        /// P1-04：酒馆全局 recursive 开关（默认关）；关闭时只执行第一轮关键词扫描。
+        recursive: Bool = false
     ) -> ResolvedWorld {
         var result = ResolvedWorld()
         var pool: [LoreEntry] = []
         var seen = Set<String>()
         for e in entries where e.enabled {
-            // P1-04：按 id+完整内容去重；不再用 title|前 80 字，避免同名且开头相同、正文不同的词条被误合并。
-            let key = "\(e.id)|\(e.content)"
-            if seen.contains(key) { continue }
-            seen.insert(key)
+            // P1-04：去重按词条 id，避免同名或同内容的不同条目被错误合并。
+            if seen.contains(e.id) { continue }
+            seen.insert(e.id)
             pool.append(e)
         }
         guard !pool.isEmpty else { return result }
 
-        // P1-03：sticky / cooldown 基于历史消息回放计算（不再是死字段）。
+        // P1-03/07：sticky / cooldown / delay 统一按历史消息逐条回放。
+        // 触发于 i：sticky 覆盖 [i, i+sticky]；cooldown 覆盖随后 cooldown 条；delay 从首次命中起等待 N 条。
         var forcedActive = Set<String>()
         var cooldownBlocked = Set<String>()
-        if !historyTexts.isEmpty && pool.contains(where: { $0.sticky > 0 || $0.cooldown > 0 }) {
-            let depth = max(1, scanDepth)
-            let n = historyTexts.count
-            for e in pool where (e.sticky > 0 || e.cooldown > 0) && !e.constant {
-                var lastActivation: Int? = nil
-                for i in 0..<n {
-                    let start = max(0, i - depth + 1)
-                    let window = historyTexts[start...i].joined(separator: "\n")
-                    let pos = i + 1
-                    let inCooldown = lastActivation.map { last in pos > last && pos - last <= e.cooldown } ?? false
-                    let matched = e.constant || matchesKeys(e, in: window)
-                    if matched && !inCooldown && pos >= e.delay { lastActivation = pos }
-                }
-                if let last = lastActivation {
-                    if n - last <= e.sticky { forcedActive.insert(e.id) }
-                    else if n - last <= e.cooldown { cooldownBlocked.insert(e.id) }
-                }
-            }
-        }
-        // P1-07：Delay 语义改为“首次关键词触发后等待 N 条消息”（timed effect），不再从会话开头按 messageCount 计时；constant 词条保持按消息总数。
         var delayBlocked = Set<String>()
-        if pool.contains(where: { $0.delay > 0 }) {
-            let depth = max(1, scanDepth)
-            let turn = historyTexts.count
-            for e in pool where e.delay > 0 && !e.constant {
-                var firstTrigger: Int? = nil
-                if turn > 0 {
-                    for i in 0..<turn {
-                        let start = max(0, i - depth + 1)
-                        let window = historyTexts[start...i].joined(separator: "\n")
-                        if matchesKeys(e, in: window) { firstTrigger = i; break }
+        if !historyTexts.isEmpty {
+            let n = historyTexts.count
+            for e in pool where !e.constant && (e.sticky > 0 || e.cooldown > 0 || e.delay > 0) {
+                var activeUntil = -1
+                var cooldownUntil = -1
+                var pendingSince: Int? = nil
+                var everActivated = false
+                for i in 0..<n {
+                    if i <= activeUntil { continue }
+                    let hit = matchesKeys(e, in: historyTexts[i])
+                    if i <= cooldownUntil {
+                        // 冷却期间命中不触发、不排队 pending。
+                        if hit { pendingSince = nil }
+                        continue
+                    }
+                    if hit {
+                        if pendingSince == nil { pendingSince = i }
+                        let delay = max(0, e.delay)
+                        if i - (pendingSince ?? i) >= delay {
+                            activeUntil = i + max(0, e.sticky)
+                            cooldownUntil = activeUntil + max(0, e.cooldown)
+                            pendingSince = nil
+                            everActivated = true
+                        }
                     }
                 }
-                if let f = firstTrigger {
-                    if turn - f < e.delay { delayBlocked.insert(e.id) }
-                } else {
+                let last = n - 1
+                if everActivated && last <= activeUntil {
+                    forcedActive.insert(e.id)
+                } else if everActivated && last <= cooldownUntil {
+                    cooldownBlocked.insert(e.id)
+                } else if pendingSince != nil {
                     delayBlocked.insert(e.id)
                 }
+            }
+        } else if pool.contains(where: { !$0.constant && $0.delay > 0 }) {
+            for e in pool where !e.constant && e.delay > 0 && matchesKeys(e, in: scanText) {
+                delayBlocked.insert(e.id)
             }
         }
         var matching: [(LoreEntry, Int)] = []
         var checked = Set<Int>()
         var currentScan = scanText
         let maxDelayPass = pool.map { max(0, min(12, $0.delayUntilRecursion)) }.max() ?? 0
-        for pass in 0...max(2, maxDelayPass) {
+        let lastPass = recursive ? max(2, maxDelayPass) : 0
+        for pass in 0...lastPass {
             var newMatches: [(LoreEntry, Int)] = []
             for (idx, e) in pool.enumerated() where !checked.contains(idx) {
+                // P1-04：excludeRecursion 只阻止该条目在递归轮被激活；preventRecursion 改为阻断其内容进入递归扫描源。
                 if pass > 0 && e.excludeRecursion { checked.insert(idx); continue }
-                if pass > 0 && e.preventRecursion && matching.contains(where: { $0.0.id == e.id }) { continue }
                 let content = e.content.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !content.isEmpty else { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "内容为空")); checked.insert(idx); continue }
                 if !e.automationId.isEmpty && !automationIds.contains(e.automationId) {
@@ -496,8 +502,11 @@ struct WorldEngine {
                     for k in e.keys where !k.isEmpty { result.outlets[k] = value }
                     checked.insert(idx); continue
                 }
-                if cooldownBlocked.contains(e.id) && !forcedActive.contains(e.id) {
-                    if pass == 0 { result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: "冷却中（cooldown \(e.cooldown)）")) }
+                if (cooldownBlocked.contains(e.id) || delayBlocked.contains(e.id)) && !forcedActive.contains(e.id) {
+                    if pass == 0 {
+                        let why = cooldownBlocked.contains(e.id) ? "冷却中（cooldown \(e.cooldown)）" : "延迟效果（首次触发后需等待 \(e.delay) 条消息）"
+                        result.skipped.append(LoreSkipDiag(id: e.id, title: e.title, reason: why))
+                    }
                     checked.insert(idx); continue
                 }
                 let matchedKey = matchesKeys(e, in: currentScan) || forcedActive.contains(e.id)
@@ -541,8 +550,8 @@ struct WorldEngine {
             if newMatches.isEmpty && pass >= maxDelayPass { break }
             if newMatches.isEmpty { continue }
             matching.append(contentsOf: newMatches)
-            // P1-04：excludeRecursion 的条目只自身激活，其内容不参与后续递归扫描。
-            let newly = newMatches.filter { !$0.0.excludeRecursion }.map { "【\($0.0.title)】\($0.0.content)" }.joined(separator: "\n")
+            // P1-04：只有未设置 preventRecursion 的条目内容进入后续递归扫描；excludeRecursion 仅限制自身不被递归激活。
+            let newly = newMatches.filter { !$0.0.preventRecursion }.map { "【\($0.0.title)】\($0.0.content)" }.joined(separator: "\n")
             if !newly.isEmpty { currentScan += "\n" + newly }
         }
         // 同组选择（B2）：groupOverride 强制胜出 > 评分/加权随机 > 权重最高（平局取靠前）
@@ -623,7 +632,7 @@ struct WorldEngine {
             used += cost
             result.selected.append(entry)
             if entry.position == 4 {
-                result.atDepth.append(InjectionBlock(content: entry.content, depth: max(0, entry.depth), role: roleName(entry.role), name: entry.title))
+                result.atDepth.append(InjectionBlock(content: entry.content, depth: max(0, entry.depth), role: roleName(entry.role), name: entry.title, regexPlacement: 5))
             }
         }
         return result

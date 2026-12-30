@@ -6,8 +6,13 @@ extension Store {
     /// 粗检测角色卡是否声明了 MVU / 状态变量协议，用于未初始化时给出更准确的引导。
     func cardUsesMvu(_ card: CharacterCard?) -> Bool {
         guard let card else { return false }
-        let texts = [card.firstMessage] + card.alternateGreetings + card.loreEntries.map { $0.title + "\n" + $0.content }
-        for text in texts {
+        // P1-20：只检测首条开场白 + 世界书（以及当前会话的首条助手消息），不再把未选中的 alternateGreetings 算作已启用 MVU。
+        var texts = [card.firstMessage] + card.loreEntries.map { $0.title + "\n" + $0.content }
+        if let session = currentSession, session.characterId == card.id,
+           let opening = session.messages.first(where: { $0.role == "assistant" }) {
+            texts.append(opening.content)
+        }
+        for text in texts where !text.isEmpty {
             if text.range(of: "<\\s*(UpdateVariable|JSONPatch|initvar|status_current_variables)\\b", options: [.regularExpression, .caseInsensitive]) != nil { return true }
             if MvuEngine.isInitVarEntry(text) { return true }
         }
@@ -48,10 +53,23 @@ extension Store {
 
         // P1-20：excludeFromContext 只影响提示词上下文，不影响状态初始化回放；否则首轮隐藏的初始化消息会被跳过。
         let assistantMessages = session.messages.filter { $0.role == "assistant" }
-        var greetingCandidates: [String] = assistantMessages.map { $0.content }
-        if let c = card {
-            greetingCandidates.append(c.firstMessage)
-            greetingCandidates.append(contentsOf: c.alternateGreetings)
+        // P1-20：只按会话实际选中的开场白初始化与回放，未选中的 alternateGreetings 不能被回放。
+        let selectedGreeting: String? = {
+            guard let c = card else { return nil }
+            let candidates = ([c.firstMessage] + c.alternateGreetings).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            guard let opening = assistantMessages.first else {
+                return c.firstMessage.isEmpty ? nil : c.firstMessage
+            }
+            if let exact = candidates.first(where: { $0 == opening.content }) { return exact }
+            // 开场白被用户编辑过（尾部追加/替换少量内容）时，仍视为选中该开场白。
+            if let contained = candidates.first(where: { $0.count > 20 && opening.content.contains($0) }) { return contained }
+            if let reverse = candidates.first(where: { $0.count > 20 && $0.contains(opening.content) }) { return reverse }
+            return nil
+        }()
+        var greetingCandidates: [String] = []
+        if let g = selectedGreeting { greetingCandidates.append(g) }
+        for m in assistantMessages where !greetingCandidates.contains(m.content) {
+            greetingCandidates.append(m.content)
         }
 
         // 1) 显式初始化标签
@@ -138,14 +156,9 @@ extension Store {
             }
         }
 
-        // P1-20（补充）：会话里没有把开场白保存为消息时，也要回放卡片 firstMessage / alternateGreetings 中的内嵌 JSONPatch。
-        if let c = card {
-            let existingBodies = Set(assistantMessages.map { $0.content })
-            var greetingsToReplay: [String] = []
-            if !c.firstMessage.isEmpty && !existingBodies.contains(c.firstMessage) { greetingsToReplay.append(c.firstMessage) }
-            for g in c.alternateGreetings where !g.isEmpty && !existingBodies.contains(g) { greetingsToReplay.append(g) }
-            for greeting in greetingsToReplay {
-                guard case .success(let analysis, let operations) = MvuEngine.parsePatches(inMessage: greeting), !operations.isEmpty else { continue }
+        // P1-20（补充）：会话里还没有任何助手消息（开场白未保存为消息）时，只回放实际选中的开场白（无消息时回退 firstMessage）。
+        if assistantMessages.isEmpty, let greeting = selectedGreeting {
+            if case .success(let analysis, let operations) = MvuEngine.parsePatches(inMessage: greeting), !operations.isEmpty {
                 var result = MvuRules.applyHostPatches(state: state, operations: operations, source: .opening, external: dshExt)
                 if case .failure = result, !state.isEmpty,
                    case .success(let retry) = MvuRules.applyHostPatches(state: [:], operations: operations, source: .opening, external: dshExt) {

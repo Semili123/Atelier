@@ -487,7 +487,89 @@ enum STScriptSandboxHarness {
 /// 在 JavaScriptCore 里一次性执行一条酒馆助手脚本：复用酒馆扩展的兼容层 bootstrap（TavernHelper / document shim / eventSource），
 /// 宿主桥直接接到 Store。适合「会话切换 / 回复完成时运行已启用脚本」这类不依赖真实 DOM 的自动化。
 @MainActor
+private final class STHelperScriptSession {
+    let ctx: JSContext
+    let signature: String
+    var exceptionText: String?
+    var initError: String
+    var initLogs: [String]
+    var deliveredInitLogs = false
+
+    init(script: STHelperScript, store: Store, signature: String) {
+        let context = JSContext()!
+        self.ctx = context
+        self.signature = signature
+        var exc: String?
+        context.exceptionHandler = { _, v in exc = v?.toString() ?? "JavaScript 异常" }
+        let hostBlock: @convention(block) (String, String) -> String = { op, args in
+            MainActor.assumeIsolated { store.handleSTHostOp(op, argsJSON: args) }
+        }
+        context.setObject(unsafeBitCast(hostBlock, to: AnyObject.self), forKeyedSubscript: "__stNativeHost" as NSString)
+        _ = context.atelierEvaluate(STExtensionJSRuntime.bootstrap)
+        if let evData = try? JSONSerialization.data(withJSONObject: STExtensionJSRuntime.eventTypes),
+           let evJSON = String(data: evData, encoding: .utf8) {
+            _ = context.atelierEvaluate("__stSetEvents(\(STHelperScriptJSRunner.jsLiteral(evJSON)));")
+        }
+        _ = context.atelierEvaluate("""
+        globalThis.__atelierHelperLogs = [];
+        globalThis.console = (function(){
+          function mk(level){ return function(){ try { globalThis.__atelierHelperLogs.push(level + ': ' + Array.prototype.slice.call(arguments).map(function(x){ return typeof x === 'string' ? x : (function(){ try { return JSON.stringify(x); } catch(e) { return String(x); } })(); }).join(' ')); } catch(e) {} }; }
+          return { log: mk('log'), info: mk('info'), warn: mk('warn'), error: mk('error'), debug: mk('debug') };
+        })();
+        """)
+        let transformed = STExtensionJSRuntime.preprocess(source: script.content)
+        let wrapped = "globalThis.__atelierScriptDone = false; globalThis.__atelierScriptError = '';\ntry {\n" + transformed + "\n;globalThis.__atelierScriptDone = true; } catch (__atelierScriptErr) { globalThis.__atelierScriptError = String(__atelierScriptErr && __atelierScriptErr.message ? (__atelierScriptErr.name ? __atelierScriptErr.name + ': ' : '') + __atelierScriptErr.message : __atelierScriptErr); globalThis.__atelierScriptDone = true; }"
+        _ = context.atelierEvaluate(wrapped)
+        let evalErr = (context.atelierEvaluate("globalThis.__atelierScriptError || ''")?.toString() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let done = context.atelierEvaluate("globalThis.__atelierScriptDone === true")?.toBool() ?? false
+        if !evalErr.isEmpty {
+            self.initError = evalErr
+        } else if done {
+            self.initError = ""
+        } else {
+            self.initError = exc ?? "脚本未能执行"
+        }
+        self.exceptionText = exc
+        self.initLogs = Self.readLogs(from: context)
+    }
+
+    static func readLogs(from ctx: JSContext) -> [String] {
+        let logsRaw = (ctx.atelierEvaluate("JSON.stringify(globalThis.__atelierHelperLogs || [])")?.toString() ?? "[]")
+        if let d = logsRaw.data(using: .utf8), let arr = try? JSONSerialization.jsonObject(with: d) as? [String] { return arr }
+        return []
+    }
+
+    func dispatch(event: String?, payload: [String: Any]) -> (ok: Bool, logs: [String], error: String) {
+        var err = initError
+        var logs: [String] = []
+        if err.isEmpty, let event {
+            // P1-10：长期 JSContext 只派发事件，不再重复执行脚本顶层；先清空上次错误与日志。
+            _ = ctx.atelierEvaluate("globalThis.__atelierScriptError = '';")
+            var payloadJSON = "{}"
+            if JSONSerialization.isValidJSONObject(payload),
+               let pd = try? JSONSerialization.data(withJSONObject: payload),
+               let ps = String(data: pd, encoding: .utf8) { payloadJSON = ps }
+            let evLit = STHelperScriptJSRunner.jsLiteral(event)
+            let pLit = STHelperScriptJSRunner.jsLiteral(payloadJSON)
+            _ = ctx.atelierEvaluate("try { __stDispatch(\(evLit), \(pLit)); } catch (__evtErr) { globalThis.__atelierScriptError = String(__evtErr && __evtErr.message ? __evtErr.message : __evtErr); }")
+            let evalErr = (ctx.atelierEvaluate("globalThis.__atelierScriptError || ''")?.toString() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !evalErr.isEmpty { err = "\(event) 事件处理出错：\(evalErr)" }
+        }
+        logs = Self.readLogs(from: ctx)
+        if !deliveredInitLogs {
+            deliveredInitLogs = true
+            if !initLogs.isEmpty { logs = initLogs + logs }
+        }
+        // 清空日志，供下一次事件使用。
+        _ = ctx.atelierEvaluate("globalThis.__atelierHelperLogs = [];")
+        return (err.isEmpty, logs, err)
+    }
+}
+
+@MainActor
 enum STHelperScriptJSRunner {
+    private static var sessions: [String: STHelperScriptSession] = [:]
+
     static func jsLiteral(_ s: String) -> String {
         if let data = try? JSONSerialization.data(withJSONObject: [s]),
            let str = String(data: data, encoding: .utf8) {
@@ -496,55 +578,26 @@ enum STHelperScriptJSRunner {
         return "\"\""
     }
 
+    /// P1-10：脚本内容/名称/开关变化时重新创建 JSContext；否则复用长期上下文保留注册的监听器与脚本状态。
+    static func signature(for script: STHelperScript) -> String {
+        var h: UInt64 = 1469598103934665603
+        for b in script.content.utf8 { h ^= UInt64(b); h = h &* 1099511628211 }
+        for b in script.name.utf8 { h ^= UInt64(b); h = h &* 1099511628211 }
+        return "\(script.content.utf8.count)-\(h)-\(script.enabled ? 1 : 0)"
+    }
+
+    static func pruneCache(keeping ids: Set<String>) {
+        sessions = sessions.filter { ids.contains($0.key) }
+    }
+
     static func run(_ script: STHelperScript, store: Store, event: String? = nil, payload: [String: Any] = [:]) -> (ok: Bool, logs: [String], error: String) {
-        guard let ctx = JSContext() else { return (false, [], "无法创建 JavaScript 运行环境") }
-        var exceptionText: String?
-        ctx.exceptionHandler = { _, v in exceptionText = v?.toString() ?? "JavaScript 异常" }
-        let hostBlock: @convention(block) (String, String) -> String = { op, args in
-            MainActor.assumeIsolated { store.handleSTHostOp(op, argsJSON: args) }
+        let sig = signature(for: script)
+        if let cached = sessions[script.id], cached.signature == sig {
+            return cached.dispatch(event: event, payload: payload)
         }
-        ctx.setObject(unsafeBitCast(hostBlock, to: AnyObject.self), forKeyedSubscript: "__stNativeHost" as NSString)
-        _ = ctx.atelierEvaluate(STExtensionJSRuntime.bootstrap)
-        if let evData = try? JSONSerialization.data(withJSONObject: STExtensionJSRuntime.eventTypes),
-           let evJSON = String(data: evData, encoding: .utf8) {
-            _ = ctx.atelierEvaluate("__stSetEvents(\(Self.jsLiteral(evJSON)));")
-        }
-        _ = ctx.atelierEvaluate("""
-        globalThis.__atelierHelperLogs = [];
-        globalThis.console = (function(){
-          function mk(level){ return function(){ try { globalThis.__atelierHelperLogs.push(level + ': ' + Array.prototype.slice.call(arguments).map(function(x){ return typeof x === 'string' ? x : (function(){ try { return JSON.stringify(x); } catch(e) { return String(x); } })(); }).join(' ')); } catch(e) {} }; }
-          return { log: mk('log'), info: mk('info'), warn: mk('warn'), error: mk('error'), debug: mk('debug') };
-        })();
-        """)
-        let transformed = STExtensionJSRuntime.preprocess(source: script.content)
-        let wrapped = "globalThis.__atelierScriptDone = false;\ntry {\n" + transformed + "\n;globalThis.__atelierScriptDone = true; } catch (__atelierScriptErr) { globalThis.__atelierScriptError = String(__atelierScriptErr && __atelierScriptErr.message ? (__atelierScriptErr.name ? __atelierScriptErr.name + ': ' : '') + __atelierScriptErr.message : __atelierScriptErr); globalThis.__atelierScriptDone = true; }"
-        _ = ctx.atelierEvaluate(wrapped)
-        var evalErr = (ctx.atelierEvaluate("globalThis.__atelierScriptError || ''")?.toString() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let done = ctx.atelierEvaluate("globalThis.__atelierScriptDone === true")?.toBool() ?? false
-        var err: String
-        if !evalErr.isEmpty {
-            err = evalErr
-        } else if done {
-            err = ""
-        } else {
-            err = exceptionText ?? "脚本未能执行"
-        }
-        // 脚本顶层执行成功后，把触发事件派发给它在 eventSource / eventOn 上注册的监听器（否则事件型脚本只注册不触发）。
-        if err.isEmpty, let event {
-            var payloadJSON = "{}"
-            if JSONSerialization.isValidJSONObject(payload),
-               let pd = try? JSONSerialization.data(withJSONObject: payload),
-               let ps = String(data: pd, encoding: .utf8) { payloadJSON = ps }
-            let evLit = Self.jsLiteral(event)
-            let pLit = Self.jsLiteral(payloadJSON)
-            _ = ctx.atelierEvaluate("try { __stDispatch(\(evLit), \(pLit)); } catch (__evtErr) { globalThis.__atelierScriptError = String(__evtErr && __evtErr.message ? __evtErr.message : __evtErr); }")
-            evalErr = (ctx.atelierEvaluate("globalThis.__atelierScriptError || ''")?.toString() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !evalErr.isEmpty { err = "\(event) 事件处理出错：\(evalErr)" }
-        }
-        let logsRaw = (ctx.atelierEvaluate("JSON.stringify(globalThis.__atelierHelperLogs || [])")?.toString() ?? "[]")
-        var logs: [String] = []
-        if let d = logsRaw.data(using: .utf8), let arr = try? JSONSerialization.jsonObject(with: d) as? [String] { logs = arr }
-        return (err.isEmpty, logs, err)
+        let session = STHelperScriptSession(script: script, store: store, signature: sig)
+        sessions[script.id] = session
+        return session.dispatch(event: event, payload: payload)
     }
 }
 
@@ -569,8 +622,14 @@ final class STScriptAutoRunner: ObservableObject {
 
     /// 只运行「已启用」的脚本；逐个在独立 JavaScriptCore 上下文中执行，互不影响。
     func run(event: String, store: Store) {
-        guard isEnabled else { return }
-        let scripts = STHelperScriptCodec.load(from: store.dataDirectory).filter { $0.enabled }
+        guard isEnabled else {
+            STHelperScriptJSRunner.pruneCache(keeping: [])
+            return
+        }
+        let allScripts = STHelperScriptCodec.load(from: store.dataDirectory)
+        let scripts = allScripts.filter { $0.enabled }
+        // P1-10：脚本删除/禁用/改名换内容后清理缓存的长期 JSContext。
+        STHelperScriptJSRunner.pruneCache(keeping: Set(scripts.map { $0.id }))
         guard !scripts.isEmpty else { return }
         let stamp: String = {
             let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f.string(from: Date())

@@ -147,7 +147,10 @@ enum ShardParsing {
                 caption: JSONField.string(metaDict["caption"], default: "剧情配图")
             )
             // P2-14：收集未识别的原始字段（swipe_info / extra / 扩展字段等），写回时原样透传。
-            let knownKeys: Set<String> = ["id","role","content","createdAt","images","imageMeta","excludeFromContext","alternatives","alternativeIndex","speakerName","translation","reasoningContent","rawExtraJSON"]
+            let knownKeys: Set<String> = ["id","role","content","createdAt","images","imageMeta","excludeFromContext","alternatives","alternativeIndex","speakerName","translation","reasoningContent","rawExtraJSON","usage","inputTokens","outputTokens"]
+            let usageDict = JSONField.dict(md["usage"])
+            let parsedInputTokens = JSONField.int(usageDict["prompt_tokens"] ?? usageDict["input_tokens"] ?? usageDict["input"] ?? md["inputTokens"], default: 0)
+            let parsedOutputTokens = JSONField.int(usageDict["completion_tokens"] ?? usageDict["output_tokens"] ?? usageDict["output"] ?? md["outputTokens"], default: 0)
             let extras = md.filter { !knownKeys.contains($0.key) }
             let extraJSON: String = {
                 guard !extras.isEmpty, let data = try? JSONSerialization.data(withJSONObject: extras, options: [.sortedKeys]),
@@ -168,7 +171,9 @@ enum ShardParsing {
                 speakerName: JSONField.string(md["speakerName"]),
                 translation: JSONField.string(md["translation"]),
                 reasoningContent: JSONField.string(md["reasoningContent"]),
-                rawExtraJSON: extraJSON
+                rawExtraJSON: extraJSON,
+                inputTokens: max(0, parsedInputTokens),
+                outputTokens: max(0, parsedOutputTokens)
             ))
         }
         return out
@@ -202,6 +207,11 @@ enum ShardParsing {
         if !msg.speakerName.isEmpty { d["speakerName"] = msg.speakerName } else { d.removeValue(forKey: "speakerName") }
         if !msg.translation.isEmpty { d["translation"] = msg.translation } else { d.removeValue(forKey: "translation") }
         if !msg.reasoningContent.isEmpty { d["reasoningContent"] = msg.reasoningContent } else { d.removeValue(forKey: "reasoningContent") }
+        if msg.inputTokens > 0 || msg.outputTokens > 0 {
+            d["usage"] = ["input": msg.inputTokens, "output": msg.outputTokens, "total": msg.inputTokens + msg.outputTokens]
+            d.removeValue(forKey: "inputTokens")
+            d.removeValue(forKey: "outputTokens")
+        }
         return d
     }
 

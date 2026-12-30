@@ -101,6 +101,8 @@ final class Store: ObservableObject {
     @Published var loreScanDepth: Int = 12
     @Published var loreBudgetRatio: Double = 0.25
     @Published var loreMaxEntries: Int = 24
+    /// P1-04：世界书递归扫描开关（SillyTavern recursive，默认关）
+    @Published var loreRecursive: Bool = false
     @Published var memoryEnhancement: Bool = false
     @Published var ragEnabled: Bool = true
     @Published var ragTopK: Int = 6
@@ -135,6 +137,49 @@ final class Store: ObservableObject {
 
     // 对话状态
     let composerDraft = ComposerDraft()
+    /// P1-24：本轮待发送的玩家图片附件（复制到 media 目录并随消息分片持久化）。
+    @Published var pendingUserImages: [PendingUserImage] = []
+
+    @discardableResult
+    func attachUserImages(from urls: [URL]) -> Int {
+        let fm = FileManager.default
+        let mediaDir = dataDirectory.appendingPathComponent("media", isDirectory: true)
+        try? fm.createDirectory(at: mediaDir, withIntermediateDirectories: true)
+        var added = 0
+        for url in urls {
+            guard url.isFileURL else { continue }
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey])
+            if let size = values?.fileSize, size > 12 * 1024 * 1024 {
+                statusBanner = "图片「\(url.lastPathComponent)」超过 12MB，已跳过。"
+                continue
+            }
+            guard let image = NSImage(contentsOf: url), image.size.width > 0, image.size.height > 0 else {
+                statusBanner = "无法读取图片「\(url.lastPathComponent)」，已跳过。"
+                continue
+            }
+            let ext = url.pathExtension.lowercased().isEmpty ? "png" : url.pathExtension.lowercased()
+            let filename = "user-\(UUID().uuidString.lowercased().prefix(12)).\(ext)"
+            let target = mediaDir.appendingPathComponent(filename)
+            do {
+                if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
+                try fm.copyItem(at: url, to: target)
+            } catch {
+                statusBanner = "复制图片失败：\(error.localizedDescription)"
+                continue
+            }
+            pendingUserImages.append(PendingUserImage(id: "img-\(UUID().uuidString.lowercased())", ref: "media://\(filename)", url: target))
+            added += 1
+        }
+        return added
+    }
+
+    func removePendingUserImage(id: String) {
+        pendingUserImages.removeAll { $0.id == id }
+    }
+
+    func clearPendingUserImages() {
+        if !pendingUserImages.isEmpty { pendingUserImages.removeAll() }
+    }
     /// 兼容既有读写入口：实际值存放在独立草稿模型中，避免逐字输入触发全界面重算。
     var draftText: String {
         get { composerDraft.text }
@@ -468,19 +513,24 @@ final class Store: ObservableObject {
                     memberIds: members,
                     speakingMode: JSONField.string(g["speakingMode"], default: "roundRobin"),
                     currentSpeakerId: JSONField.string(g["currentSpeakerId"], default: members.first ?? ""),
-                    combinedWorldBook: JSONField.bool(g["combinedWorldBook"], default: true),
-                    enableAllMembers: JSONField.bool(g["enableAllMembers"], default: true),
+                    combinedWorldBook: JSONField.bool(g["combinedWorldBook"], default: false),
+                    enableAllMembers: JSONField.bool(g["enableAllMembers"], default: false),
                     autoChain: JSONField.bool(g["autoChain"]),
                     autoChainReplies: max(1, min(8, JSONField.int(g["autoChainReplies"], default: 2))),
                     replyOrder: JSONField.list(g["replyOrder"]).map { JSONField.string($0) }.filter { !$0.isEmpty },
                     memberWeights: (g["memberWeights"] as? [String: Any])?.reduce(into: [String: Int]()) { out, pair in out[pair.key] = JSONField.int(pair.value, default: 100) } ?? [:],
-                    memberPersonas: (g["memberPersonas"] as? [String: Any])?.reduce(into: [String: String]()) { out, pair in out[pair.key] = JSONField.string(pair.value) } ?? [:]
+                    memberPersonas: (g["memberPersonas"] as? [String: Any])?.reduce(into: [String: String]()) { out, pair in out[pair.key] = JSONField.string(pair.value) } ?? [:],
+                    mutedMemberIds: JSONField.list(g["mutedMemberIds"]).map { JSONField.string($0) }.filter { !$0.isEmpty },
+                    memberTalkativeness: (g["memberTalkativeness"] as? [String: Any])?.reduce(into: [String: Int]()) { out, pair in out[pair.key] = max(0, min(100, JSONField.int(pair.value, default: 50))) } ?? [:],
+                    allowSelfResponses: JSONField.bool(g["allowSelfResponses"], default: false),
+                    scenarioOverride: JSONField.string(g["scenarioOverride"])
                 )
             }
             contextBudgetRatio = JSONField.double(settings["contextBudgetRatio"], default: 0.35)
             loreScanDepth = max(1, min(40, JSONField.int(settings["loreScanDepth"], default: 12)))
             loreBudgetRatio = max(0.05, min(0.5, JSONField.double(settings["loreBudgetRatio"], default: 0.25)))
             loreMaxEntries = max(1, min(64, JSONField.int(settings["loreMaxEntries"], default: 24)))
+            loreRecursive = JSONField.bool(settings["loreRecursive"], default: false)
             memoryEnhancement = JSONField.bool(settings["memoryEnhancement"])
             ragEnabled = JSONField.bool(settings["ragEnabled"], default: true)
             ragTopK = max(1, min(20, JSONField.int(settings["ragTopK"], default: 6)))
@@ -595,6 +645,9 @@ final class Store: ObservableObject {
             let libData = try Data(contentsOf: libURL)
             let lib = (try JSONSerialization.jsonObject(with: libData) as? [String: Any]) ?? [:]
             rawLibraryDict = lib
+            let authorNoteDict: ([String: Any]) -> [String: Any] = { p in
+                (p["authorNote"] as? [String: Any]) ?? (p["author_note"] as? [String: Any]) ?? [:]
+            }
             presets = JSONField.list(lib["presets"]).compactMap { raw in
                 guard let p = raw as? [String: Any] else { return nil }
                 let pid = JSONField.string(p["id"])
@@ -627,7 +680,17 @@ final class Store: ObservableObject {
                     stopSequences: JSONField.list(p["stopSequences"]).map { JSONField.string($0) }.filter { !$0.isEmpty },
                     regexScripts: RegexRuleCodec.parseRules(p["regexScripts"], idPrefix: "preset-\(pid)-regex"),
                     postProcessing: JSONField.string(p["postProcessing"]).isEmpty ? JSONField.string(p["post_processing"]) : JSONField.string(p["postProcessing"]),
-                    maxTokens: max(0, JSONField.int(p["maxTokens"] ?? p["max_tokens"] ?? p["openai_max_tokens"], default: 0))
+                    maxTokens: max(0, JSONField.int(p["maxTokens"] ?? p["max_tokens"] ?? p["openai_max_tokens"], default: 0)),
+                    authorNoteDepth: max(0, JSONField.int((authorNoteDict(p))["depth"], default: 4)),
+                    authorNoteRole: {
+                        let raw = (authorNoteDict(p))["role"]
+                        if let s = raw as? String, !s.isEmpty { return s }
+                        switch JSONField.int(raw, default: 0) {
+                        case 1: return "user"
+                        case 2: return "assistant"
+                        default: return "system"
+                        }
+                    }()
                 )
             }
             stContextPresets = JSONField.list(lib["stContextPresets"]).compactMap { raw in
@@ -794,7 +857,12 @@ final class Store: ObservableObject {
                         if !stored.isEmpty { return stored }
                         return CardTools.dshTavernJSONString(JSONField.dict(JSONField.dict(dict["sourceData"])["extensions"])["tavern_helper"])
                     }(),
-                    externalCreator: JSONField.string(dict["externalCreator"])
+                    externalCreator: JSONField.string(dict["externalCreator"]),
+                    externalExtensionsJSON: {
+                        let stored = JSONField.string(dict["externalExtensionsJSON"])
+                        if !stored.isEmpty { return stored }
+                        return CardTools.dshTavernJSONString(ext)
+                    }()
                 ))
             }
             characters = loadedChars.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -1405,7 +1473,8 @@ final class Store: ObservableObject {
 
         captureAutoCheckpoint("发送前 · \(session.messages.count) 条消息")
         let now = FormattingHelpers.nowISO()
-        let userMsg = ChatMessage(id: "msg-\(UUID().uuidString.lowercased())", role: "user", content: text, createdAt: now)
+        let attachedImages = pendingUserImages
+        let userMsg = ChatMessage(id: "msg-\(UUID().uuidString.lowercased())", role: "user", content: text, createdAt: now, imageURLs: attachedImages.map(\.url), imageRefs: attachedImages.map(\.ref))
         mutateSession(key: session.key) { s in
             s.messages.append(userMsg)
             s.updatedAt = now
@@ -1424,6 +1493,7 @@ final class Store: ObservableObject {
         }
         pluginManager.emit("message_sent", payload: ["text": text, "messageId": userMsg.id, "role": "user"])
         emitSTEvent("message_sent", text: text, extra: ["messageId": userMsg.id])
+        if !attachedImages.isEmpty { pendingUserImages.removeAll() }
         draftText = ""
         clearCandidateReplies()
         let built = buildPromptForCurrent(character: character, session: updated, history: updated.messages, extraInstruction: mergedExtra)
@@ -1476,6 +1546,42 @@ final class Store: ObservableObject {
             apiKey: key,
             scoutContext: ForegroundSkillScoutContext(character: character, history: history, extraInstruction: extraInstruction, generationType: "regenerate")
         )
+    }
+
+    /// P1-09：/trigger 指令入口 —— 不追加玩家消息，直接基于当前历史生成下一楼回复。
+    func triggerGeneration(extraInstruction: String = "") {
+        guard !isGenerating else { return }
+        guard let session = currentSession, !session.isArchived else {
+            statusBanner = "当前会话不可生成。"
+            return
+        }
+        let extra = consumePendingSystemInstruction(extraInstruction)
+        if session.characterId.hasPrefix("group:") {
+            guard let group = currentGroup, let speaker = chooseGroupSpeaker(group, text: "", explicit: nil) else {
+                statusBanner = "群聊没有可用成员可触发回复。"
+                return
+            }
+            guard let (provider, model, key) = validateProviderAndKey() else { return }
+            var g = group
+            g.currentSpeakerId = speaker.id
+            updateGroup(g)
+            captureAutoCheckpoint("触发回复前 · \(session.displayTitle)")
+            let built = buildGroupPrompt(group: g, session: session, speaker: speaker, history: session.messages, extraInstruction: extra)
+            promptDiagnostics = built.diagnostics
+            pendingSpeakerName = speaker.name
+            beginGeneration(sessionKey: session.key, target: .append, prompt: built, provider: provider, model: model, apiKey: key)
+            return
+        }
+        guard let character = currentCharacter else {
+            statusBanner = "当前没有可用人物卡。"
+            return
+        }
+        guard let (provider, model, key) = validateProviderAndKey() else { return }
+        autoCheckContinuationDepth = 0
+        captureAutoCheckpoint("触发回复前 · \(session.displayTitle)")
+        let built = buildPromptForCurrent(character: character, session: session, history: session.messages, extraInstruction: extra)
+        promptDiagnostics = built.diagnostics
+        beginGeneration(sessionKey: session.key, target: .append, prompt: built, provider: provider, model: model, apiKey: key)
     }
 
     /// 紧接最后一条角色回复继续续写（SillyTavern Continue）。
@@ -1761,7 +1867,7 @@ final class Store: ObservableObject {
             model: model,
             temperature: usePresetSampling ? (preset?.temperature ?? 0.85) : 0.85,
             topP: usePresetSampling ? (preset?.topP ?? 0.95) : 0.95,
-            maxTokens: usePresetSampling && (preset?.maxTokens ?? 0) > 0 ? preset?.maxTokens : nil,
+            maxTokens: (preset?.maxTokens ?? 0) > 0 ? preset?.maxTokens : nil,
             stream: streaming,
             reasoningMode: reasoningMode,
             reasoningEffort: reasoningEffort,
@@ -1782,7 +1888,10 @@ final class Store: ObservableObject {
         currentGenerationIsStream = streaming
         currentGenerationPromptTurns = prompt.messages
         streamingText = ""
+        streamingReasoning = ""
         streamBuffer = ""
+        streamReasoningBuffer = ""
+        lastUsageTokens = nil
         lastStreamPublish = .distantPast
         clearCompletionPulse()
         statusBanner = nil
@@ -1824,14 +1933,15 @@ final class Store: ObservableObject {
                     }
                     self.finishGeneration(sessionKey: sessionKey, target: target, text: full, stopped: false, reasoning: self.streamReasoningBuffer)
                 } else {
-                    let full = try await ChatEngine.complete(config: cfg, messages: activePrompt.messages)
+                    let full = try await ChatEngine.completeWithUsage(config: cfg, messages: activePrompt.messages)
+                    if let usage = full.usage { self.lastUsageTokens = (input: usage.input, output: usage.output) }
                     if Task.isCancelled { throw CancellationError() }
-                    self.streamBuffer = full
+                    self.streamBuffer = full.text
                     self.flushStreamText()
-                    guard !full.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    guard !full.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                         throw ChatEngineError.emptyResponse
                     }
-                    self.finishGeneration(sessionKey: sessionKey, target: target, text: full, stopped: false, reasoning: self.streamReasoningBuffer)
+                    self.finishGeneration(sessionKey: sessionKey, target: target, text: full.text, stopped: false, reasoning: self.streamReasoningBuffer)
                 }
             } catch is CancellationError {
                 self.flushStreamText()
@@ -1894,6 +2004,8 @@ final class Store: ObservableObject {
     private func finishGeneration(sessionKey: String, target: GenerationTarget, text: String, stopped: Bool, reasoning: String = "") {
         recordGenerationPerf(text: text)
         let speaker = pendingSpeakerName ?? ""
+        // P2-01：这条回复的 Token 用量（流式/非流式回调写入）。
+        let usageTokens = lastUsageTokens
         // P1-08：placement 6（思考/推理）正则在存储思考正文前应用。
         var reasoningText = reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
         if !reasoningText.isEmpty, let session = sessions.first(where: { $0.key == sessionKey }) {
@@ -1910,6 +2022,7 @@ final class Store: ObservableObject {
             streamingReasoning = ""
             streamBuffer = ""
             streamReasoningBuffer = ""
+            lastUsageTokens = nil
             pluginManager.emit("generation_stopped", payload: ["chatId": sessionKey, "stopped": stopped])
             STScriptAutoRunner.shared.run(event: stopped ? "generation_stopped" : "generation_ended", store: self)
         }
@@ -1952,7 +2065,9 @@ final class Store: ObservableObject {
                     content: cleaned,
                     createdAt: now,
                     speakerName: speaker,
-                    reasoningContent: reasoningText
+                    reasoningContent: reasoningText,
+                    inputTokens: usageTokens?.input ?? 0,
+                    outputTokens: usageTokens?.output ?? 0
                 ))
                 generatedMessageId = newId
                 didApply = true
@@ -1965,6 +2080,10 @@ final class Store: ObservableObject {
                 var targetMsg = s.messages[messageIndex]
                 let merged = self.joinContinuation(existing: targetMsg.content, addition: cleaned)
                 targetMsg.content = merged
+                if let usageTokens {
+                    targetMsg.inputTokens = usageTokens.input
+                    targetMsg.outputTokens = usageTokens.output
+                }
                 if !targetMsg.alternatives.isEmpty, targetMsg.alternatives.indices.contains(targetMsg.alternativeIndex) {
                     targetMsg.alternatives[targetMsg.alternativeIndex] = merged
                 }
@@ -1982,6 +2101,8 @@ final class Store: ObservableObject {
                 targetMsg.alternativeIndex = alts.count - 1
                 targetMsg.content = cleaned
                 targetMsg.reasoningContent = reasoningText
+                targetMsg.inputTokens = usageTokens?.input ?? 0
+                targetMsg.outputTokens = usageTokens?.output ?? 0
                 if !speaker.isEmpty { targetMsg.speakerName = speaker }
                 s.messages[messageIndex] = targetMsg
                 generatedMessageId = targetMsg.id
@@ -2171,8 +2292,32 @@ final class Store: ObservableObject {
         body(&sessions[idx])
     }
 
+    /// P1-07：仅覆盖当前会话的作者注（留空 = 沿用当前预设）。
+    func setSessionAuthorNote(_ text: String, sessionKey key: String? = nil) {
+        let targetKeyInput: String? = key ?? selectedSessionKey
+        guard let targetKey = targetKeyInput,
+              let idx = sessions.firstIndex(where: { $0.key == targetKey }), !sessions[idx].isArchived else { return }
+        let trimmed = text
+        let old = sessions[idx].authorNoteOverride
+        if old == trimmed { return }
+        let sessionId = sessions[idx].id
+        sessions[idx].authorNoteOverride = trimmed
+        let ok = persistSession(key: targetKey, onWriteFailure: { [weak self] in
+            guard let self, let i = self.sessions.firstIndex(where: { $0.key == targetKey && $0.id == sessionId }),
+                  self.sessions[i].authorNoteOverride == trimmed else { return }
+            self.sessions[i].authorNoteOverride = old
+        })
+        if !ok {
+            if let i = sessions.firstIndex(where: { $0.key == targetKey && $0.id == sessionId }),
+               sessions[i].authorNoteOverride == trimmed {
+                sessions[i].authorNoteOverride = old
+            }
+            statusBanner = "本局作者注保存失败。"
+        }
+    }
+
     @discardableResult
-    func persistSession(key: String) -> Bool {
+    func persistSession(key: String, onWriteFailure: (@MainActor () -> Void)? = nil) -> Bool {
         // 先排空之前排队中的写盘：既保证 mtime 校验读取到最新磁盘状态，也能捕获外部修改冲突。
         ShardIO.flushPendingWrites()
         ShardIO.lock.lock()
@@ -2262,314 +2407,17 @@ final class Store: ObservableObject {
         rawFileDicts[path] = fileDict
         sessions[idx].updatedAt = now
         ShardIO.enqueueWrite(path: path, dict: fileDict) { [weak self] msg in
-            self?.statusBanner = "存档写入失败（\(msg)），本次消息仍保留在内存中。"
+            if let onWriteFailure {
+                // P2-03：后台写盘失败时回调调用方回滚最近一次编辑/删除，避免内存与磁盘不一致。
+                onWriteFailure()
+                self?.statusBanner = "存档写入失败（\(msg)），已回滚本次未落盘的修改。"
+            } else {
+                self?.statusBanner = "存档写入失败（\(msg)），本次消息仍保留在内存中。"
+            }
         }
         return true
     }
 
-    // MARK: - API 绘画与画廊
-
-    var galleryModelChoices: [(provider: ProviderConfig, models: [String])] {
-        providers.map { (provider: $0, models: $0.models) }.filter { !$0.models.isEmpty }
-    }
-
-    var suggestedImageModel: String {
-        let all = providers.flatMap { $0.models }
-        if let img = all.first(where: { GalleryEngine.isImageModel($0) }) { return img }
-        if !currentModelForSession.isEmpty, models.contains(currentModelForSession) { return currentModelForSession }
-        return all.first ?? models.first ?? ""
-    }
-
-    func ensureGalleryModelSelection() {
-        if !galleryModel.isEmpty, models.contains(galleryModel) { return }
-        let suggestion = suggestedImageModel
-        if galleryModel != suggestion { galleryModel = suggestion }
-    }
-
-    func selectGalleryModel(_ model: String) {
-        if galleryModel != model { galleryModel = model }
-    }
-
-    private func plannerModelChoice() -> String {
-        let all = providers.flatMap { $0.models }
-        if let chat = all.first(where: { !GalleryEngine.isImageModel($0) }) { return chat }
-        return currentModelForSession.isEmpty ? (all.first ?? "") : currentModelForSession
-    }
-
-    /// 供界面调用：启动后台配图任务；已有任务运行时自动加入 P2 队列，按顺序执行。
-    func startGalleryGeneration(
-        auto: Bool = false,
-        anchorMessageId: String? = nil,
-        reusePrompt: String? = nil,
-        replaceMessageId: String? = nil
-    ) {
-        guard let session = currentSession, !session.isArchived else {
-            if !auto { galleryError = "请选择一个进行中的会话再生成配图。" }
-            return
-        }
-        let busy = galleryTask != nil || isGeneratingImage
-        if busy {
-            if !auto {
-                let promptSnapshot = galleryPrompt
-                _ = enqueueGalleryJob(prompt: promptSnapshot, sessionKey: session.key, auto: false, anchorMessageId: anchorMessageId, reusePrompt: reusePrompt, replaceMessageId: replaceMessageId)
-                galleryPrompt = ""
-                let pending = galleryJobs.filter { $0.status == .pending }.count
-                galleryNotice = "已加入配图队列（前面还有 \(pending) 项排队）。"
-                galleryError = nil
-            } else {
-                enqueueGalleryJob(prompt: "", sessionKey: session.key, auto: true, anchorMessageId: anchorMessageId, reusePrompt: nil, replaceMessageId: nil)
-            }
-            return
-        }
-        let promptSnapshot = auto ? "" : galleryPrompt
-        let job = GalleryJob(prompt: promptSnapshot, sessionKey: session.key, auto: auto, anchorMessageId: anchorMessageId, reusePrompt: reusePrompt, replaceMessageId: replaceMessageId, status: .running)
-        galleryJobs.insert(job, at: 0)
-        if !auto { galleryPrompt = "" }
-        runGalleryJob(job)
-    }
-
-    func cancelGalleryGeneration() {
-        guard let task = galleryTask else { return }
-        task.cancel()
-        galleryTask = nil
-        galleryNotice = "正在取消绘制…"
-    }
-
-    /// 生成一张 API 配图：写入 media/<file>，并在目标会话追加 excludeFromContext 的独立配图消息（或原地重绘指定配图）。
-    /// 返回是否成功；供队列推进状态。
-    @discardableResult
-    func generateGalleryImage(
-        auto: Bool = false,
-        anchorMessageId: String? = nil,
-        reusePrompt: String? = nil,
-        replaceMessageId: String? = nil,
-        sessionKey: String? = nil,
-        customPrompt: String? = nil
-    ) async -> Bool {
-        guard !isGeneratingImage else {
-            if !auto { galleryNotice = "当前已有配图正在绘制，请稍候…" }
-            return false
-        }
-        let activeSession = sessionKey.flatMap { key in sessions.first(where: { $0.key == key }) } ?? currentSession
-        guard let session = activeSession, !session.isArchived else {
-            if !auto { galleryError = "请选择一个进行中的会话再生成配图。" }
-            return false
-        }
-        ensureGalleryModelSelection()
-        let modelName = galleryModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        let providerKind = ImageProviderKind(rawValue: galleryProviderKind) ?? .openai
-        let provider: ProviderConfig?
-        let key: String
-        if providerKind == .openai {
-            guard !modelName.isEmpty, let p = providers.first(where: { $0.models.contains(modelName) }) ?? providerForModel(modelName) else {
-                if !auto { galleryError = "请先在设置 → 模型与 API 添加可用的生图模型。" }
-                return false
-            }
-            provider = p
-            let k = resolveAPIKey(for: p)
-            if p.protocolName.lowercased() != "ollama" && k.trimmingCharacters(in: .whitespaces).isEmpty && !isLocalBaseURL(p.baseURL) {
-                if !auto { galleryError = "未找到 API 密钥。请在设置 → 模型与 API 填入该通道的 API Key。" }
-                return false
-            }
-            key = k
-        } else {
-            let firstProvider = providers.first
-            provider = firstProvider
-            key = firstProvider.map { resolveAPIKey(for: $0) } ?? ""
-        }
-
-        let replaceMsg = replaceMessageId.flatMap { id in session.messages.first(where: { $0.id == id && !$0.imageURLs.isEmpty }) }
-        let anchorMsg: ChatMessage? = {
-            if replaceMessageId != nil, let m = replaceMsg { return m }
-            if let id = anchorMessageId, let m = session.messages.first(where: { $0.id == id && !$0.excludeFromContext }) { return m }
-            return session.messages.last(where: { $0.role == "assistant" && !$0.excludeFromContext && !$0.content.isEmpty })
-                ?? session.messages.last(where: { $0.role == "assistant" && !$0.excludeFromContext })
-        }()
-        let anchorContent = anchorMsg?.content
-        let sessionCharacter = characters.first(where: { $0.id == session.characterId }) ?? currentCharacter
-        let sceneRaw = anchorMsg?.content ?? sessionCharacter?.scenario ?? sessionCharacter?.description ?? ""
-        let sceneText = GalleryEngine.stripSceneText(sceneRaw)
-        let characterName = sessionCharacter?.name ?? "角色"
-        let customInstruction = (customPrompt ?? galleryPrompt).trimmingCharacters(in: .whitespacesAndNewlines)
-
-        isGeneratingImage = true
-        galleryError = nil
-        galleryNotice = auto ? nil : "正在调用 \(modelName) 绘制画面…"
-        galleryRedrawingId = replaceMessageId
-        defer {
-            isGeneratingImage = false
-            galleryRedrawingId = nil
-        }
-
-        var plan: GalleryImagePlan
-        if let reuse = reusePrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !reuse.isEmpty {
-            plan = GalleryImagePlan(prompt: reuse, negative: nil, caption: replaceMsg?.imageMeta?.caption ?? "剧情配图")
-        } else if !customInstruction.isEmpty {
-            plan = GalleryImagePlan(prompt: customInstruction, negative: nil, caption: String(customInstruction.prefix(16)))
-        } else {
-            plan = await planImageAsync(
-                characterName: characterName,
-                userName: personaName,
-                sceneText: sceneText,
-                stylePrompt: galleryStylePrompt,
-                customInstruction: ""
-            )
-        }
-        if Task.isCancelled {
-            galleryError = nil
-            if !auto { galleryNotice = "已取消绘制。" }
-            return false
-        }
-        let merged = GalleryEngine.mergePrompt(plan: plan, stylePrompt: galleryStylePrompt, negativePrompt: galleryNegativePrompt)
-        let caption = plan.caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "剧情配图" : String(plan.caption.prefix(30))
-        let finalSize = GalleryEngine.sizes.contains(gallerySize) ? gallerySize : "1024x1024"
-        let finalQuality = galleryQuality == "默认" ? "" : galleryQuality
-
-        do {
-            let generated: GalleryGeneratedImage
-            if providerKind == .openai, let provider {
-                generated = try await GalleryEngine.generate(
-                    provider: provider,
-                    model: modelName,
-                    apiKey: key,
-                    prompt: merged.prompt,
-                    size: finalSize,
-                    quality: finalQuality
-                )
-            } else {
-                let endpoint: String
-                switch providerKind {
-                case .comfyui: endpoint = galleryComfyEndpoint
-                case .novelai: endpoint = galleryNovelAIEndpoint.isEmpty ? galleryImageCustomEndpoint : galleryNovelAIEndpoint
-                case .gemini: endpoint = galleryGeminiEndpoint.isEmpty ? galleryImageCustomEndpoint : galleryGeminiEndpoint
-                case .customHTTP: endpoint = galleryImageCustomEndpoint
-                case .openai: endpoint = provider?.baseURL ?? ""
-                }
-                let refPath = galleryComfyReferenceImagePath.trimmingCharacters(in: .whitespacesAndNewlines)
-                let refData = !refPath.isEmpty ? try? Data(contentsOf: URL(fileURLWithPath: refPath)) : nil
-                let cfg = ImageProviderConfig(
-                    kind: providerKind,
-                    endpoint: endpoint,
-                    apiKey: key,
-                    model: providerKind == .comfyui ? (galleryComfyModel.isEmpty ? modelName : galleryComfyModel) : (modelName.isEmpty ? "image" : modelName),
-                    workflowJSON: galleryComfyWorkflow,
-                    customBodyTemplate: galleryImageCustomBody,
-                    negativePrompt: galleryNegativePrompt,
-                    size: finalSize,
-                    quality: finalQuality,
-                    referenceImageData: refData,
-                    referenceImageFilename: refPath.isEmpty ? "reference.png" : URL(fileURLWithPath: refPath).lastPathComponent,
-                    referenceImageName: "",
-                    loraName: galleryComfyLoRAName.trimmingCharacters(in: .whitespacesAndNewlines),
-                    loraStrength: galleryComfyLoRAStrength
-                )
-                generated = try await ImageProviderEngine.generate(cfg, prompt: merged.prompt, negative: galleryNegativePrompt)
-            }
-            guard let live = sessions.first(where: { $0.key == session.key }), !live.isArchived else {
-                if !auto { galleryError = "目标会话已被删除或归档，这张配图已丢弃。" }
-                return false
-            }
-            if let anchorId = anchorMsg?.id, anchorId != (replaceMessageId ?? ""),
-               let liveAnchor = live.messages.first(where: { $0.id == anchorId }),
-               liveAnchor.content != anchorContent {
-                if !auto { galleryError = "生成期间原剧情已变更，这张配图已丢弃。" }
-                return false
-            }
-            guard let (ref, url) = try saveGalleryImage(generated) else {
-                throw GalleryEngineError.server("无法写入 media 目录。")
-            }
-            let meta = MessageImageMeta(prompt: merged.prompt, model: modelName, size: finalSize, negativePrompt: merged.negative ?? "", caption: caption)
-            let now = FormattingHelpers.nowISO()
-            if let replaceId = replaceMessageId, live.messages.contains(where: { $0.id == replaceId }) {
-                mutateSession(key: session.key) { s in
-                    guard let idx = s.messages.firstIndex(where: { $0.id == replaceId }) else { return }
-                    s.messages[idx].imageRefs = [ref]
-                    s.messages[idx].imageURLs = [url]
-                    s.messages[idx].imageMeta = meta
-                    s.messages[idx].content = "🎨 \(caption)"
-                    s.updatedAt = now
-                }
-            } else {
-                let msg = ChatMessage(
-                    id: "msg-\(UUID().uuidString.lowercased())",
-                    role: "assistant",
-                    content: "🎨 \(caption)",
-                    createdAt: now,
-                    imageURLs: [url],
-                    imageRefs: [ref],
-                    imageMeta: meta,
-                    excludeFromContext: true
-                )
-                mutateSession(key: session.key) { s in
-                    s.messages.append(msg)
-                    s.updatedAt = now
-                }
-            }
-            _ = persistSession(key: session.key)
-            if autoCaptionImages || session.autoCaptionImages {
-                let targetId = replaceMessageId ?? live.messages.last(where: { !$0.imageURLs.isEmpty })?.id ?? ""
-                if !targetId.isEmpty {
-                    Task { [weak self] in await self?.captionImage(messageId: targetId, overrideSessionKey: session.key) }
-                }
-            }
-            galleryError = nil
-            if !auto { galleryNotice = "已生成配图「\(caption)」并保存到本地 media。" }
-            return true
-        } catch {
-            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
-                galleryError = nil
-                galleryNotice = auto ? nil : "已取消绘制。"
-                return false
-            }
-            galleryNotice = nil
-            galleryError = "配图生成失败：\(error.localizedDescription)"
-            return false
-        }
-    }
-
-    private func planImageAsync(characterName: String, userName: String, sceneText: String, stylePrompt: String, customInstruction: String) async -> GalleryImagePlan {
-        let fallback = GalleryEngine.fallbackPlan(sceneText: sceneText)
-        let plannerModel = plannerModelChoice()
-        guard !plannerModel.isEmpty, let provider = providerForModel(plannerModel) else { return fallback }
-        let key = resolveAPIKey(for: provider)
-        if provider.protocolName.lowercased() != "ollama" && key.trimmingCharacters(in: .whitespaces).isEmpty && !isLocalBaseURL(provider.baseURL) { return fallback }
-        let cfg = ChatStreamConfig(
-            provider: provider,
-            apiKey: key,
-            model: plannerModel,
-            temperature: 0.6,
-            topP: 0.95,
-            maxTokens: 900,
-            stream: false,
-            reasoningMode: nil,
-            reasoningEffort: nil,
-            thinkingBudget: nil
-        )
-        do {
-            let raw = try await ChatEngine.complete(config: cfg, messages: GalleryEngine.plannerMessages(
-                characterName: characterName,
-                userName: userName,
-                sceneText: sceneText,
-                stylePrompt: stylePrompt,
-                customInstruction: customInstruction
-            ))
-            return GalleryEngine.parsePlan(raw, fallbackScene: sceneText)
-        } catch {
-            return fallback
-        }
-    }
-
-    private func saveGalleryImage(_ image: GalleryGeneratedImage) throws -> (ref: String, url: URL)? {
-        let mediaDir = dataDirectory.appendingPathComponent("media")
-        try FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)
-        let ext = GalleryEngine.fileExtension(forMime: image.mimeType)
-        let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(16)
-        let rand = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(4))
-        let filename = "\(token)-\(rand).\(ext)"
-        let url = mediaDir.appendingPathComponent(filename)
-        try image.data.write(to: url, options: .atomic)
-        return ("media://\(filename)", url)
-    }
 
     // MARK: - 外观
 

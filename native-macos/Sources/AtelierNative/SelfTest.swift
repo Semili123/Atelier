@@ -469,7 +469,8 @@ enum SelfTest {
         let idxDesc = stSys.range(of: "ST角色描述")?.lowerBound
         let idxAfter = stSys.range(of: "角色后内容")?.lowerBound
         let orderOK = (idxBefore != nil && idxDesc != nil && idxAfter != nil) ? (idxBefore! < idxDesc! && idxDesc! < idxAfter!) : false
-        check(orderOK && stSys.contains("作者注A") && stSys.contains("作者注顶内容") && !stSys.contains("Jailbreak"), "ST 标记装配：worldInfoBefore → charDescription → worldInfoAfter 且 jailbreak 标记不泄漏正文")
+        // P1-07：作者注统一走深度注入（位于聊天轮次而非首条 system），因此检查完整消息流。
+        check(orderOK && stAll.contains("作者注A") && stAll.contains("作者注顶内容") && !stSys.contains("Jailbreak"), "ST 标记装配：worldInfoBefore → charDescription → worldInfoAfter，作者注按深度注入且 jailbreak 标记不泄漏正文")
         check(stAll.contains("预设深度块X") && stAll.contains("深度世界内容") && !stAll.contains("仅继续内容") && stBuilt.matchedLoreTitles.contains("深度世界"), "预设注入位置=1 块与世界书 position=4 进入深度注入，普通生成过滤仅继续触发词条")
         // 深度块应位于聊天轮次中（不是 system 消息）
         let stDepthTurns = stBuilt.messages.dropFirst().map { $0.role + ":" + $0.content }
@@ -695,7 +696,7 @@ enum SelfTest {
             let shards = pkg["shards"] as? [String: Any]
             check((pkg["format"] as? String) == "atelier-backup" && JSONField.int(pkg["version"], default: 0) == 1 && pkg["state"] == nil && (shards?["meta.json"] != nil) && (shards?["library.json"] != nil), "备份包导出格式 atelier-backup v1（shards base64、无旧 state）")
             let importedOK = store.importBackup(from: tempBackupURL)
-            check(importedOK && store.currentSession != nil && store.loadError == nil, "备份包导入校验、自动安全备份并重新加载成功")
+            check(importedOK && store.currentSession != nil && store.loadError == nil, "备份包导入校验、自动安全备份并重新加载成功（\(store.statusBanner ?? "")）")
         } else { check(false, "备份包导出格式 atelier-backup v1（shards base64、无旧 state）") }
         if let sk = store.selectedSessionKey, let path = store.sessionFilePathByKey[sk] {
             try? FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(8)], ofItemAtPath: path)

@@ -598,21 +598,48 @@ enum ChatEngine {
     // MARK: - 非流式完整响应
 
     static func complete(config: ChatStreamConfig, messages: [ChatTurnMessage]) async throws -> String {
+        try await completeWithUsage(config: config, messages: messages).text
+    }
+
+    /// P2-01：非流式完整响应并解析 usage（OpenAI / Anthropic / Ollama / Gemini 兼容字段）。
+    static func completeWithUsage(config: ChatStreamConfig, messages: [ChatTurnMessage]) async throws -> ChatCompletionResult {
         let proto = config.provider.protocolName.lowercased()
+        var usage: (input: Int, output: Int)? = nil
+        let onUsage: (Int, Int) -> Void = { input, output in
+            if input > 0 || output > 0 { usage = (input: input, output: output) }
+        }
+        let text: String
         switch proto {
         case "openai", "":
-            return try await completeOpenAI(config: config, messages: messages)
+            text = try await completeOpenAI(config: config, messages: messages, onUsage: onUsage)
         case "ollama":
-            return try await completeOllama(config: config, messages: messages)
+            text = try await completeOllama(config: config, messages: messages, onUsage: onUsage)
         case "anthropic":
-            return try await completeAnthropic(config: config, messages: messages)
+            text = try await completeAnthropic(config: config, messages: messages, onUsage: onUsage)
         case "deepseek", "openrouter", "azure":
-            return try await ProviderAdapters.completeOpenAICompatible(config: config, messages: messages)
+            text = try await ProviderAdapters.completeOpenAICompatible(config: config, messages: messages, onUsage: onUsage)
         case "gemini", "vertex":
-            return try await ProviderAdapters.completeGemini(config: config, messages: messages)
+            text = try await ProviderAdapters.completeGemini(config: config, messages: messages, onUsage: onUsage)
         default:
             throw ChatEngineError.unsupportedProtocol(config.provider.protocolName)
         }
+        return ChatCompletionResult(text: text, usage: usage)
+    }
+
+    /// 从非流式响应 JSON 中提取 Token 用量；兼容 OpenAI / Anthropic / Ollama / Gemini 字段。
+    static func extractUsageTokens(from data: Data) -> (input: Int, output: Int)? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let usage = obj["usage"] as? [String: Any] {
+            let input = JSONField.int(usage["prompt_tokens"] ?? usage["input_tokens"] ?? usage["input"], default: 0)
+            let output = JSONField.int(usage["completion_tokens"] ?? usage["output_tokens"] ?? usage["output"], default: 0)
+            if input > 0 || output > 0 { return (input, output) }
+        }
+        if let meta = obj["usageMetadata"] as? [String: Any] {
+            let input = JSONField.int(meta["promptTokenCount"], default: 0)
+            let output = JSONField.int(meta["candidatesTokenCount"], default: 0)
+            if input > 0 || output > 0 { return (input, output) }
+        }
+        return nil
     }
 
     private static func completionData(for request: URLRequest) async throws -> Data {
@@ -752,7 +779,7 @@ enum ChatEngine {
         return result
     }
 
-    private static func completeOpenAI(config: ChatStreamConfig, messages: [ChatTurnMessage]) async throws -> String {
+    private static func completeOpenAI(config: ChatStreamConfig, messages: [ChatTurnMessage], onUsage: ((Int, Int) -> Void)? = nil) async throws -> String {
         guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
         let url = try ProviderAdapters.openAIChatURL(base: config.provider.baseURL, proto: config.provider.protocolName, model: config.model)
         var req = URLRequest(url: url)
@@ -763,10 +790,11 @@ enum ChatEngine {
         if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         req.httpBody = try JSONSerialization.data(withJSONObject: buildOpenAIBody(config: config, messages: messages))
         let data = try await completionData(for: req)
+        if let u = extractUsageTokens(from: data) { onUsage?(u.input, u.output) }
         return try parseOpenAICompletion(data)
     }
 
-    private static func completeOllama(config: ChatStreamConfig, messages: [ChatTurnMessage]) async throws -> String {
+    private static func completeOllama(config: ChatStreamConfig, messages: [ChatTurnMessage], onUsage: ((Int, Int) -> Void)? = nil) async throws -> String {
         var base = try normalizedBase(config.provider.baseURL)
         guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
         if base.lowercased().hasSuffix("/v1") { base = String(base.dropLast(3)) }
@@ -778,10 +806,11 @@ enum ChatEngine {
         if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         req.httpBody = try JSONSerialization.data(withJSONObject: buildOllamaBody(config: config, messages: messages))
         let data = try await completionData(for: req)
+        if let u = extractUsageTokens(from: data) { onUsage?(u.input, u.output) }
         return try parseOllamaCompletion(data)
     }
 
-    private static func completeAnthropic(config: ChatStreamConfig, messages: [ChatTurnMessage]) async throws -> String {
+    private static func completeAnthropic(config: ChatStreamConfig, messages: [ChatTurnMessage], onUsage: ((Int, Int) -> Void)? = nil) async throws -> String {
         guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
         let url = try anthropicMessagesURL(base: config.provider.baseURL)
         var req = URLRequest(url: url)
@@ -792,8 +821,15 @@ enum ChatEngine {
         if !key.isEmpty { req.setValue(key, forHTTPHeaderField: "x-api-key") }
         req.httpBody = try JSONSerialization.data(withJSONObject: buildAnthropicBody(config: config, messages: messages))
         let data = try await completionData(for: req)
+        if let u = extractUsageTokens(from: data) { onUsage?(u.input, u.output) }
         return try parseAnthropicCompletion(data)
     }
+}
+
+/// P2-01：非流式回复正文与 Token 用量。
+struct ChatCompletionResult {
+    let text: String
+    let usage: (input: Int, output: Int)?
 }
 
 // MARK: - 工具调用（OpenAI function calling）

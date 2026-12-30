@@ -50,4 +50,83 @@ final class SmokeTests: XCTestCase {
         // sticky 从下标 0 锚定：首字符不是 a，因此不匹配、不替换。
         XCTAssertEqual(out, "baaa")
     }
+
+    // P1-09：STScript 文本/逻辑/触发命令回归测试。
+    func testSTScriptTextLogicAndTriggerCommands() {
+        let ctx = StScriptContext()
+        let r1 = StScriptEngine.run("/setvar x hello | /uppercase | /setvar up {{pipe}}", context: ctx)
+        XCTAssertTrue(r1.ok, "errors=\(r1.errors)")
+        XCTAssertEqual(r1.chatVariables["up"], "HELLO")
+
+        let r2 = StScriptEngine.run("/if 2 > 1 { /send yes } /else { /send no }", context: ctx)
+        XCTAssertTrue(r2.ok, "errors=\(r2.errors)")
+        XCTAssertEqual(r2.actions, [.send("yes")])
+
+        let r3 = StScriptEngine.run("/trigger", context: ctx)
+        XCTAssertTrue(r3.ok)
+        XCTAssertEqual(r3.actions, [.trigger])
+
+        let r4 = StScriptEngine.run("/setvar n abc | /length | /reverse | /concat {{pipe}}x", context: ctx)
+        XCTAssertTrue(r4.ok, "errors=\(r4.errors)")
+        XCTAssertEqual(r4.pipe, "3x")
+
+        let r5 = StScriptEngine.run("/not true", context: ctx)
+        XCTAssertTrue(r5.ok)
+        XCTAssertEqual(r5.pipe, "false")
+
+        let r6 = StScriptEngine.run("/choose alpha beta gamma", context: ctx)
+        XCTAssertTrue(r6.ok)
+        XCTAssertTrue(["alpha", "beta", "gamma"].contains(r6.pipe))
+
+        let r7 = StScriptEngine.run("/totallyunknowncmd", context: ctx)
+        XCTAssertFalse(r7.ok)
+        XCTAssertTrue(r7.errors.first?.contains("暂不支持") == true)
+    }
+
+    // P2-01：非流式响应 Token 用量解析（OpenAI / Anthropic / Ollama / Gemini）。
+    func testUsageTokenExtraction() throws {
+        func parse(_ json: String) -> (input: Int, output: Int)? {
+            ChatEngine.extractUsageTokens(from: Data(json.utf8))
+        }
+        let openai = parse(#"{"usage":{"prompt_tokens":12,"completion_tokens":7}}"#)
+        XCTAssertEqual(openai?.input, 12)
+        XCTAssertEqual(openai?.output, 7)
+        let anthropic = parse(#"{"usage":{"input_tokens":5,"output_tokens":3}}"#)
+        XCTAssertEqual(anthropic?.input, 5)
+        XCTAssertEqual(anthropic?.output, 3)
+        let gemini = parse(#"{"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":4}}"#)
+        XCTAssertEqual(gemini?.input, 9)
+        XCTAssertEqual(gemini?.output, 4)
+        XCTAssertNil(parse(#"{"content":"no usage"}"#))
+    }
+
+    // P0-08：导出保留原扩展字段，同时产出 V2 与真正的 V3（chara_card_v3）数据。
+    func testCardExportPreservesExtensionsAndV3Spec() throws {
+        let card = CharacterCard(
+            id: "card-export-test", name: "阿雨", description: "desc", personality: "沉静", scenario: "雨夜",
+            firstMessage: "你好", alternateGreetings: [], tags: [], avatarURL: nil, portraitURL: nil,
+            loreEntries: [], creatorNotes: "", externalCreator: "原作者",
+            externalExtensionsJSON: #"{"expressions":{"happy":"a.png"},"depth_prompt":{"prompt":"旧提示","depth":9}}"#
+        )
+        let v2 = CardTools.exportDict(for: card)
+        let v2Data = try XCTUnwrap(v2["data"] as? [String: Any])
+        let v2Ext = try XCTUnwrap(v2Data["extensions"] as? [String: Any])
+        XCTAssertNotNil(v2Ext["expressions"])
+        XCTAssertEqual(v2Data["creator"] as? String, "原作者")
+        let v3 = CardTools.exportV3Dict(for: card)
+        XCTAssertEqual(v3["spec"] as? String, "chara_card_v3")
+        XCTAssertEqual(v3["spec_version"] as? String, "3.0")
+        let v3Data = try XCTUnwrap(v3["data"] as? [String: Any])
+        XCTAssertEqual(v3Data["name"] as? String, "阿雨")
+    }
+
+    // P1-04：世界书递归扫描默认关闭、显式开启时递归命中。
+    func testWorldEngineRecursionFlag() {
+        let base = LoreEntry(id: "b", title: "基础", keys: [], content: "BASE_ENTRY", constant: true)
+        let recursive = LoreEntry(id: "r", title: "递归条目", keys: ["BASE_ENTRY"], content: "RECURSED_ENTRY")
+        let off = WorldEngine.resolve(entries: [base, recursive], scanText: "user: 你好", vectorQuery: "", vectorEnabled: false, tokenBudget: 4000, messageCount: 1, recursive: false)
+        let on = WorldEngine.resolve(entries: [base, recursive], scanText: "user: 你好", vectorQuery: "", vectorEnabled: false, tokenBudget: 4000, messageCount: 1, recursive: true)
+        XCTAssertFalse(off.selected.contains(where: { $0.content.contains("RECURSED_ENTRY") }))
+        XCTAssertTrue(on.selected.contains(where: { $0.content.contains("RECURSED_ENTRY") }))
+    }
 }

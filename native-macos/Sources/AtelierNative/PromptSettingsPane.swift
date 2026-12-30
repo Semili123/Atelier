@@ -81,6 +81,9 @@ struct PromptSettingsPane: View {
     @State private var draftRepetitionPenalty: Double = 1.0
     @State private var draftSeedText: String = ""
     @State private var draftStopText: String = ""
+    @State private var draftMaxTokensText: String = ""
+    @State private var draftAuthorNoteDepth: Int = 4
+    @State private var draftAuthorNoteRole: String = "system"
     @State private var draftInjectStyleBlock: Bool = true
     @State private var editingItem: PresetPromptItem? = nil
     @State private var pendingDelete: PresetInfo? = nil
@@ -399,6 +402,9 @@ struct PromptSettingsPane: View {
                     SettingsTag(text: "\(preset.prompts.filter { $0.enabled }.count) 个提示词块", color: .secondary)
                     SettingsTag(text: "温度 \(String(format: "%.2f", preset.temperature))", color: .secondary)
                     SettingsTag(text: "Top P \(String(format: "%.2f", preset.topP))", color: .secondary)
+                    if preset.maxTokens > 0 {
+                        SettingsTag(text: "最大输出 \(preset.maxTokens)", color: .secondary)
+                    }
                     Spacer(minLength: 0)
                 }
                 HStack(spacing: 8) {
@@ -605,6 +611,11 @@ struct PromptSettingsPane: View {
                         .textFieldStyle(.plain)
                         .settingsFieldBackground()
                 }
+                fieldRow("最大输出") {
+                    TextField("", text: $draftMaxTokensText, prompt: Text("留空或 0 表示使用渠道默认；上限 131072"))
+                        .textFieldStyle(.plain)
+                        .settingsFieldBackground()
+                }
                 fieldRow("上下文预算") {
                     HStack(spacing: 10) {
                         Slider(value: $draftBudgetRatio, in: 0.15...0.70, step: 0.05)
@@ -643,6 +654,27 @@ struct PromptSettingsPane: View {
                         .frame(minHeight: 58)
                         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(nsColor: .textBackgroundColor)))
                         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color(nsColor: .separatorColor).opacity(0.75), lineWidth: 1))
+                }
+                fieldRow("作者注深度") {
+                    HStack(spacing: 10) {
+                        Stepper(value: $draftAuthorNoteDepth, in: 0...100) {
+                            Text("\(draftAuthorNoteDepth)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Text("插入到距对话末尾第 \(draftAuthorNoteDepth) 条消息处（0 表示最末）")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                fieldRow("作者注角色") {
+                    Picker("", selection: $draftAuthorNoteRole) {
+                        Text("system（系统）").tag("system")
+                        Text("user（玩家）").tag("user")
+                        Text("assistant（角色）").tag("assistant")
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
                 }
             }
         }
@@ -899,6 +931,9 @@ struct PromptSettingsPane: View {
         draftRepetitionPenalty = p.repetitionPenalty
         draftSeedText = p.seed.map(String.init) ?? ""
         draftStopText = p.stopSequences.joined(separator: " | ")
+        draftMaxTokensText = p.maxTokens > 0 ? String(p.maxTokens) : ""
+        draftAuthorNoteDepth = max(0, min(100, p.authorNoteDepth))
+        draftAuthorNoteRole = ["system", "user", "assistant"].contains(p.authorNoteRole) ? p.authorNoteRole : "system"
         draftInjectStyleBlock = true
     }
 
@@ -912,6 +947,8 @@ struct PromptSettingsPane: View {
     private func saveDraft(_ preset: PresetInfo) {
         let seedTrimmed = draftSeedText.trimmingCharacters(in: .whitespacesAndNewlines)
         let parsedSeed: Int? = seedTrimmed.isEmpty ? nil : Int(seedTrimmed)
+        let maxTokensTrimmed = draftMaxTokensText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedMaxTokens = max(0, min(131072, Int(maxTokensTrimmed) ?? 0))
         let ok = store.updatePreset(preset.id) { p in
             p.name = draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? p.name : draftName.trimmingCharacters(in: .whitespacesAndNewlines)
             p.temperature = draftTemperature
@@ -923,6 +960,9 @@ struct PromptSettingsPane: View {
             p.repetitionPenalty = draftRepetitionPenalty
             p.seed = parsedSeed
             p.stopSequences = parseStopSequences(draftStopText)
+            p.maxTokens = parsedMaxTokens
+            p.authorNoteDepth = max(0, min(100, draftAuthorNoteDepth))
+            p.authorNoteRole = ["system", "user", "assistant"].contains(draftAuthorNoteRole) ? draftAuthorNoteRole : "system"
             p.systemPrompt = draftSystemPrompt
             p.authorNote = draftAuthorNote
             p.usePresetSampling = draftUseSampling

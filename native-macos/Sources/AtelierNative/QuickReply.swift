@@ -299,6 +299,11 @@ extension Store {
                 regenerateLast(extraInstruction: pendingExtra.joined(separator: "\n"))
                 pendingExtra.removeAll()
                 triggered = true
+            case .trigger:
+                guard !triggered, !isGenerating else { truncated = true; break }
+                triggerGeneration(extraInstruction: pendingExtra.joined(separator: "\n"))
+                pendingExtra.removeAll()
+                triggered = true
             case .abort:
                 stopGenerating()
             }
@@ -308,7 +313,7 @@ extension Store {
         }
         let note: String
         if isGenerating && !triggered && actions.contains(where: { action in
-            switch action { case .send, .continueGeneration, .impersonate, .regenerate: return true; default: return false }
+            switch action { case .send, .continueGeneration, .impersonate, .regenerate, .trigger: return true; default: return false }
         }) {
             note = "正在生成中，无法立即触发新的生成动作"
         } else if truncated {

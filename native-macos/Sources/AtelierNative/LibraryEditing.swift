@@ -194,7 +194,17 @@ extension Store {
             stopSequences: rawStops,
             regexScripts: RegexRuleCodec.parseRules(JSONField.dict(raw["extensions"])["regex_scripts"] ?? raw["regex_scripts"], idPrefix: "\(idPrefix)-regex"),
             postProcessing: JSONField.string(raw["post_processing"]).isEmpty ? JSONField.string(raw["postProcessing"]) : JSONField.string(raw["post_processing"]),
-            maxTokens: max(0, JSONField.int(raw["maxTokens"] ?? raw["max_tokens"] ?? raw["openai_max_tokens"], default: 0))
+            maxTokens: max(0, JSONField.int(raw["maxTokens"] ?? raw["max_tokens"] ?? raw["openai_max_tokens"], default: 0)),
+            authorNoteDepth: max(0, JSONField.int((raw["authorNote"] as? [String: Any])?["depth"] ?? (raw["author_note"] as? [String: Any])?["depth"], default: 4)),
+            authorNoteRole: {
+                let an = (raw["authorNote"] as? [String: Any]) ?? (raw["author_note"] as? [String: Any]) ?? [:]
+                if let s = an["role"] as? String, !s.isEmpty { return s }
+                switch JSONField.int(an["role"], default: 0) {
+                case 1: return "user"
+                case 2: return "assistant"
+                default: return "system"
+                }
+            }()
         )
     }
 
@@ -241,7 +251,7 @@ extension Store {
             "temperature": preset.temperature,
             "top_p": preset.topP,
             "systemPrompt": preset.systemPrompt,
-            "authorNote": ["content": preset.authorNote],
+            "authorNote": ["content": preset.authorNote, "depth": preset.authorNoteDepth, "role": preset.authorNoteRole],
             "prompts": promptDicts,
             "prompt_order": [["character_id": 100001, "order": orderItems]],
             "worldInfo": preset.worldEntries.map { loreToDict($0) },

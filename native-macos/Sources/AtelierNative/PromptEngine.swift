@@ -33,6 +33,8 @@ enum PromptEngine {
         var loreBudgetRatio: Double = 0.25
         /// 单轮最多注入的世界书条目数。
         var loreMaxEntries: Int = 24
+        /// P1-04：酒馆全局递归扫描开关（默认关）
+        var loreRecursive: Bool = false
         /// normal / continue / impersonate / swipe / regenerate / quiet
         var generationType: String = "normal"
         /// 已结算的 MVU 变量快照（由 MvuEngine.buildContextPrompt 生成）
@@ -185,13 +187,14 @@ enum PromptEngine {
             groupScoringSeed: scanText,
             model: model,
             historyTexts: cleanHistory.map { MessageTextSanitizer.displayText($0.content) },
-            scanDepth: scanDepth)
+            scanDepth: scanDepth,
+            recursive: input.loreRecursive)
         let matchedTitles = world.selected.map { $0.title }
 
         func loreText(_ entries: [LoreEntry]) -> String {
             entries.map { e -> String in
                 let expanded = expand(e.content)
-                let ruled = RegexTextEngine.applyWorldbook(expanded, rules: effectiveRules, depth: 0, charName: cardName, userName: input.userName)
+                let ruled = RegexTextEngine.applyWorldbook(expanded, rules: effectiveRules, depth: max(0, e.depth), charName: cardName, userName: input.userName)
                 return "【\(e.title)】\(ruled)"
             }.joined(separator: "\n")
         }
@@ -268,9 +271,14 @@ enum PromptEngine {
         // P1-07：会话级作者注优先于预设；作者注默认按 ST @D 语义注入到历史深度 4（system 角色），而非顶部系统提示。
         let sessionAuthorRaw = input.sessionAuthorNote.trimmingCharacters(in: .whitespacesAndNewlines)
         let authorRaw = sessionAuthorRaw.isEmpty ? (preset?.authorNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : sessionAuthorRaw
+        let authorRole: String = {
+            let r = (preset?.authorNoteRole ?? "system").lowercased()
+            return (r == "user" || r == "assistant") ? r : "system"
+        }()
+        let authorDepth = max(0, preset?.authorNoteDepth ?? 4)
         let authorText = authorRaw.isEmpty ? "" : expand(authorRaw)
         let authorBlock = authorText.isEmpty ? "" : "[作者注]\n" + authorText
-        addSection("author", "作者注", authorBlock, detail: authorText.isEmpty ? "" : "深度 4 · system")
+        addSection("author", "作者注", authorBlock, detail: authorText.isEmpty ? "" : "深度 \(authorDepth) · \(authorRole)")
 
         // P2-10：扩展提示词与注入段共享同一 token 预算（totalBudget 的 3%，120..2000），按顺序先到先得。
         var extBudget = max(120, min(2000, totalBudget / 100 * 3))
@@ -323,7 +331,7 @@ enum PromptEngine {
             injectionBudget -= cost
             if inj.position == "depth" {
                 let role = inj.role.lowercased()
-                injectionDepthBlocks.append(InjectionBlock(content: secText, depth: max(0, inj.depth), role: (role == "user" || role == "assistant") ? role : "system", name: "注入 · \(inj.title)"))
+                injectionDepthBlocks.append(InjectionBlock(content: secText, depth: max(0, inj.depth), role: (role == "user" || role == "assistant") ? role : "system", name: "注入 · \(inj.title)", regexPlacement: 5))
             } else {
                 injectionSystemParts.append(secText)
                 addSection("injection-\(inj.id)", "注入 · \(inj.title)", secText, detail: "system · 优先级 \(inj.priority)")
@@ -366,6 +374,10 @@ enum PromptEngine {
         var preHistoryTurns: [ChatTurnMessage] = []
         var postHistoryTurns: [ChatTurnMessage] = []
         var depthBlocks: [InjectionBlock] = world.atDepth
+        // P1-07：作者注统一作为深度注入块（默认深度 4 / system，可由预设配置），不再落到顶部系统提示。
+        if !authorBlock.isEmpty {
+            depthBlocks.append(InjectionBlock(content: authorBlock, depth: authorDepth, role: authorRole, name: "作者注", regexPlacement: 5))
+        }
 
         if !hasCustomPromptFlow {
             // 旧式预设：保持既有顺序与文案，保证旧分片/旧测试完全兼容
@@ -378,7 +390,6 @@ enum PromptEngine {
             if !memoryBlock.isEmpty { systemParts.append(memoryBlock) }
             if !ragBlock.isEmpty { systemParts.append(ragBlock) }
             if !recallBlock.isEmpty { systemParts.append(recallBlock) }
-            if !authorBlock.isEmpty { depthBlocks.append(InjectionBlock(content: authorBlock, depth: 4, role: "system", name: "作者注")) }
             if !extText.isEmpty { systemParts.append(extText) }
             if !extraSystemBlock.isEmpty { systemParts.append(extraSystemBlock) }
             if !mvuBlock.isEmpty { systemParts.append(mvuBlock) }
@@ -396,7 +407,6 @@ enum PromptEngine {
             var sawCard = false
             var sawExamples = false
             var sawPersona = false
-            var sawAuthor = false
 
             func pushText(_ text: String) {
                 let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -431,8 +441,8 @@ enum PromptEngine {
                         pushText([loreBeforeChar, loreANTop].filter { !$0.isEmpty }.joined(separator: "\n"))
                     case "worldinfoafter", "world_info_after":
                         sawWorldAfter = true
-                        // P1-06：after 标记同时承载 position 1（角色后）、3（作者注底）与 5/6（示例前后）。
-                        pushText([loreAfterChar, loreANBottom, loreExampleTop, loreExampleBottom].filter { !$0.isEmpty }.joined(separator: "\n"))
+                        // P1-06：after 标记只承载 position 1（角色后）与 3（作者注底）；示例前后词条归 dialogueExamples。
+                        pushText([loreAfterChar, loreANBottom].filter { !$0.isEmpty }.joined(separator: "\n"))
                     case "worldinfodepth", "world_info_depth":
                         break
                     case "chardescription", "char_description":
@@ -444,10 +454,12 @@ enum PromptEngine {
                     case "personadescription", "persona_description":
                         sawPersona = true; pushText(personaBlock)
                     case "dialogueexamples", "dialogue_examples":
-                        sawExamples = true; pushText(exampleExpanded.isEmpty ? "" : "[示例对话]\n" + exampleExpanded)
+                        sawExamples = true
+                        // P1-06：示例前后（position 5/6）与示例对话一起放在 dialogueExamples 标记处。
+                        pushText([loreExampleTop, exampleExpanded.isEmpty ? "" : "[示例对话]\n" + exampleExpanded, loreExampleBottom].filter { !$0.isEmpty }.joined(separator: "\n"))
                     case "authornote", "author_note", "authornotetop", "author_note_top", "authornotebottom", "author_note_bottom":
-                        // P1-07：作者注统一走 depthBlocks 深度注入（默认深度 4，system 角色），这里不重复进顶部系统提示。
-                        sawAuthor = true
+                        // P1-07：作者注已统一加入 depthBlocks（按预设深度/角色），标记处不重复写入。
+                        break
                     case "jailbreak":
                         break
                     default:
@@ -464,7 +476,7 @@ enum PromptEngine {
                 }
                 if item.injectionPosition == 1 {
                     let role = item.role.lowercased() == "user" || item.role.lowercased() == "assistant" ? item.role.lowercased() : "system"
-                    depthBlocks.append(InjectionBlock(content: expanded, depth: max(0, item.injectionDepth), role: role, name: item.name.isEmpty ? "预设块" : item.name))
+                    depthBlocks.append(InjectionBlock(content: expanded, depth: max(0, item.injectionDepth), role: role, name: item.name.isEmpty ? "预设块" : item.name, regexPlacement: 5))
                     sections.append(PromptSectionDiag(id: "prompt-\(item.id)", name: "提示词块 · \(item.name)", chars: expanded.count, tokens: TokenEstimator.estimate(expanded, model: model), included: true, detail: "深度 \(item.injectionDepth) · \(role)"))
                     continue
                 }
@@ -480,16 +492,17 @@ enum PromptEngine {
                 if !sawWorldBefore && !loreANTop.isEmpty { pushText(loreANTop) }
                 if !sawWorldAfter && !loreAfterChar.isEmpty { pushText(loreAfterChar) }
                 if !sawWorldAfter && !loreANBottom.isEmpty { pushText(loreANBottom) }
-                if !sawWorldAfter && !loreExampleTop.isEmpty { pushText(loreExampleTop) }
-                if !sawWorldAfter && !loreExampleBottom.isEmpty { pushText(loreExampleBottom) }
             }
             if !sawCard && !cardBlock.isEmpty { pushText(cardBlock) }
-            if !sawExamples && !exampleExpanded.isEmpty { pushText("[示例对话]\n" + exampleExpanded) }
+            if !sawExamples {
+                // P1-06：即使示例正文为空，position 5/6 词条也要随示例标记一起补齐；未设标记时同样兜底。
+                let fallbackExamples = [loreExampleTop, exampleExpanded.isEmpty ? "" : "[示例对话]\n" + exampleExpanded, loreExampleBottom].filter { !$0.isEmpty }.joined(separator: "\n")
+                pushText(fallbackExamples)
+            }
             if !sawPersona && !personaBlock.isEmpty { pushText(personaBlock) }
             if !memoryBlock.isEmpty { pushText(memoryBlock) }
             if !ragBlock.isEmpty { pushText(ragBlock) }
             if !recallBlock.isEmpty { pushText(recallBlock) }
-            if !sawAuthor && !authorBlock.isEmpty { pushText(authorBlock) }
             if !extText.isEmpty { pushText(extText) }
             if !extraSystemBlock.isEmpty { pushText(extraSystemBlock) }
             if !mvuBlock.isEmpty { pushText(mvuBlock) }
@@ -528,7 +541,7 @@ enum PromptEngine {
         var injections: [InjectionBlock] = depthBlocks + injectionDepthBlocks
         let cardDepth = card?.depthPrompt.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !cardDepth.isEmpty {
-            injections.append(InjectionBlock(content: expand(cardDepth), depth: max(0, card?.depthPromptDepth ?? 4), role: WorldEngine.roleName(card?.depthPromptRole ?? 0), name: "角色卡深度提示"))
+            injections.append(InjectionBlock(content: expand(cardDepth), depth: max(0, card?.depthPromptDepth ?? 4), role: WorldEngine.roleName(card?.depthPromptRole ?? 0), name: "角色卡深度提示", regexPlacement: 5))
         }
         let cardPostHistory = card?.postHistoryInstructions.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let presetJailbreakRaw = jailbreakPromptItem?.content.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -556,7 +569,7 @@ enum PromptEngine {
         let baseTurnCount = chatTurns.count
         var pendingInjections: [PendingInjection] = []
         for (order, block) in injections.enumerated() {
-            let text = applyPromptRules(expand(block.content), rules: effectiveRules, role: block.role == "user" ? "user" : "assistant", depth: block.depth, identity: regexIdentity)
+            let text = applyPromptRules(expand(block.content), rules: effectiveRules, role: block.role, depth: block.depth, identity: regexIdentity, placementOverride: block.regexPlacement)
             guard !text.isEmpty else { continue }
             let target = max(0, min(baseTurnCount, baseTurnCount - max(0, block.depth)))
             pendingInjections.append(PendingInjection(text: text, role: block.role, target: target, order: order, block: block))
@@ -621,8 +634,17 @@ enum PromptEngine {
         )
     }
 
-    static func applyPromptRules(_ text: String, rules: [TextRule], role: String = "assistant", depth: Int, identity: RegexIdentity) -> String {
-        let placement = role == "user" ? 1 : (role == "reasoning" ? 6 : 2)
+    static func regexPlacement(forRole role: String) -> Int {
+        switch role.lowercased() {
+        case "user": return 1
+        case "assistant": return 2
+        case "reasoning": return 6
+        default: return 0
+        }
+    }
+
+    static func applyPromptRules(_ text: String, rules: [TextRule], role: String = "assistant", depth: Int, identity: RegexIdentity, placementOverride: Int? = nil) -> String {
+        let placement = placementOverride ?? regexPlacement(forRole: role)
         return RegexTextEngine.apply(text, rules: rules, placement: placement, depth: depth, isMarkdown: false, identity: identity)
     }
 }

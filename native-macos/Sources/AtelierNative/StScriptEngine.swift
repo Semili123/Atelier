@@ -8,6 +8,8 @@ enum StScriptAction: Equatable {
     case impersonate
     case regenerate
     case abort
+    /// P1-09：/trigger —— 不追加玩家消息，直接基于当前历史触发一楼回复。
+    case trigger
 }
 
 struct StScriptContext {
@@ -49,7 +51,11 @@ enum StScriptEngine {
         "/setvar", "/setlocalvar", "/setglobalvar", "/getvar", "/getlocalvar", "/getglobalvar",
         "/addvar", "/addlocalvar", "/addglobalvar", "/subvar", "/incvar", "/incglobalvar", "/decvar", "/decglobalvar",
         "/deletevar", "/deleteglobalvar", "/echo", "/if", "/else", "/pass", "/noop", "/return", "/comment", "/break",
-        "/send", "/sys", "/continue", "/impersonate", "/regenerate", "/abort"
+        "/send", "/sys", "/continue", "/impersonate", "/regenerate", "/abort",
+        // P1-09：补齐常用 STScript 文本/逻辑/随机/时间/生成命令。
+        "/true", "/false", "/not", "/and", "/or", "/length", "/uppercase", "/lowercase", "/trim", "/reverse",
+        "/concat", "/replace", "/match", "/choose", "/random", "/roll", "/time", "/date", "/datetime",
+        "/stop", "/swipe", "/trigger", "/gen", "/generate"
     ]
 
     /// 判断输入框文本是否属于可本地执行的 STScript 命令（避免把普通 /笑 等聊天文本误吞）。
@@ -210,6 +216,37 @@ enum StScriptEngine {
     }
 
     // MARK: - Helpers
+
+    private static func splitQuotedArgs(_ raw: String) -> [String] {
+        var out: [String] = []
+        var cur = ""
+        var quote: Character? = nil
+        var i = raw.startIndex
+        while i < raw.endIndex {
+            let ch = raw[i]
+            if let q = quote {
+                if ch == "\\", raw.index(after: i) < raw.endIndex {
+                    let n = raw[raw.index(after: i)]
+                    cur.append(n)
+                    i = raw.index(after: raw.index(after: i))
+                    continue
+                }
+                if ch == q { quote = nil } else { cur.append(ch) }
+                i = raw.index(after: i)
+                continue
+            }
+            if ch == "\"" || ch == "'" { quote = ch; i = raw.index(after: i); continue }
+            if ch == " " || ch == "\t" || ch == "\n" {
+                if !cur.isEmpty { out.append(cur); cur = "" }
+                i = raw.index(after: i)
+                continue
+            }
+            cur.append(ch)
+            i = raw.index(after: i)
+        }
+        if !cur.isEmpty { out.append(cur) }
+        return out
+    }
 
     private static func stripQuotes(_ s: String) -> String {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -448,6 +485,70 @@ enum StScriptEngine {
                         case "/regenerate": actions.append(.regenerate)
                         default: actions.append(.abort)
                         }
+                    case "/trigger", "/gen", "/generate":
+                        actions.append(.trigger)
+                    case "/stop":
+                        actions.append(.abort)
+                    case "/swipe":
+                        actions.append(.regenerate)
+                    case "/true":
+                        pipe = "true"
+                    case "/false":
+                        pipe = "false"
+                    case "/not":
+                        let v = raw.isEmpty ? pipe : stripQuotes(raw)
+                        pipe = truthy(v) ? "false" : "true"
+                    case "/and", "/or":
+                        let args = raw.isEmpty ? [pipe] : splitQuotedArgs(raw)
+                        let vals = args.isEmpty ? [pipe] : args
+                        let result = cmd == "/and" ? vals.allSatisfy(truthy) : vals.contains(where: truthy)
+                        pipe = result ? "true" : "false"
+                    case "/length":
+                        let t = raw.isEmpty ? pipe : stripQuotes(raw)
+                        pipe = String(t.count)
+                    case "/uppercase":
+                        pipe = (raw.isEmpty ? pipe : stripQuotes(raw)).uppercased()
+                    case "/lowercase":
+                        pipe = (raw.isEmpty ? pipe : stripQuotes(raw)).lowercased()
+                    case "/trim":
+                        pipe = (raw.isEmpty ? pipe : stripQuotes(raw)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    case "/reverse":
+                        pipe = String((raw.isEmpty ? pipe : stripQuotes(raw)).reversed())
+                    case "/concat":
+                        let args = splitQuotedArgs(raw)
+                        pipe = args.isEmpty ? pipe : args.joined(separator: "")
+                    case "/replace":
+                        let args = splitQuotedArgs(raw)
+                        guard args.count >= 2 else { throw ParseFailure(message: "/replace 需要旧文本与新文本两个参数") }
+                        pipe = pipe.replacingOccurrences(of: args[0], with: args[1])
+                    case "/match":
+                        let pattern = raw.isEmpty ? pipe : stripQuotes(raw)
+                        if pattern.isEmpty {
+                            pipe = ""
+                        } else {
+                            pipe = firstMatch(pipe, pattern: pattern)?.first ?? ""
+                        }
+                    case "/choose":
+                        let args = splitQuotedArgs(raw)
+                        pipe = args.randomElement() ?? ""
+                    case "/random":
+                        let args = splitQuotedArgs(raw).compactMap { Int($0) }
+                        if args.count >= 2 {
+                            let lo = min(args[0], args[1]), hi = max(args[0], args[1])
+                            pipe = String(Int.random(in: lo...hi))
+                        } else if args.count == 1 {
+                            pipe = String(Int.random(in: 0..<max(1, args[0])))
+                        } else {
+                            pipe = String(Int.random(in: 0...999999))
+                        }
+                    case "/roll":
+                        let expr = raw.isEmpty ? "1d6" : stripQuotes(raw)
+                        pipe = String(MacroEngine.rollDice(expr))
+                    case "/time", "/date", "/datetime":
+                        let f = DateFormatter()
+                        f.locale = Locale(identifier: "en_US_POSIX")
+                        f.dateFormat = cmd == "/time" ? "HH:mm:ss" : (cmd == "/date" ? "yyyy-MM-dd" : "yyyy-MM-dd HH:mm:ss")
+                        pipe = f.string(from: context.now)
                     case "/continueas":
                         // P1-09：不再静默伪装成 /continue；按 ST 语义明确报未实现，避免用户误以为切了角色。
                         throw ParseFailure(message: "/continueas 需要指定角色卡名，当前版本尚未实现；可先用 /impersonate 或直接续写")
@@ -458,7 +559,7 @@ enum StScriptEngine {
                             if !pluginOut.isEmpty { outputs.append(pluginOut) }
                             break
                         }
-                        throw ParseFailure(message: "暂不支持该 STScript 命令：\(cmd)（支持变量、加减、/if 条件块、/send、/sys、/continue、/impersonate、/regenerate、/abort、/echo、/return 与管道；灯下插件可通过 Atelier.command() 注册命令）")
+                        throw ParseFailure(message: "暂不支持该 STScript 命令：\(cmd)（支持变量、逻辑/文本/随机/时间命令、/if、/send、/sys、/continue、/trigger、/regenerate、/abort 等；灯下插件可通过 Atelier.command() 注册命令）")
                     }
                 }
             }

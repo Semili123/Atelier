@@ -1,17 +1,23 @@
 import Foundation
 import AppKit
 
-/// P2-12：开源发布版本的轻量更新检查（GitHub Releases API；仓库 slug 由用户在设置中填写，不内置远端/不自动安装）。
+/// P2-12：开源发布版本的轻量更新检查（GitHub Releases API；默认指向官方公开仓库，可在设置中改填自己的 fork，不自动安装）。
 @MainActor
 final class UpdateChecker: ObservableObject {
     static let shared = UpdateChecker()
     static let repoKey = "atelier.updateRepository"
+    /// 未在设置中显式保存仓库时使用的默认公开仓库。
+    static let defaultRepository = "Semili123/Atelier"
     @Published var checking = false
     @Published var statusText = ""
     @Published var latestURL: URL?
 
     var repository: String {
-        get { UserDefaults.standard.string(forKey: Self.repoKey) ?? "" }
+        get {
+            // 显式保存空字符串时尊重用户选择（关闭更新检查）；从未设置时回退官方仓库。
+            if let saved = UserDefaults.standard.string(forKey: Self.repoKey) { return saved }
+            return Self.defaultRepository
+        }
         set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.repoKey) }
     }
 

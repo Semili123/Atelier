@@ -225,7 +225,12 @@ extension Store {
             presencePenalty: src.presencePenalty,
             repetitionPenalty: src.repetitionPenalty,
             seed: src.seed,
-            stopSequences: src.stopSequences
+            stopSequences: src.stopSequences,
+            regexScripts: src.regexScripts,
+            postProcessing: src.postProcessing,
+            maxTokens: src.maxTokens,
+            authorNoteDepth: src.authorNoteDepth,
+            authorNoteRole: src.authorNoteRole
         )
         presets.append(copy)
         _ = persistLibrary()

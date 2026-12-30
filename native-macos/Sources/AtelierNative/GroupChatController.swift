@@ -18,7 +18,7 @@ extension Store {
             statusBanner = "创建群聊至少需要 2 名成员。"
             return nil
         }
-        let group = GroupInfo(id: "group-\(UUID().uuidString.lowercased().prefix(8))", name: trimmed, memberIds: memberIds, speakingMode: "roundRobin", currentSpeakerId: memberIds[0], combinedWorldBook: true, enableAllMembers: true)
+        let group = GroupInfo(id: "group-\(UUID().uuidString.lowercased().prefix(8))", name: trimmed, memberIds: memberIds, speakingMode: "roundRobin", currentSpeakerId: memberIds[0], combinedWorldBook: false, enableAllMembers: false, allowSelfResponses: false, scenarioOverride: "")
         groups.append(group)
         _ = persistMetaSettings()
         openGroupSession(group)
@@ -61,69 +61,114 @@ extension Store {
     }
 
     private func sessionLastSpeakerId(forGroup group: GroupInfo) -> String? {
-        guard let s = currentSession, s.characterId == "group:\(group.id)" else { return nil }
+        guard let s = currentSession, s.characterId == "group:\(group.id)" else { return group.currentSpeakerId.isEmpty ? nil : group.currentSpeakerId }
         let lastName = s.messages.last(where: { $0.role == "assistant" && !$0.excludeFromContext })?.speakerName ?? ""
-        return groupMembers(group).first(where: { $0.name == lastName })?.id ?? group.currentSpeakerId
+        return groupMembers(group).first(where: { $0.name == lastName })?.id ?? (group.currentSpeakerId.isEmpty ? nil : group.currentSpeakerId)
     }
 
-    private func chooseGroupSpeaker(_ group: GroupInfo, text: String, explicit: String?) -> CharacterCard? {
-        let members = groupMembers(group)
+    private func isMuted(_ member: CharacterCard, in group: GroupInfo) -> Bool {
+        group.mutedMemberIds.contains(member.id)
+    }
+
+    /// 点名识别：@名字 / 【名字】总是有效；requireAt=false 时允许裸名字（natural 用整词匹配）。
+    private func groupMentionedMember(in text: String, members: [CharacterCard], requireAt: Bool, wholeWord: Bool) -> CharacterCard? {
+        let sorted = members.sorted { $0.name.count > $1.name.count }
+        let ns = text as NSString
+        for m in sorted where !m.name.isEmpty {
+            if text.contains("@\(m.name)") || text.contains("【\(m.name)】") { return m }
+            if requireAt { continue }
+            if !wholeWord {
+                if text.contains(m.name) { return m }
+            } else if m.name.unicodeScalars.allSatisfy({ $0.isASCII }) {
+                let pat = "\\b\(NSRegularExpression.escapedPattern(for: m.name))\\b"
+                if let re = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]),
+                   re.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) != nil { return m }
+            } else if text.contains(m.name) {
+                return m
+            }
+        }
+        return nil
+    }
+
+    func chooseGroupSpeaker(_ group: GroupInfo, text: String, explicit: String?) -> CharacterCard? {
+        let allMembers = groupMembers(group)
+        // P1-18：静音成员不参与自动与点名选择。
+        let members = allMembers.filter { !isMuted($0, in: group) }
         guard !members.isEmpty else { return nil }
         if let explicit, let m = members.first(where: { $0.id == explicit }) { return m }
-        // @点名 或直接写出成员名
-        for m in members where text.contains("@\(m.name)") || text.contains("【\(m.name)】") { return m }
+        if let mentioned = groupMentionedMember(in: text, members: members, requireAt: true, wholeWord: false) { return mentioned }
         if group.speakingMode == "manual" {
-            return members.first(where: { $0.id == group.currentSpeakerId }) ?? members[0]
+            // P1-16：手动模式下仅 @点名 / 【名字】 / 强制点名触发，不再回退到 currentSpeakerId。
+            return nil
         }
-        // P1-18：补齐 random / natural / pooled 发言策略。
-        // random：按成员权重随机；natural：优先回应被提到名字/话题相关的成员，否则避开上一位；pooled：随机但尽量不连续同一人。
-        func weightedPick(_ candidates: [CharacterCard], seed: Int) -> CharacterCard {
+        if group.speakingMode == "natural" {
+            if let named = groupMentionedMember(in: text, members: members, requireAt: false, wholeWord: true) { return named }
+        } else if let named = groupMentionedMember(in: text, members: members, requireAt: false, wholeWord: false) {
+            return named
+        }
+        func talkativeness(_ m: CharacterCard) -> Int { max(0, min(100, group.memberTalkativeness[m.id] ?? 50)) }
+        func weightedPick(_ candidates: [CharacterCard]) -> CharacterCard {
             guard !candidates.isEmpty else { return members[0] }
-            let total = candidates.reduce(0) { $0 + max(1, group.memberWeights[$1.id] ?? 100) }
-            var draw = seed % max(1, total)
-            for m in candidates {
-                draw -= max(1, group.memberWeights[m.id] ?? 100)
+            let weights = candidates.map { max(1, group.memberWeights[$0.id] ?? 100) }
+            let total = weights.reduce(0, +)
+            var draw = Int.random(in: 0..<max(1, total))
+            for (i, m) in candidates.enumerated() {
+                draw -= weights[i]
                 if draw < 0 { return m }
             }
             return candidates[candidates.count - 1]
         }
-        let seed = abs((text + "|" + String(Date().timeIntervalSince1970 * 1000)).hashValue)
+        let lastId = sessionLastSpeakerId(forGroup: group)
         switch group.speakingMode {
-        case "random":
-            return weightedPick(members, seed: seed)
-        case "pooled":
-            let others = members.filter { $0.id != sessionLastSpeakerId(forGroup: group) }
-            return weightedPick(others.isEmpty ? members : others, seed: seed)
-        case "natural":
-            // 名称出现在文本中最长的成员优先（如“阿雨，你怎么看”）。
-            if let named = members.sorted(by: { $0.name.count > $1.name.count }).first(where: { !$0.name.isEmpty && text.contains($0.name) }) {
-                return named
-            }
-            let others = members.filter { $0.id != sessionLastSpeakerId(forGroup: group) }
-            return weightedPick(others.isEmpty ? members : others, seed: seed)
-        default:
-            break
-        }
-        if group.speakingMode == "roundRobin" || group.speakingMode == "auto" {
-            let orderedIds = GroupChatEngine.orderedMembers(group, memberIds: members.map { $0.id })
-            let ordered = orderedIds.compactMap { id in members.first(where: { $0.id == id }) }
+        case "roundRobin", "list":
+            // P1-18：严格按成员顺序绕过静音成员，currentSpeakerId 记录上一位实际发言者。
+            let ordered = group.memberIds.compactMap { id in members.first(where: { $0.id == id }) }
             guard !ordered.isEmpty else { return members.first }
             if let cur = ordered.firstIndex(where: { $0.id == group.currentSpeakerId }) {
-                let weights = Dictionary(uniqueKeysWithValues: ordered.enumerated().map { ($0.offset, group.memberWeights[$0.element.id] ?? 100) })
-                if group.speakingMode == "auto" || weights.values.contains(where: { $0 != 100 }) {
-                    let idx = GroupChatEngine.nextSpeakerIndex(current: cur, order: Array(ordered.indices), weights: weights, seed: text.count * 31 + ordered.count)
-                    return ordered[min(max(0, idx), ordered.count - 1)]
-                }
                 return ordered[(cur + 1) % ordered.count]
             }
             return ordered[0]
+        case "natural":
+            // 健谈度独立概率激活；无人激活时在可发言成员中随机兜底；默认避免连续自回复。
+            let base = members.filter { group.allowSelfResponses || $0.id != lastId }
+            let candidates = base.isEmpty ? members : base
+            let active = candidates.filter { m in
+                let t = talkativeness(m)
+                return t > 0 && Int.random(in: 0..<100) < t
+            }
+            return weightedPick(active.isEmpty ? candidates : active)
+        case "pooled":
+            // 上次玩家消息后尚未发言的成员优先。
+            let msgs = currentSession?.messages ?? []
+            let lastUserIdx = msgs.lastIndex(where: { $0.role == "user" }) ?? -1
+            let spokenAfter = Set(msgs.enumerated().filter { $0.offset > lastUserIdx && $0.element.role == "assistant" && !$0.element.excludeFromContext }.map { $0.element.speakerName })
+            var pool = members.filter { !spokenAfter.contains($0.name) }
+            if pool.isEmpty { pool = members.filter { group.allowSelfResponses || $0.id != lastId } }
+            return weightedPick(pool.isEmpty ? members : pool)
+        case "random", "auto":
+            let base = members.filter { group.allowSelfResponses || $0.id != lastId }
+            return weightedPick(base.isEmpty ? members : base)
+        default:
+            // 未知模式按顺序轮转兜底。
+            let ordered = group.memberIds.compactMap { id in members.first(where: { $0.id == id }) }
+            if let cur = ordered.firstIndex(where: { $0.id == group.currentSpeakerId }), ordered.count > 1 {
+                return ordered[(cur + 1) % ordered.count]
+            }
+            return ordered.first ?? members.first
         }
-        return members.first
     }
 
     func refreshGroupDiagnostics() {
-        guard let session = currentSession, let group = currentGroup, let speaker = chooseGroupSpeaker(group, text: "", explicit: nil) else {
-            statusBanner = "当前群聊没有可用成员。"
+        guard let session = currentSession, let group = currentGroup else {
+            statusBanner = "当前没有进行中的群聊会话。"
+            return
+        }
+        guard let speaker = chooseGroupSpeaker(group, text: "", explicit: nil) else {
+            if group.speakingMode == "manual" {
+                statusBanner = "群聊处于手动点名模式：请先 @成员名 或点击成员的「让TA发言」，再生成提示词诊断。"
+            } else {
+                statusBanner = "群聊没有可用成员（可能全部被静音，或成员角色卡已被删除）。"
+            }
             return
         }
         let built = buildGroupPrompt(group: group, session: session, speaker: speaker, history: session.messages)
@@ -180,27 +225,46 @@ extension Store {
 
     func buildGroupPrompt(group: GroupInfo, session: SessionItem, speaker: CharacterCard, history: [ChatMessage], extraInstruction: String = "") -> PromptBuilder.Result {
         let members = groupMembers(group)
-        var lines: [String] = []
-        for m in members {
-            var block = "【\(m.name)】"
-            if !m.description.isEmpty { block += "\n" + m.description }
-            if !m.personality.isEmpty { block += "\n性格：" + m.personality }
-            if !m.scenario.isEmpty { block += "\n背景：" + m.scenario }
-            if let extra = group.memberPersonas[m.id], !extra.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                block += "\n群聊人设补充：" + extra
-            }
-            lines.append(block)
-        }
-        // P1-17：enableAllMembers/combinedWorldBook 任一开启都合并全员世界书（原逻辑 enableAllMembers=true 反而清空）。
-        let mergedLore = (group.combinedWorldBook || group.enableAllMembers) ? members.flatMap { $0.loreEntries } : speaker.loreEntries
-        // 保留当前发言者自己的完整角色卡资料，群聊成员列表作为补充追加，不再用成员列表覆盖说话者本身。
+        // P1-17：默认 Swap —— 只保留当前发言者完整角色卡（description/personality/scenario/systemPrompt/示例/后置指令）。
+        // enableAllMembers 为 Join 模式：仅此时才把其他成员的 description/personality/scenario/人设补充/示例合并进来。
         var speakerDesc = speaker.description.trimmingCharacters(in: .whitespacesAndNewlines)
-        speakerDesc += (speakerDesc.isEmpty ? "" : "\n\n") + "群聊「\(group.name)」成员如下：\n" + lines.joined(separator: "\n\n")
+        if let extra = group.memberPersonas[speaker.id]?.trimmingCharacters(in: .whitespacesAndNewlines), !extra.isEmpty {
+            speakerDesc += (speakerDesc.isEmpty ? "" : "\n\n") + "群聊人设补充：" + extra
+        }
+        if group.enableAllMembers {
+            var otherBlocks: [String] = []
+            for m in members where m.id != speaker.id {
+                var parts: [String] = []
+                let d = m.description.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !d.isEmpty { parts.append(d) }
+                let p = m.personality.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !p.isEmpty { parts.append("性格：" + p) }
+                let s = m.scenario.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { parts.append("场景：" + s) }
+                if let extra = group.memberPersonas[m.id]?.trimmingCharacters(in: .whitespacesAndNewlines), !extra.isEmpty {
+                    parts.append("群聊人设补充：" + extra)
+                }
+                let ex = m.exampleDialogues.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !ex.isEmpty { parts.append("示例对话：\n" + ex) }
+                if !parts.isEmpty { otherBlocks.append("【\(m.name)】\n" + parts.joined(separator: "\n")) }
+            }
+            if !otherBlocks.isEmpty {
+                speakerDesc += (speakerDesc.isEmpty ? "" : "\n\n") + "[其他成员设定]\n" + otherBlocks.joined(separator: "\n\n")
+            }
+        }
+        // P1-17：combinedWorldBook 才合并全员世界书；否则只用当前发言者自己的世界书。
+        let mergedLore = group.combinedWorldBook ? members.flatMap { $0.loreEntries } : speaker.loreEntries
+        let overrideScenario = group.scenarioOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scenarioText: String = {
+            if !overrideScenario.isEmpty { return overrideScenario }
+            let own = speaker.scenario.trimmingCharacters(in: .whitespacesAndNewlines)
+            return own.isEmpty ? "多人角色群聊场景，当前发言者：\(speaker.name)" : own
+        }()
         let syntheticCard = CharacterCard(
             id: speaker.id, name: speaker.name,
             description: speakerDesc,
             personality: speaker.personality,
-            scenario: speaker.scenario.isEmpty ? "多人角色群聊场景，当前发言者：\(speaker.name)" : speaker.scenario,
+            scenario: scenarioText,
             firstMessage: speaker.firstMessage,
             alternateGreetings: speaker.alternateGreetings,
             tags: speaker.tags, avatarURL: speaker.avatarURL, portraitURL: speaker.portraitURL,
@@ -212,7 +276,7 @@ extension Store {
             characterVersion: speaker.characterVersion,
             sourceCharacterBookName: speaker.sourceCharacterBookName,
             regexScripts: speaker.regexScripts, externalDshTavernJSON: speaker.externalDshTavernJSON,
-            externalTavernHelperJSON: speaker.externalTavernHelperJSON, externalCreator: speaker.externalCreator
+            externalTavernHelperJSON: speaker.externalTavernHelperJSON, externalCreator: speaker.externalCreator, externalExtensionsJSON: speaker.externalExtensionsJSON
         )
         let basePreset = currentPreset ?? PresetInfo(id: "group-default", name: "群聊默认", temperature: 0.8, topP: 0.95, systemPrompt: PromptBuilder.defaultSystemPrompt, authorNote: "", worldEntries: [])
         var groupPreset = basePreset
@@ -237,7 +301,7 @@ extension Store {
             extensions: extensions, textRules: resolvedRegexRules(for: session), model: currentModelForSession,
             contextBudgetRatio: max(0.5, contextBudgetRatio), ragTopK: ragTopK,
             vectorEnabled: vectorSearchEnabled, sessionMessages: history,
-            loreScanDepth: loreScanDepth, loreBudgetRatio: loreBudgetRatio, loreMaxEntries: loreMaxEntries,
+            loreScanDepth: loreScanDepth, loreBudgetRatio: loreBudgetRatio, loreMaxEntries: loreMaxEntries, loreRecursive: loreRecursive,
             injections: activePromptInjections(for: session) + pluginManager.beforePromptInjections(),
             writingSkillBlock: fgSkillBlocks.block,
             writingSkillCatalog: fgSkillBlocks.catalog,
@@ -250,29 +314,17 @@ extension Store {
         guard !isGenerating else { return }
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, let session = currentSession, !session.isArchived, let group = currentGroup else { return }
-        guard let (provider, model, key) = validateProviderAndKey() else { return }
-        guard let speaker = chooseGroupSpeaker(group, text: text, explicit: explicitSpeakerId) else {
-            statusBanner = "群聊没有可用成员。"
-            return
-        }
-        // 推进轮询指针
-        let members = groupMembers(group)
-        if let idx = members.firstIndex(where: { $0.id == speaker.id }), group.speakingMode == "roundRobin" || group.speakingMode == "auto" {
-            var g = group
-            let orderedIds = GroupChatEngine.orderedMembers(group, memberIds: members.map { $0.id })
-            let ordered = orderedIds.compactMap { id in members.first(where: { $0.id == id }) }
-            if let oi = ordered.firstIndex(where: { $0.id == speaker.id }) {
-                g.currentSpeakerId = ordered[(oi + 1) % ordered.count].id
-            } else {
-                g.currentSpeakerId = members[(idx + 1) % members.count].id
-            }
-            updateGroup(g)
-        } else if group.currentSpeakerId != speaker.id {
-            var g = group; g.currentSpeakerId = speaker.id; updateGroup(g)
+        // P1-16：manual 模式允许文本 @点名；没有点名且没有 explicitSpeakerId 时只记录玩家消息。
+        let speaker = chooseGroupSpeaker(group, text: text, explicit: explicitSpeakerId)
+        var validated: (ProviderConfig, String, String)?
+        if speaker != nil {
+            guard let v = validateProviderAndKey() else { return }
+            validated = v
         }
         captureAutoCheckpoint("群聊发言前 · \(session.displayTitle)")
         let now = isoNowString()
-        let userMsg = ChatMessage(id: "msg-\(UUID().uuidString.lowercased())", role: "user", content: text, createdAt: now)
+        let attached = pendingUserImages
+        let userMsg = ChatMessage(id: "msg-\(UUID().uuidString.lowercased())", role: "user", content: text, createdAt: now, imageURLs: attached.map(\.url), imageRefs: attached.map(\.ref))
         mutateSession(key: session.key) { s in
             s.messages.append(userMsg)
             s.updatedAt = now
@@ -280,18 +332,47 @@ extension Store {
         }
         guard let updated = sessions.first(where: { $0.key == session.key }) else { return }
         _ = persistSession(key: session.key)
+        if !attached.isEmpty { pendingUserImages.removeAll() }
         pluginManager.emit("message_sent", payload: ["text": text, "messageId": userMsg.id, "role": "user"])
         emitSTEvent("message_sent", text: text, extra: ["messageId": userMsg.id])
         draftText = ""
-        // P1-16：manual 模式只记录玩家消息，需显式选择成员（@或指定 speaker）才生成回复。
-        if group.speakingMode == "manual" && explicitSpeakerId == nil {
-            statusBanner = "手动模式：已记录你的发言，请选择一位成员再让 TA 回复。"
+        guard let speaker, let (provider, model, key) = validated else {
+            statusBanner = group.speakingMode == "manual"
+                ? "手动模式：已记录你的发言，请输入 @成员名 / 【成员名】 点名，或点击「让TA发言」让某位成员回复。"
+                : "群聊没有可用成员（可能全部被静音），已记录你的发言。"
             promptDiagnostics = nil
             return
         }
-        let built = buildGroupPrompt(group: group, session: updated, speaker: speaker, history: updated.messages)
+        var g = group
+        g.currentSpeakerId = speaker.id
+        updateGroup(g)
+        let built = buildGroupPrompt(group: g, session: updated, speaker: speaker, history: updated.messages, extraInstruction: extraInstruction)
         promptDiagnostics = built.diagnostics
         pendingSpeakerName = speaker.name
+        beginGeneration(sessionKey: session.key, target: .append, prompt: built, provider: provider, model: model, apiKey: key)
+    }
+
+    /// P1-16：群聊「让TA发言」：有草稿时发送并指定该成员，无草稿时直接基于当前历史生成。
+    func forceGroupMemberReply(_ memberId: String) {
+        guard !isGenerating, let session = currentSession, !session.isArchived, let group = currentGroup else { return }
+        guard let member = groupMembers(group).first(where: { $0.id == memberId }) else { return }
+        if group.mutedMemberIds.contains(memberId) {
+            statusBanner = "成员「\(member.name)」已静音，请先取消静音再让其发言。"
+            return
+        }
+        let draft = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !draft.isEmpty {
+            sendGroupMessage(draft, explicitSpeakerId: memberId)
+            return
+        }
+        guard let (provider, model, key) = validateProviderAndKey() else { return }
+        var g = group
+        g.currentSpeakerId = memberId
+        updateGroup(g)
+        captureAutoCheckpoint("群聊点名发言前 · \(session.displayTitle)")
+        let built = buildGroupPrompt(group: g, session: session, speaker: member, history: session.messages)
+        promptDiagnostics = built.diagnostics
+        pendingSpeakerName = member.name
         beginGeneration(sessionKey: session.key, target: .append, prompt: built, provider: provider, model: model, apiKey: key)
     }
 }

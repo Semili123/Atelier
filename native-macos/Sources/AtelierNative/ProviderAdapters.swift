@@ -373,7 +373,7 @@ enum ProviderAdapters {
         if !pending.isEmpty { _ = try consume(pending.joined(separator: "\n")) }
     }
 
-    static func completeOpenAICompatible(config: ChatStreamConfig, messages: [ChatTurnMessage]) async throws -> String {
+    static func completeOpenAICompatible(config: ChatStreamConfig, messages: [ChatTurnMessage], onUsage: ((Int, Int) -> Void)? = nil) async throws -> String {
         let base = config.provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !base.isEmpty else { throw ChatEngineError.missingBaseURL }
         guard !config.model.trimmingCharacters(in: .whitespaces).isEmpty else { throw ChatEngineError.missingModel }
@@ -394,6 +394,7 @@ enum ProviderAdapters {
         guard (200...299).contains(http.statusCode) else {
             throw ChatEngineError.http(status: http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
         }
+        if let u = ChatEngine.extractUsageTokens(from: data) { onUsage?(u.input, u.output) }
         return try ChatEngine.parseOpenAICompletion(data)
     }
 
@@ -449,7 +450,7 @@ enum ProviderAdapters {
         if !pending.isEmpty { _ = try consume(pending.joined(separator: "\n")) }
     }
 
-    static func completeGemini(config: ChatStreamConfig, messages: [ChatTurnMessage]) async throws -> String {
+    static func completeGemini(config: ChatStreamConfig, messages: [ChatTurnMessage], onUsage: ((Int, Int) -> Void)? = nil) async throws -> String {
         let url = try geminiEndpointURL(base: config.provider.baseURL, proto: config.provider.protocolName, model: config.model, stream: false)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -467,6 +468,7 @@ enum ProviderAdapters {
         guard (200...299).contains(http.statusCode) else {
             throw ChatEngineError.http(status: http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
         }
+        if let u = ChatEngine.extractUsageTokens(from: data) { onUsage?(u.input, u.output) }
         return try parseGeminiCompletion(data)
     }
 

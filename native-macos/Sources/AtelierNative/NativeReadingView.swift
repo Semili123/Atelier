@@ -108,6 +108,8 @@ struct NativeReadingView: NSViewRepresentable {
     let dialogueHighlightColor: NSColor
     let isGenerating: Bool
     let streamingText: String
+    /// P1-01：流式思考过程（reasoning_content），与流式正文一起实时展示。
+    let streamingReasoning: String
     let isStreaming: Bool
     let viewport: ReadingViewportModel
     let hoverController: MessageHoverController
@@ -637,6 +639,10 @@ struct NativeReadingView: NSViewRepresentable {
                         }
                         metaParts.append("不进入模型上下文")
                     }
+                    // P2-01：显示本条回复的 Token 用量（输入 / 输出 / 合计）。
+                    if !isUser && !isIllustration && (msg.inputTokens > 0 || msg.outputTokens > 0) {
+                        metaParts.append("Token 输入 \(msg.inputTokens) / 输出 \(msg.outputTokens) · 合计 \(msg.totalTokens)")
+                    }
                     attr.append(NSAttributedString(string: speaker + "\n", attributes: [
                         .font: speakerFont,
                         .foregroundColor: isUser ? NSColor.labelColor : view.accentColor
@@ -645,6 +651,31 @@ struct NativeReadingView: NSViewRepresentable {
                         .font: metaFont,
                         .foregroundColor: tertiary
                     ]))
+
+                    // P1-01：思考过程（reasoning_content）以次要色块展示，附带 Token 估算。
+                    let savedReasoning = msg.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !isUser && !isIllustration && !savedReasoning.isEmpty {
+                        let rStyle = NSMutableParagraphStyle()
+                        rStyle.lineSpacing = 3.5
+                        rStyle.paragraphSpacing = 8
+                        rStyle.headIndent = 10
+                        rStyle.firstLineHeadIndent = 10
+                        rStyle.tailIndent = -3
+                        rStyle.lineBreakMode = .byWordWrapping
+                        let rFont = NSFont.systemFont(ofSize: max(11, bodyFont.pointSize - 2))
+                        let rText = NSMutableAttributedString()
+                        rText.append(NSAttributedString(string: "▎思考过程 · 约 \(TokenEstimator.estimate(savedReasoning)) token\n", attributes: [
+                            .font: NSFont.systemFont(ofSize: max(10.5, rFont.pointSize - 0.5), weight: .medium),
+                            .foregroundColor: NSColor.secondaryLabelColor,
+                            .paragraphStyle: rStyle
+                        ]))
+                        rText.append(NSAttributedString(string: savedReasoning + "\n\n", attributes: [
+                            .font: rFont,
+                            .foregroundColor: NSColor.secondaryLabelColor,
+                            .paragraphStyle: rStyle
+                        ]))
+                        attr.append(rText)
+                    }
 
                     let style = NSMutableParagraphStyle()
                     style.lineSpacing = 5.5
@@ -748,6 +779,29 @@ struct NativeReadingView: NSViewRepresentable {
                         .font: metaFont,
                         .foregroundColor: tertiary
                     ]))
+                    let liveReasoning = view.streamingReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !liveReasoning.isEmpty {
+                        let rStyle = NSMutableParagraphStyle()
+                        rStyle.lineSpacing = 3.5
+                        rStyle.paragraphSpacing = 8
+                        rStyle.headIndent = 10
+                        rStyle.firstLineHeadIndent = 10
+                        rStyle.tailIndent = -3
+                        rStyle.lineBreakMode = .byWordWrapping
+                        let rFont = NSFont.systemFont(ofSize: max(11, bodyFont.pointSize - 2))
+                        let rText = NSMutableAttributedString()
+                        rText.append(NSAttributedString(string: "▎思考过程 · 约 \(TokenEstimator.estimate(liveReasoning)) token\n", attributes: [
+                            .font: NSFont.systemFont(ofSize: max(10.5, rFont.pointSize - 0.5), weight: .medium),
+                            .foregroundColor: NSColor.secondaryLabelColor,
+                            .paragraphStyle: rStyle
+                        ]))
+                        rText.append(NSAttributedString(string: liveReasoning + "\n\n", attributes: [
+                            .font: rFont,
+                            .foregroundColor: NSColor.secondaryLabelColor,
+                            .paragraphStyle: rStyle
+                        ]))
+                        attr.append(rText)
+                    }
                     let style = NSMutableParagraphStyle()
                     style.lineSpacing = 5.5
                     style.paragraphSpacing = 12

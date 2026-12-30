@@ -33,7 +33,8 @@ enum MediumSelfTests {
         fullVisibleHistory: Bool = false,
         activeAutomationIds: Set<String> = [],
         contextLength: Int = 4000,
-        textRules: [TextRule] = []
+        textRules: [TextRule] = [],
+        loreRecursive: Bool = false
     ) -> PromptBuilder.Result {
         PromptEngine.assemble(PromptEngine.Input(
             card: card, preset: preset, userName: "玩家", userDescription: "",
@@ -42,6 +43,7 @@ enum MediumSelfTests {
             ragDocuments: [], sessionMacroVariables: [:], globalMacroVariables: [:],
             extensions: [], textRules: textRules, model: "gpt-4o", contextBudgetRatio: 0.5,
             ragTopK: 4, vectorEnabled: false, sessionMessages: history,
+            loreRecursive: loreRecursive,
             fullVisibleHistory: fullVisibleHistory, activeAutomationIds: activeAutomationIds
         ))
     }
@@ -99,7 +101,7 @@ enum MediumSelfTests {
         let eBase = LoreEntry(id: "base1", title: "基础", keys: [], content: "BASE_MARKER", constant: true, order: 1)
         let eDelay = LoreEntry(id: "delay1", title: "延迟一层", keys: [], content: "DELAY_MARKER", constant: true, order: 2, delayUntilRecursion: 1)
         let pDelay = PresetInfo(id: "p2", name: "P2", temperature: 0.7, topP: 0.9, systemPrompt: "SYS", authorNote: "", worldEntries: [eBase, eDelay])
-        let rDelay = assemble(preset: pDelay, history: hist)
+        let rDelay = assemble(preset: pDelay, history: hist, loreRecursive: true)
         let skipped = rDelay.diagnostics?.skippedLore.contains(where: { $0.title == "延迟一层" && $0.reason.contains("等待递归") }) ?? false
         let rDelay0 = assemble(preset: PresetInfo(id: "p3", name: "P3", temperature: 0.7, topP: 0.9, systemPrompt: "SYS", authorNote: "", worldEntries: [eBase, LoreEntry(id: "delay0", title: "延迟关闭", keys: [], content: "DELAY0_MARKER", constant: true, delayUntilRecursion: 0)]), history: hist)
         check(joined(rDelay).contains("DELAY_MARKER") && skipped, "B2 世界书 delayUntilRecursion：首轮跳过并记录诊断，递归下一层注入")
@@ -470,7 +472,7 @@ enum MediumSelfTests {
         let eBase = LoreEntry(id: "rb", title: "递归基座", keys: [], content: "REC_BASE", constant: true, order: 1)
         let eD3 = LoreEntry(id: "rd3", title: "延迟三层", keys: [], content: "REC_DELAY3", constant: true, order: 2, delayUntilRecursion: 3)
         let pRec = PresetInfo(id: "prec", name: "PR", temperature: 0.7, topP: 0.9, systemPrompt: "SYS", authorNote: "", worldEntries: [eBase, eD3])
-        let rRec = assemble(preset: pRec, history: [msg("u", "user", "继续")])
+        let rRec = assemble(preset: pRec, history: [msg("u", "user", "继续")], loreRecursive: true)
         check(joined(rRec).contains("REC_DELAY3"), "R4 世界书 delayUntilRecursion=3：中间层无新匹配时仍等待到第 3 层并注入")
 
         // 5. 群聊权重分布 & 群聊提示词 NPC 注入

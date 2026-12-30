@@ -106,15 +106,31 @@ struct GroupChatSettingsPane: View {
                     get: { g.speakingMode },
                     set: { mode in var ng = g; ng.speakingMode = mode; store.updateGroup(ng) }
                 )) {
-                    Text("轮流").tag("roundRobin")
-                    Text("自动（权重随机）").tag("auto")
-                    Text("手动点名").tag("manual")
+                    Text("顺序轮转（List）").tag("list")
+                    Text("轮流（Round Robin）").tag("roundRobin")
+                    Text("自然（Natural）").tag("natural")
+                    Text("汇总（Pooled）").tag("pooled")
+                    Text("随机（Random）").tag("random")
+                    Text("手动点名（Manual）").tag("manual")
+                    if g.speakingMode == "auto" { Text("自动（旧版兼容）").tag("auto") }
                 }
                 .labelsHidden()
-                .frame(width: 170)
-                Toggle("合并世界书", isOn: Binding(
+                .frame(width: 185)
+                Toggle("合并全员世界书", isOn: Binding(
                     get: { g.combinedWorldBook },
                     set: { v in var ng = g; ng.combinedWorldBook = v; store.updateGroup(ng) }
+                ))
+                .font(.caption)
+                .help("开启后每位成员都能看到并触发所有成员的世界书；关闭时只用当前发言者自己的世界书。")
+                Toggle("加入全员设定（Join）", isOn: Binding(
+                    get: { g.enableAllMembers },
+                    set: { v in var ng = g; ng.enableAllMembers = v; store.updateGroup(ng) }
+                ))
+                .font(.caption)
+                .help("默认只保留当前发言者完整角色卡（Swap）；开启后把其他成员的描述/性格/场景/人设补充/示例并入上下文。")
+                Toggle("允许连续自回复", isOn: Binding(
+                    get: { g.allowSelfResponses },
+                    set: { v in var ng = g; ng.allowSelfResponses = v; store.updateGroup(ng) }
                 ))
                 .font(.caption)
                 Toggle("自动续写", isOn: Binding(
@@ -123,6 +139,19 @@ struct GroupChatSettingsPane: View {
                 ))
                 .font(.caption)
                 Spacer()
+            }
+            if g.speakingMode == "manual" {
+                Text("手动模式：发送消息时用 @成员名 或 【成员名】 点名才会回复；也可以直接点成员的「让TA发言」（有草稿会连同草稿发送）。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                Text("场景覆盖")
+                    .font(.caption).foregroundStyle(.secondary)
+                TextField("留空则使用当前发言者角色卡的场景", text: Binding(
+                    get: { g.scenarioOverride },
+                    set: { v in var ng = g; ng.scenarioOverride = v; store.updateGroup(ng) }
+                ))
+                .textFieldStyle(.plain).font(.caption).settingsFieldBackground()
             }
             if g.autoChain {
                 HStack(spacing: 8) {
@@ -139,34 +168,64 @@ struct GroupChatSettingsPane: View {
             }
             if !orderedIds.isEmpty {
                 Divider().opacity(0.5)
-                Text("成员顺序 · 权重（0 不参与随机）· 人设补充")
+                Text("成员顺序 · 权重（0 不参与随机）· 健谈度 · 静音 · 强制发言 · 人设补充")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 ForEach(Array(orderedIds.enumerated()), id: \.element) { idx, mid in
-                    HStack(spacing: 6) {
-                        Text(memberName(mid))
-                            .font(.caption.weight(.medium))
-                            .frame(width: 74, alignment: .leading)
-                            .lineLimit(1)
-                        Button { moveMember(g, orderedIds, idx, -1) } label: { Image(systemName: "arrow.up") }
+                    let muted = g.mutedMemberIds.contains(mid)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(memberName(mid))
+                                .font(.caption.weight(.medium))
+                                .frame(width: 74, alignment: .leading)
+                                .lineLimit(1)
+                                .opacity(muted ? 0.5 : 1)
+                            Button { moveMember(g, orderedIds, idx, -1) } label: { Image(systemName: "arrow.up") }
+                                .lmButton(.soft, size: .mini)
+                                .disabled(idx == 0)
+                            Button { moveMember(g, orderedIds, idx, 1) } label: { Image(systemName: "arrow.down") }
+                                .lmButton(.soft, size: .mini)
+                                .disabled(idx >= orderedIds.count - 1)
+                            Toggle("静音", isOn: Binding(
+                                get: { g.mutedMemberIds.contains(mid) },
+                                set: { on in
+                                    var ng = g
+                                    ng.mutedMemberIds.removeAll { $0 == mid }
+                                    if on { ng.mutedMemberIds.append(mid) }
+                                    store.updateGroup(ng)
+                                }
+                            ))
+                            .toggleStyle(.checkbox)
+                            .font(.caption)
+                            Stepper("健谈度 \(g.memberTalkativeness[mid] ?? 50)", value: Binding(
+                                get: { g.memberTalkativeness[mid] ?? 50 },
+                                set: { v in var ng = g; ng.memberTalkativeness[mid] = max(0, min(100, v)); store.updateGroup(ng) }
+                            ), in: 0...100, step: 10)
+                            .font(.caption)
+                            .frame(width: 118)
+                            Button("让TA发言") {
+                                if store.currentGroup?.id != g.id { store.openGroupSession(g) }
+                                store.forceGroupMemberReply(mid)
+                            }
                             .lmButton(.soft, size: .mini)
-                            .disabled(idx == 0)
-                        Button { moveMember(g, orderedIds, idx, 1) } label: { Image(systemName: "arrow.down") }
-                            .lmButton(.soft, size: .mini)
-                            .disabled(idx >= orderedIds.count - 1)
-                        Stepper("权重 \(g.memberWeights[mid] ?? 100)", value: Binding(
-                            get: { g.memberWeights[mid] ?? 100 },
-                            set: { v in var ng = g; ng.memberWeights[mid] = max(0, min(100, v)); store.updateGroup(ng) }
-                        ), in: 0...100, step: 10)
-                        .font(.caption)
-                        .frame(width: 132)
-                        TextField("人设补充（可选）", text: Binding(
-                            get: { g.memberPersonas[mid] ?? "" },
-                            set: { v in var ng = g; ng.memberPersonas[mid] = v; store.updateGroup(ng) }
-                        ))
-                        .textFieldStyle(.plain)
-                        .font(.caption)
-                        .settingsFieldBackground()
+                            .disabled(muted || store.isGenerating)
+                            Spacer()
+                        }
+                        HStack(spacing: 6) {
+                            Stepper("权重 \(g.memberWeights[mid] ?? 100)", value: Binding(
+                                get: { g.memberWeights[mid] ?? 100 },
+                                set: { v in var ng = g; ng.memberWeights[mid] = max(0, min(100, v)); store.updateGroup(ng) }
+                            ), in: 0...100, step: 10)
+                            .font(.caption)
+                            .frame(width: 132)
+                            TextField("人设补充（可选）", text: Binding(
+                                get: { g.memberPersonas[mid] ?? "" },
+                                set: { v in var ng = g; ng.memberPersonas[mid] = v; store.updateGroup(ng) }
+                            ))
+                            .textFieldStyle(.plain)
+                            .font(.caption)
+                            .settingsFieldBackground()
+                        }
                     }
                 }
             }

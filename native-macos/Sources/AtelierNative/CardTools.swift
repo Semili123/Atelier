@@ -96,7 +96,8 @@ enum CardTools {
             regexScripts: RegexRuleCodec.parseRules(ext["regex_scripts"], idPrefix: "card-\(id)-regex"),
             externalDshTavernJSON: dshTavernJSON,
             externalTavernHelperJSON: tavernHelperJSON,
-            externalCreator: pick(["creator"])
+            externalCreator: pick(["creator"]),
+            externalExtensionsJSON: CardTools.dshTavernJSONString(ext)
         )
     }
 
@@ -138,7 +139,8 @@ enum CardTools {
             let obj = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any]
             let dict = (obj?["data"] as? [String: Any]) ?? obj
             guard let dict else { continue }
-            let score = (dict["spec"] as? String)?.contains("3") == true ? 3 : ((dict["spec"] as? String)?.contains("2") == true ? 2 : 1)
+            let spec = (obj?["spec"] as? String) ?? (dict["spec"] as? String) ?? ""
+            let score = spec.contains("3") ? 3 : (spec.contains("2") ? 2 : 1)
             if best == nil || score > best!.score { best = (score, obj ?? dict) }
         }
         guard let chosen = best?.dict else {
@@ -206,13 +208,26 @@ enum CardTools {
             "creator": card.externalCreator.isEmpty ? "灯下 Fablewick" : card.externalCreator,
             "character_version": card.characterVersion,
             "extensions": {
-                var ext: [String: Any] = ["depth_prompt": ["prompt": card.depthPrompt, "depth": card.depthPromptDepth, "role": card.depthPromptRole]]
-                if !card.regexScripts.isEmpty { ext["regex_scripts"] = RegexRuleCodec.exportSTArray(card.regexScripts) }
+                var ext: [String: Any] = {
+                    if let data = card.externalExtensionsJSON.data(using: .utf8),
+                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { return obj }
+                    return [:]
+                }()
+                ext["depth_prompt"] = ["prompt": card.depthPrompt, "depth": card.depthPromptDepth, "role": card.depthPromptRole]
+                if !card.regexScripts.isEmpty {
+                    ext["regex_scripts"] = RegexRuleCodec.exportSTArray(card.regexScripts)
+                } else {
+                    ext.removeValue(forKey: "regex_scripts")
+                }
                 if let d = card.externalDshTavernJSON.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any], !obj.isEmpty {
                     ext["dsh_tavern"] = obj
+                } else {
+                    ext.removeValue(forKey: "dsh_tavern")
                 }
                 if let d = card.externalTavernHelperJSON.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any], !obj.isEmpty {
                     ext["tavern_helper"] = obj
+                } else {
+                    ext.removeValue(forKey: "tavern_helper")
                 }
                 return ext
             }()
@@ -220,8 +235,18 @@ enum CardTools {
         return ["spec": "chara_card_v2", "spec_version": "2.0", "data": data]
     }
 
+    /// P0-08：单独生成 Character Card V3 包装（ccv3 块），避免把 v2 spec 塞进 ccv3。
+    static func exportV3Dict(for card: CharacterCard) -> [String: Any] {
+        let v2 = exportDict(for: card)
+        return ["spec": "chara_card_v3", "spec_version": "3.0", "data": v2["data"] ?? [:]]
+    }
+
     static func exportJSONData(for card: CharacterCard) -> Data? {
         try? JSONSerialization.data(withJSONObject: exportDict(for: card), options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+    }
+
+    static func exportV3JSONData(for card: CharacterCard) -> Data? {
+        try? JSONSerialization.data(withJSONObject: exportV3Dict(for: card), options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
     }
 
     static let transparentPNG1x1: Data = {
@@ -235,11 +260,10 @@ enum CardTools {
         if let url = card.avatarURL, let raw = try? Data(contentsOf: url), raw.count > 8, Data(raw.prefix(8)) == Data(base.prefix(8)) {
             base = raw
         }
-        guard let json = exportJSONData(for: card) else { return nil }
-        // P0-08：同时写入 chara（V2 兼容，SillyTavern 等只认 chara）与 ccv3 两个数据块。
-        let b64 = json.base64EncodedString()
-        let withChara = embedTextChunk(into: base, keyword: "chara", text: b64)
-        return embedTextChunk(into: withChara, keyword: "ccv3", text: b64)
+        guard let json = exportJSONData(for: card), let v3json = exportV3JSONData(for: card) else { return nil }
+        // P0-08：同时写入 chara（V2 兼容）与 ccv3（真正 V3 包装）两个数据块。
+        let withChara = embedTextChunk(into: base, keyword: "chara", text: json.base64EncodedString())
+        return embedTextChunk(into: withChara, keyword: "ccv3", text: v3json.base64EncodedString())
     }
 
     static func embedTextChunk(into png: Data, keyword: String, text: String) -> Data {
@@ -265,13 +289,13 @@ enum CardTools {
                 if chunkEnd < bytes.count { out.append(contentsOf: bytes[chunkEnd...]) }
                 return out
             }
-            // 跳过旧的 chara/ccv3 tEXt 以避免重复
+            // P0-08：只跳过与本次写入同关键字的旧块，保留另一个数据块（chara / ccv3）。
             var skip = false
             if type == "tEXt" || type == "iTXt" {
                 let data = [UInt8](bytes[pos+8..<pos+8+length])
                 if let nul = data.firstIndex(of: 0) {
                     let kw = String(bytes: data.prefix(nul), encoding: .isoLatin1) ?? ""
-                    if kw == "chara" || kw == "ccv3" { skip = true }
+                    if kw == keyword { skip = true }
                 }
             }
             if !skip { out.append(contentsOf: bytes[pos..<chunkEnd]) }
@@ -403,7 +427,7 @@ enum CardTools {
             default: break
             }
         }
-        return CharacterCard(id: original.id, name: name, description: desc, personality: pers, scenario: scen, firstMessage: first, alternateGreetings: alt, tags: tags, avatarURL: original.avatarURL, portraitURL: original.portraitURL, loreEntries: original.loreEntries, creatorNotes: original.creatorNotes, systemPrompt: sys, postHistoryInstructions: phi, exampleDialogues: ex, depthPrompt: depth, depthPromptDepth: original.depthPromptDepth, depthPromptRole: original.depthPromptRole, characterVersion: original.characterVersion, sourceCharacterBookName: original.sourceCharacterBookName, regexScripts: original.regexScripts, externalDshTavernJSON: original.externalDshTavernJSON, externalTavernHelperJSON: original.externalTavernHelperJSON, externalCreator: original.externalCreator)
+        return CharacterCard(id: original.id, name: name, description: desc, personality: pers, scenario: scen, firstMessage: first, alternateGreetings: alt, tags: tags, avatarURL: original.avatarURL, portraitURL: original.portraitURL, loreEntries: original.loreEntries, creatorNotes: original.creatorNotes, systemPrompt: sys, postHistoryInstructions: phi, exampleDialogues: ex, depthPrompt: depth, depthPromptDepth: original.depthPromptDepth, depthPromptRole: original.depthPromptRole, characterVersion: original.characterVersion, sourceCharacterBookName: original.sourceCharacterBookName, regexScripts: original.regexScripts, externalDshTavernJSON: original.externalDshTavernJSON, externalTavernHelperJSON: original.externalTavernHelperJSON, externalCreator: original.externalCreator, externalExtensionsJSON: original.externalExtensionsJSON)
     }
 }
 
@@ -518,7 +542,7 @@ extension Store {
                 }
             }
             if finalId != card.id || avatarURL != card.avatarURL || portraitURL != card.portraitURL {
-                card = CharacterCard(id: finalId, name: card.name, description: card.description, personality: card.personality, scenario: card.scenario, firstMessage: card.firstMessage, alternateGreetings: card.alternateGreetings, tags: card.tags, avatarURL: avatarURL, portraitURL: portraitURL, loreEntries: card.loreEntries, creatorNotes: card.creatorNotes, systemPrompt: card.systemPrompt, postHistoryInstructions: card.postHistoryInstructions, exampleDialogues: card.exampleDialogues, depthPrompt: card.depthPrompt, depthPromptDepth: card.depthPromptDepth, depthPromptRole: card.depthPromptRole, characterVersion: card.characterVersion, sourceCharacterBookName: card.sourceCharacterBookName, regexScripts: card.regexScripts, externalDshTavernJSON: card.externalDshTavernJSON, externalTavernHelperJSON: card.externalTavernHelperJSON)
+                card = CharacterCard(id: finalId, name: card.name, description: card.description, personality: card.personality, scenario: card.scenario, firstMessage: card.firstMessage, alternateGreetings: card.alternateGreetings, tags: card.tags, avatarURL: avatarURL, portraitURL: portraitURL, loreEntries: card.loreEntries, creatorNotes: card.creatorNotes, systemPrompt: card.systemPrompt, postHistoryInstructions: card.postHistoryInstructions, exampleDialogues: card.exampleDialogues, depthPrompt: card.depthPrompt, depthPromptDepth: card.depthPromptDepth, depthPromptRole: card.depthPromptRole, characterVersion: card.characterVersion, sourceCharacterBookName: card.sourceCharacterBookName, regexScripts: card.regexScripts, externalDshTavernJSON: card.externalDshTavernJSON, externalTavernHelperJSON: card.externalTavernHelperJSON, externalCreator: card.externalCreator, externalExtensionsJSON: card.externalExtensionsJSON)
             }
             guard saveCharacterCard(card) else { return nil }
             reloadKeepingSelection(nil)
@@ -570,7 +594,7 @@ private func saveCardImageAsset(_ data: Data, baseName: String, mediaDir: URL) -
         guard let data = CardTools.exportPNGData(for: card) else { statusBanner = "导出 PNG 角色卡失败。"; return false }
         do {
             try data.write(to: url, options: .atomic)
-            statusBanner = "已导出 PNG 人物卡（内嵌 ccv3 元数据）：\(url.lastPathComponent)"
+            statusBanner = "已导出 PNG 人物卡（内嵌 chara + ccv3 元数据）：\(url.lastPathComponent)"
             return true
         } catch { statusBanner = "导出失败：\(error.localizedDescription)"; return false }
     }

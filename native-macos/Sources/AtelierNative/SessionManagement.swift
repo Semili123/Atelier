@@ -474,9 +474,12 @@ extension Store {
             s.updatedAt = now
         }
         emitTimelineEvent(.edit, sessionKey: session.key)
-        guard persistSession(key: session.key) else {
-            // P2-03：写盘失败时回滚内存编辑，保留磁盘冲突提示。
-            mutateSession(key: session.key) { s in
+        let editKey = session.key
+        let rollbackEdit: @MainActor () -> Void = { [weak self] in
+            guard let self, let cur = self.sessions.first(where: { $0.key == editKey }) else { return }
+            // 仅当当前内容仍是本次写盘的编辑结果时才回滚，避免覆盖之后的新编辑。
+            guard cur.messages.first(where: { $0.id == messageId })?.content == finalContent else { return }
+            self.mutateSession(key: editKey) { s in
                 if let i = s.messages.firstIndex(where: { $0.id == messageId }) {
                     s.messages[i].content = prevContent
                     s.messages[i].alternatives = prevAlternatives
@@ -484,6 +487,12 @@ extension Store {
                 }
                 if s.autoCheckResults.isEmpty { s.autoCheckResults = prevChecks }
             }
+        }
+        guard persistSession(key: editKey, onWriteFailure: rollbackEdit) else {
+            // P2-03：同步失败（磁盘冲突等）立即回滚内存编辑，保留磁盘冲突提示。
+            let hadNote = (statusBanner ?? "").contains("外部修改")
+            rollbackEdit()
+            if !hadNote { statusBanner = "存档写入失败，已回滚本次编辑。" }
             return false
         }
         if session.messages[idx].role == "assistant" { settleMvu(sessionKey: session.key, messageId: messageId, persist: true) }
@@ -509,13 +518,23 @@ extension Store {
         }
         emitTimelineEvent(.delete, sessionKey: session.key)
         rebuildMvuState(sessionKey: session.key, excludingMessageId: nil)
-        guard persistSession(key: session.key) else {
-            // P2-03：删除无法落盘（外部修改冲突/IO 失败）时恢复内存消息。
-            mutateSession(key: session.key) { s in
+        let deleteKey = session.key
+        let expectedIds = prevMessages.filter { $0.id != messageId }.map(\.id)
+        let rollbackDelete: @MainActor () -> Void = { [weak self] in
+            guard let self, let cur = self.sessions.first(where: { $0.key == deleteKey }) else { return }
+            // 仅当删除后没有新消息追加时才恢复，避免覆盖之后的对话。
+            guard cur.messages.map(\.id) == expectedIds else { return }
+            self.mutateSession(key: deleteKey) { s in
                 s.messages = prevMessages
                 s.autoCheckResults = prevChecks
                 s.updatedAt = prevUpdatedAt
             }
+        }
+        guard persistSession(key: deleteKey, onWriteFailure: rollbackDelete) else {
+            // P2-03：同步失败时恢复内存消息，保留磁盘冲突提示。
+            let hadNote = (statusBanner ?? "").contains("外部修改")
+            rollbackDelete()
+            if !hadNote { statusBanner = "存档写入失败，已回滚本次删除。" }
             return false
         }
         pluginManager.emit("message_deleted", payload: ["messageId": messageId])
@@ -851,29 +870,101 @@ extension Store {
             if root["state"] != nil {
                 throw NSError(domain: "AtelierNative", code: 3, userInfo: [NSLocalizedDescriptionKey: "这是旧版状态备份格式，原生版不再支持直接导入，请使用原生备份包。"])
             }
+            func bad(_ msg: String) -> NSError {
+                NSError(domain: "AtelierNative", code: 4, userInfo: [NSLocalizedDescriptionKey: msg])
+            }
             guard JSONField.int(root["version"], default: 0) == 1,
-                  let shards = root["shards"] as? [String: String],
-                  let metaB64 = shards["meta.json"],
-                  let metaData = Data(base64Encoded: metaB64),
-                  let metaObj = (try? JSONSerialization.jsonObject(with: metaData)) as? [String: Any] else {
-                throw NSError(domain: "AtelierNative", code: 4, userInfo: [NSLocalizedDescriptionKey: "备份内容不完整（缺少 meta.json 或格式损坏）。"])
+                  let shardsAny = root["shards"] as? [String: Any] else {
+                throw bad("备份内容不完整（缺少 shards 分片表）。")
             }
-            // P0-04：校验 meta 必填结构，拒绝数组/字符串等假 JSON。
-            guard metaObj["settings"] is [String: Any] || metaObj["providers"] is [Any] || !metaObj.isEmpty else {
-                throw NSError(domain: "AtelierNative", code: 4, userInfo: [NSLocalizedDescriptionKey: "备份的 meta.json 结构异常。"])
+            // P0-04：全量校验备份分片与引用完整性，拒绝假 JSON、损坏分片和悬空引用。
+            var shardData: [String: Data] = [:]
+            for (rel, value) in shardsAny {
+                guard let b64 = value as? String else { throw bad("备份分片数据类型损坏：\(rel)") }
+                guard !rel.isEmpty, !rel.contains(".."), !rel.hasPrefix("/") else { throw bad("备份包含非法分片路径：\(rel)") }
+                guard let d = Data(base64Encoded: b64) else { throw bad("备份分片无法解码：\(rel)") }
+                shardData[rel] = d
             }
-            guard let libB64 = shards["library.json"], let libData = Data(base64Encoded: libB64),
-                  (try? JSONSerialization.jsonObject(with: libData)) is [String: Any] else {
-                throw NSError(domain: "AtelierNative", code: 4, userInfo: [NSLocalizedDescriptionKey: "备份缺少有效的 library.json。"])
+            var shardObjs: [String: [String: Any]] = [:]
+            for (rel, d) in shardData where rel.hasSuffix(".json") {
+                guard let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+                    throw bad("备份分片不是有效的 JSON 对象：\(rel)")
+                }
+                shardObjs[rel] = obj
+            }
+            guard let metaObj = shardObjs["meta.json"] else {
+                throw bad("备份内容不完整（缺少 meta.json 或格式损坏）。")
+            }
+            guard metaObj["settings"] is [String: Any] else {
+                throw bad("备份的 meta.json 缺少有效的 settings 对象。")
+            }
+            if let providers = metaObj["providers"], !(providers is [Any]) {
+                throw bad("备份的 meta.json 中 providers 不是数组。")
+            }
+            guard let libObj = shardObjs["library.json"] else {
+                throw bad("备份缺少有效的 library.json。")
+            }
+            if let presets = libObj["presets"], !(presets is [Any]) { throw bad("备份的 library.json 中 presets 不是数组。") }
+            if let books = libObj["worldBooks"], !(books is [Any]) { throw bad("备份的 library.json 中 worldBooks 不是数组。") }
+            func validateSessionSlot(_ raw: Any, label: String) throws {
+                guard let slot = raw as? [String: Any] else { throw bad("备份会话结构损坏：\(label)") }
+                guard let sid = slot["id"] as? String, !sid.isEmpty else { throw bad("备份会话缺少 id：\(label)") }
+                guard let msgs = slot["messages"] as? [Any] else { throw bad("备份会话缺少 messages 数组：\(label)") }
+                for (mi, rawMsg) in msgs.enumerated() {
+                    guard let md = rawMsg as? [String: Any],
+                          let role = md["role"] as? String, !role.isEmpty,
+                          md["content"] is String else {
+                        throw bad("备份会话消息结构损坏：\(label) 第 \(mi + 1) 条")
+                    }
+                    if let mid = md["id"], !(mid is String) { throw bad("备份会话消息 id 类型错误：\(label) 第 \(mi + 1) 条") }
+                    if let imgs = md["images"], !(imgs is [Any]) { throw bad("备份会话消息图片字段类型错误：\(label) 第 \(mi + 1) 条") }
+                }
+            }
+            var characterIds = Set<String>()
+            for (rel, obj) in shardObjs where rel.hasPrefix("characters/") && rel.hasSuffix(".json") {
+                guard let cid = obj["id"] as? String, !cid.isEmpty,
+                      let name = obj["name"] as? String, !name.isEmpty else {
+                    throw bad("备份中的角色卡缺少 id 或 name：\(rel)")
+                }
+                characterIds.insert(cid)
+            }
+            for (rel, obj) in shardObjs where rel.hasPrefix("sessions/") && rel.hasSuffix(".json") {
+                guard let cid = obj["characterId"] as? String, !cid.isEmpty else {
+                    throw bad("备份会话分片缺少 characterId：\(rel)")
+                }
+                if let cur = obj["current"] { try validateSessionSlot(cur, label: "\(rel) current") }
+                if let active = obj["active"] {
+                    guard let arr = active as? [Any] else { throw bad("备份会话分片 active 不是数组：\(rel)") }
+                    for (i, item) in arr.enumerated() { try validateSessionSlot(item, label: "\(rel) active[\(i)]") }
+                }
+                if let archived = obj["archived"], !(archived is Bool), !(archived is NSNull) {
+                    guard let arr = archived as? [Any] else { throw bad("备份会话分片 archived 不是数组：\(rel)") }
+                    for (i, item) in arr.enumerated() { try validateSessionSlot(item, label: "\(rel) archived[\(i)]") }
+                }
+            }
+            let activeCharId = JSONField.string(metaObj["activeCharacterId"])
+            if !activeCharId.isEmpty, !characterIds.contains(activeCharId) {
+                throw bad("备份引用的当前角色不存在：\(activeCharId)")
+            }
+            let activeGroupId = JSONField.string(metaObj["activeGroupId"])
+            if !activeGroupId.isEmpty {
+                let groupIds = JSONField.list(metaObj["groups"]).compactMap { ($0 as? [String: Any]).map { JSONField.string($0["id"]) } }
+                guard groupIds.contains(activeGroupId) else { throw bad("备份引用的当前群聊不存在：\(activeGroupId)") }
+            }
+            let activePresetId = JSONField.string(metaObj["activePresetId"])
+            if !activePresetId.isEmpty {
+                let presetIds = Set(JSONField.list(libObj["presets"]).compactMap { ($0 as? [String: Any]).map { JSONField.string($0["id"]) } } + BuiltInPromptPreset.all.map(\.id))
+                guard presetIds.contains(activePresetId) else { throw bad("备份引用的当前预设不存在：\(activePresetId)") }
             }
             // 先写临时目录校验，再替换，避免半途失败破坏当前数据。
             let staging = fm.temporaryDirectory.appendingPathComponent("atelier-import-\(UUID().uuidString)")
             let stageShards = staging.appendingPathComponent("shards")
             let stageMedia = staging.appendingPathComponent("media")
+            let stagePlugins = staging.appendingPathComponent("plugins")
             try fm.createDirectory(at: stageShards, withIntermediateDirectories: true)
             try fm.createDirectory(at: stageMedia, withIntermediateDirectories: true)
-            for (rel, b64) in shards {
-                guard !rel.contains(".."), !rel.hasPrefix("/"), let d = Data(base64Encoded: b64) else { continue }
+            try fm.createDirectory(at: stagePlugins, withIntermediateDirectories: true)
+            for (rel, d) in shardData {
                 let target = stageShards.appendingPathComponent(rel)
                 try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try d.write(to: target, options: .atomic)
@@ -884,19 +975,15 @@ extension Store {
                     try d.write(to: stageMedia.appendingPathComponent(name), options: .atomic)
                 }
             }
-            // 恢复 extras（酒馆助手脚本、插件目录/插件 storage.json）
+            // 恢复 extras（酒馆助手脚本、插件目录/插件 storage.json）；备份未包含时也清空旧 extras。
             let extras = root["extras"] as? [String: String] ?? [:]
-            let stagePlugins = staging.appendingPathComponent("plugins")
             var stageHelper: URL? = nil
             if extras[STHelperScriptCodec.fileName] != nil { stageHelper = staging.appendingPathComponent(STHelperScriptCodec.fileName) }
-            var hasStagePlugins = false
             for (rel, b64) in extras {
                 guard !rel.contains(".."), !rel.hasPrefix("/"), let d = Data(base64Encoded: b64) else { continue }
                 if rel == STHelperScriptCodec.fileName {
                     try d.write(to: staging.appendingPathComponent(rel), options: .atomic)
                 } else if rel.hasPrefix("plugins/") {
-                    try fm.createDirectory(at: stagePlugins, withIntermediateDirectories: true)
-                    hasStagePlugins = true
                     let target = stagePlugins.appendingPathComponent(String(rel.dropFirst("plugins/".count)))
                     try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try d.write(to: target, options: .atomic)
@@ -919,29 +1006,32 @@ extension Store {
                     if item.had, fm.fileExists(atPath: item.backup.path) { try? fm.moveItem(at: item.backup, to: item.target) }
                 }
             }
+            let targetHelper = dataDirectory.appendingPathComponent(STHelperScriptCodec.fileName)
+            let backupHelper = dataDirectory.appendingPathComponent("tavern_helper_scripts.old-\(token).json")
+            let hadHelper = fm.fileExists(atPath: targetHelper.path)
+            var helperOldMoved = false
+            var helperNewInstalled = false
             do {
                 try swapDir(stage: stageShards, target: shardsDirectory, tag: "shards")
                 // P3-02：备份不含 media 时也要用空目录替换，清掉旧聊天遗留的孤儿媒体，防止串图。
                 try swapDir(stage: stageMedia, target: dataDirectory.appendingPathComponent("media"), tag: "media")
-                if hasStagePlugins {
-                    try swapDir(stage: stagePlugins, target: dataDirectory.appendingPathComponent("plugins", isDirectory: true), tag: "plugins")
+                // P0-04：即使备份没有 plugins/，也用空 staging 替换，清理不在备份内的旧插件。
+                try swapDir(stage: stagePlugins, target: dataDirectory.appendingPathComponent("plugins", isDirectory: true), tag: "plugins")
+                if hadHelper {
+                    try fm.moveItem(at: targetHelper, to: backupHelper)
+                    helperOldMoved = true
                 }
                 if let stageHelper {
-                    let targetHelper = dataDirectory.appendingPathComponent(STHelperScriptCodec.fileName)
-                    let backupHelper = dataDirectory.appendingPathComponent("tavern_helper_scripts.old-\(token).json")
-                    let had = fm.fileExists(atPath: targetHelper.path)
-                    if had { try fm.moveItem(at: targetHelper, to: backupHelper) }
-                    do { try fm.moveItem(at: stageHelper, to: targetHelper) }
-                    catch {
-                        if had { try? fm.moveItem(at: backupHelper, to: targetHelper) }
-                        throw error
-                    }
-                    if had { try? fm.removeItem(at: backupHelper) }
+                    try fm.moveItem(at: stageHelper, to: targetHelper)
+                    helperNewInstalled = true
                 }
             } catch {
+                if helperNewInstalled, fm.fileExists(atPath: targetHelper.path) { try? fm.removeItem(at: targetHelper) }
+                if helperOldMoved, fm.fileExists(atPath: backupHelper.path) { try? fm.moveItem(at: backupHelper, to: targetHelper) }
                 rollbackSwaps()
                 throw error
             }
+            if hadHelper { try? fm.removeItem(at: backupHelper) }
             for item in swapped where item.had { try? fm.removeItem(at: item.backup) }
             try? fm.removeItem(at: staging)
             sessionFileMtimes.removeAll()
@@ -982,28 +1072,29 @@ extension Store {
             } else {
                 try fm.createDirectory(at: stageMedia, withIntermediateDirectories: true)
             }
-            // P0-04：先移旧目录到 .old，再移动新目录；失败按逆序回滚，任何路径都不丢现有数据。
-            var movedShards = false, movedMedia = false
+            // P0-04：显式记录每一步移动状态，失败时按分支回滚，任何路径都不丢失现有数据。
+            var oldShardsMoved = false
+            var newShardsInstalled = false
+            var oldMediaMoved = false
+            var newMediaInstalled = false
             do {
-                if hadShards { try fm.moveItem(at: shardsDirectory, to: oldShards) }
+                if hadShards {
+                    try fm.moveItem(at: shardsDirectory, to: oldShards)
+                    oldShardsMoved = true
+                }
                 try fm.moveItem(at: stageShards, to: shardsDirectory)
-                movedShards = true
-                if hadMedia { try fm.moveItem(at: mediaDir, to: oldMedia) }
+                newShardsInstalled = true
+                if hadMedia {
+                    try fm.moveItem(at: mediaDir, to: oldMedia)
+                    oldMediaMoved = true
+                }
                 try fm.moveItem(at: stageMedia, to: mediaDir)
-                movedMedia = true
+                newMediaInstalled = true
             } catch {
-                if movedMedia {
-                    try? fm.removeItem(at: mediaDir)
-                    if hadMedia, fm.fileExists(atPath: oldMedia.path) { try? fm.moveItem(at: oldMedia, to: mediaDir) }
-                } else if fm.fileExists(atPath: mediaDir.path) == false, hadMedia, fm.fileExists(atPath: oldMedia.path) {
-                    try? fm.moveItem(at: oldMedia, to: mediaDir)
-                }
-                if movedShards {
-                    try? fm.removeItem(at: shardsDirectory)
-                    if hadShards, fm.fileExists(atPath: oldShards.path) { try? fm.moveItem(at: oldShards, to: shardsDirectory) }
-                } else if hadMedia == false, fm.fileExists(atPath: shardsDirectory.path) == false, hadShards, fm.fileExists(atPath: oldShards.path) {
-                    try? fm.moveItem(at: oldShards, to: shardsDirectory)
-                }
+                if newMediaInstalled, fm.fileExists(atPath: mediaDir.path) { try? fm.removeItem(at: mediaDir) }
+                if oldMediaMoved, fm.fileExists(atPath: oldMedia.path) { try? fm.moveItem(at: oldMedia, to: mediaDir) }
+                if newShardsInstalled, fm.fileExists(atPath: shardsDirectory.path) { try? fm.removeItem(at: shardsDirectory) }
+                if oldShardsMoved, fm.fileExists(atPath: oldShards.path) { try? fm.moveItem(at: oldShards, to: shardsDirectory) }
                 throw error
             }
             if hadShards { try? fm.removeItem(at: oldShards) }

@@ -1123,6 +1123,7 @@ struct DataSettingsPane: View {
     @State private var notice: String? = nil
     @StateObject private var updater = UpdateChecker.shared
     @State private var updateRepo: String = UpdateChecker.shared.repository
+    @State private var licenseDocument: LicenseSheetDocument? = nil
 
     var body: some View {
         let visibleCount = store.providers.reduce(0) { $0 + $1.visibleModels.count }
@@ -1133,7 +1134,7 @@ struct DataSettingsPane: View {
         SettingsPageScaffold("数据与备份", subtitle: "本地优先：数据保存在本机数据目录，提供分片重载、备份恢复与一键打开。") {
             if let notice { SettingsNotice(text: notice) }
 
-            SettingsCard("版本更新", subtitle: "开源版不内置远端地址，也不自动安装更新；填写 GitHub 仓库（如 owner/repo）后通过 GitHub Releases 检查最新版本，并前往发布页手动下载。当前版本 v\(updater.currentVersion)。", icon: "arrow.triangle.2.circlepath") {
+            SettingsCard("版本更新", subtitle: "默认指向官方公开仓库 \(UpdateChecker.defaultRepository)，通过 GitHub Releases 检查最新版本，并前往发布页手动下载（不自动安装）。当前版本 v\(updater.currentVersion)。", icon: "arrow.triangle.2.circlepath") {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
                         TextField("GitHub 仓库 owner/repo", text: $updateRepo)
@@ -1251,6 +1252,71 @@ struct DataSettingsPane: View {
                 .foregroundStyle(.secondary)
                 .labelStyle(.titleAndIcon)
             }
+
+            SettingsCard("开源许可与第三方声明", subtitle: "Atelier（发布名「灯下 Fablewick」）为开源项目，仅提供 macOS 原生版，永久免费。", icon: "doc.text.fill") {
+                HStack(spacing: 8) {
+                    Button {
+                        openLicenseResource(title: "MIT / 项目许可证（LICENSE）", resource: "LICENSE", ext: nil)
+                    } label: {
+                        Label("查看项目许可证", systemImage: "doc.text")
+                    }
+                    .lmButton(.secondary, size: .small)
+                    Button {
+                        openLicenseResource(title: "第三方来源与许可声明（THIRD_PARTY_NOTICES）", resource: "THIRD_PARTY_NOTICES", ext: "md")
+                    } label: {
+                        Label("查看第三方声明", systemImage: "list.bullet.rectangle")
+                    }
+                    .lmButton(.secondary, size: .small)
+                    Spacer()
+                }
+            }
+        }
+        .sheet(item: $licenseDocument) { doc in
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text(doc.title)
+                        .font(.headline)
+                    Spacer()
+                    Button("关闭") { licenseDocument = nil }
+                        .lmButton(.secondary, size: .small)
+                }
+                ScrollView {
+                    Text(doc.text)
+                        .font(.system(size: 12, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(4)
+                }
+                .frame(minWidth: 560, minHeight: 420)
+            }
+            .padding(20)
+            .frame(width: 640, height: 520)
         }
     }
+
+    /// P3-04：从应用包内读取随包分发的 LICENSE / THIRD_PARTY_NOTICES.md；缺失时给出明确说明。
+    private func openLicenseResource(title: String, resource: String, ext: String?) {
+        let fm = FileManager.default
+        let filename = ext.map { "\(resource).\($0)" } ?? resource
+        let candidates: [URL] = [
+            Bundle.main.url(forResource: resource, withExtension: ext),
+            Bundle.main.url(forResource: resource, withExtension: ext, subdirectory: "Resources"),
+            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/\(filename)")
+        ].compactMap { $0 }
+        if let found = candidates.first(where: { fm.fileExists(atPath: $0.path) }),
+           let text = try? String(contentsOf: found, encoding: .utf8), !text.isEmpty {
+            licenseDocument = LicenseSheetDocument(title: title, text: text)
+        } else {
+            licenseDocument = LicenseSheetDocument(
+                title: title,
+                text: "未在当前应用包资源中找到 \(filename)。\n\n请查看源码仓库根目录下的 \(filename)，或运行 scripts/build_app.sh 重新打包以将其随应用分发。"
+            )
+        }
+    }
+}
+
+private struct LicenseSheetDocument: Identifiable {
+    let id = UUID()
+    let title: String
+    let text: String
 }

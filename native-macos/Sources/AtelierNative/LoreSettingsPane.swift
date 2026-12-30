@@ -1095,6 +1095,15 @@ struct LoreScanSettingsBody: View {
                 }
                 Spacer()
             }
+            Toggle("启用世界书递归扫描（默认关闭；开启后已激活条目的内容可再次触发其它关键词条目）", isOn: Binding(
+                get: { store.loreRecursive },
+                set: { on in
+                    guard store.loreRecursive != on else { return }
+                    store.loreRecursive = on
+                    _ = store.persistMetaSettings()
+                }
+            ))
+            .font(.caption)
             Text("参数会在停止拖动约 0.35 秒后自动保存，避免拖动时整页重绘造成卡顿。")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)

@@ -82,9 +82,65 @@ extension Store {
             return stJSONString(["ok": true])
         case "slash.unregister":
             return stJSONString(["ok": true])
+        case "storage.get":
+            let key = Self.stStorageUserDefaultsKey(args["key"] as? String ?? "")
+            var value: Any = NSNull()
+            if let saved = UserDefaults.standard.string(forKey: key) { value = saved }
+            return stJSONString(["ok": true, "value": value])
+        case "storage.set":
+            let key = Self.stStorageUserDefaultsKey(args["key"] as? String ?? "")
+            let value = args["value"] as? String ?? ""
+            UserDefaults.standard.set(value, forKey: key)
+            return stJSONString(["ok": true])
+        case "storage.remove":
+            let key = Self.stStorageUserDefaultsKey(args["key"] as? String ?? "")
+            UserDefaults.standard.removeObject(forKey: key)
+            return stJSONString(["ok": true])
+        case "settings.save":
+            let ok = persistMetaSettings()
+            return stJSONString(["ok": ok])
+        case "chat.save":
+            guard let session = currentSession else { return stErrorPayload("当前没有会话") }
+            let ok = persistSession(key: session.key)
+            return stJSONString(["ok": ok])
+        case "chat.reload":
+            objectWillChange.send()
+            return stJSONString(["ok": true])
+        case "chat.sendUser", "chat.sendSystem":
+            guard let session = currentSession, !session.isArchived else { return stErrorPayload("当前没有可写入的会话") }
+            let text = (args["text"] as? String ?? args["message"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return stErrorPayload("消息内容为空") }
+            let isSystem = op == "chat.sendSystem"
+            let msg = ChatMessage(
+                id: "msg-\(UUID().uuidString.lowercased())",
+                role: isSystem ? "system" : "user",
+                content: text,
+                createdAt: isoNowString()
+            )
+            let key = session.key
+            mutateSession(key: key) { $0.messages.append(msg) }
+            _ = persistSession(key: key)
+            return stJSONString(["ok": true, "messageId": msg.id])
+        case "chat.deleteLast":
+            guard let session = currentSession, !session.isArchived else { return stErrorPayload("当前没有可写入的会话") }
+            let key = session.key
+            var removed = false
+            mutateSession(key: key) {
+                if !$0.messages.isEmpty {
+                    $0.messages.removeLast()
+                    removed = true
+                }
+            }
+            if removed { _ = persistSession(key: key) }
+            return stJSONString(["ok": true, "removed": removed])
         default:
             return stErrorPayload("未知宿主操作：\(op)")
         }
+    }
+
+    /// P1-11：SillyTavern 扩展 localStorage 持久化到 UserDefaults（按 `atelier.stExtKV.<key>` 存放）。
+    static func stStorageUserDefaultsKey(_ rawKey: String) -> String {
+        "atelier.stExtKV.\(rawKey)"
     }
 
     // MARK: 变量写入

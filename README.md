@@ -37,8 +37,8 @@ python3 scripts/check_release_needed.py
 ## 数据与隐私
 
 - 所有角色卡、会话、插件与配置默认保存在本机 `~/Library/Application Support/com.atelier.mac`。
-- 应用不内置远端账号系统；只有你配置的模型端点会收到提示词请求，API Key 存于本机钥匙串 / 本地存储。
-- 插件运行在 JavaScriptCore 沙盒内，清单未声明的权限默认关闭；酒馆助手脚本运行在隔离且带 CSP 的 WKWebView 沙盒。
+- 应用不内置远端账号系统；只有你配置的模型端点会收到提示词请求，API Key 保存在本机数据目录的 `native-api-keys.json`（权限 0600），不读取系统钥匙串，也不随备份导出。
+- 插件运行在 JavaScriptCore 沙盒内，清单未声明的权限默认关闭。SillyTavern 扩展与酒馆助手脚本的事件自动运行器同样运行在 JavaScriptCore 兼容层（补全变量、消息、设置/聊天保存、本地存储等宿主 API；依赖真实 DOM 的界面扩展不会渲染）；仅「设置 → 插件 → 酒馆扩展」中手动开启的「酒馆助手前端脚本沙盒」使用隔离且带 CSP 的非持久 WKWebView。
 
 ## 参与贡献
 

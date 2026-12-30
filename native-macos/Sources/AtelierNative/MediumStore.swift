@@ -622,18 +622,8 @@ extension Store {
         guard let session = sessions.first(where: { $0.key == sessionKey }), !session.isArchived, session.characterId.hasPrefix("group:") else { groupAutoChainRemaining = 0; return }
         let gid = String(session.characterId.dropFirst("group:".count))
         guard let group = groups.first(where: { $0.id == gid }), let (provider, model, key) = validateProviderAndKey() else { groupAutoChainRemaining = 0; return }
-        let members = groupMembers(group)
-        guard !members.isEmpty else { groupAutoChainRemaining = 0; return }
-        let orderedIds = GroupChatEngine.orderedMembers(group, memberIds: members.map { $0.id })
-        let ordered = orderedIds.compactMap { id in members.first(where: { $0.id == id }) }
-        let lastSpeakerName = session.messages.last(where: { $0.role == "assistant" && !$0.excludeFromContext })?.speakerName ?? ""
-        let currentIdx = ordered.firstIndex(where: { $0.name == lastSpeakerName }) ?? -1
-        let voices = ordered.map { group.memberWeights[$0.id] ?? 100 }
-        let weights = Dictionary(uniqueKeysWithValues: zip(ordered.indices, voices))
-        let seed = session.messages.count * 131 + (lastSpeakerName.hashValue & 0xFFFF)
-        let nextIdx = GroupChatEngine.nextSpeakerIndex(current: currentIdx, order: Array(ordered.indices), weights: weights, seed: seed)
-        guard ordered.indices.contains(nextIdx) else { groupAutoChainRemaining = 0; return }
-        let speaker = ordered[nextIdx]
+        // P1-18：自动续写与手动/静音/发言策略统一走 chooseGroupSpeaker；roundRobin 不再被随机跳号。
+        guard let speaker = chooseGroupSpeaker(group, text: "", explicit: nil) else { groupAutoChainRemaining = 0; return }
         groupAutoChainRemaining -= 1
         var g = group
         g.currentSpeakerId = speaker.id

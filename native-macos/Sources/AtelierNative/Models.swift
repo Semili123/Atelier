@@ -131,6 +131,8 @@ struct CharacterCard: Identifiable, Hashable {
     var externalTavernHelperJSON: String = ""
     /// P0-08：原卡顶层 creator，导出时原样保留，避免把其他作者署名改成 Fablewick。
     var externalCreator: String = ""
+    /// P0-08：原卡 extensions 原始 JSON（保留 expressions 等未建模字段），导出时在其基础上覆盖当前字段。
+    var externalExtensionsJSON: String = ""
 
     init(
         id: String,
@@ -156,7 +158,8 @@ struct CharacterCard: Identifiable, Hashable {
         regexScripts: [TextRule] = [],
         externalDshTavernJSON: String = "",
         externalTavernHelperJSON: String = "",
-        externalCreator: String = ""
+        externalCreator: String = "",
+        externalExtensionsJSON: String = ""
     ) {
         self.id = id
         self.name = name
@@ -182,6 +185,7 @@ struct CharacterCard: Identifiable, Hashable {
         self.externalDshTavernJSON = externalDshTavernJSON
         self.externalTavernHelperJSON = externalTavernHelperJSON
         self.externalCreator = externalCreator
+        self.externalExtensionsJSON = externalExtensionsJSON
     }
 
     var allGreetings: [String] {
@@ -223,6 +227,10 @@ struct ChatMessage: Identifiable, Hashable {
     var reasoningContent: String = ""
     /// P2-14：原始分片里未识别的字段（JSON 对象字符串），编辑/分支写回时透传，避免丢失 ST 元数据。
     var rawExtraJSON: String = ""
+    /// P2-01：本条回复的模型 Token 用量（来自流式/非流式响应 usage），随消息分片持久化与展示。
+    var inputTokens: Int = 0
+    var outputTokens: Int = 0
+    var totalTokens: Int { inputTokens + outputTokens }
 
     init(
         id: String,
@@ -238,7 +246,9 @@ struct ChatMessage: Identifiable, Hashable {
         speakerName: String = "",
         translation: String = "",
         reasoningContent: String = "",
-        rawExtraJSON: String = ""
+        rawExtraJSON: String = "",
+        inputTokens: Int = 0,
+        outputTokens: Int = 0
     ) {
         self.id = id
         self.role = role
@@ -254,6 +264,8 @@ struct ChatMessage: Identifiable, Hashable {
         self.translation = translation
         self.reasoningContent = reasoningContent
         self.rawExtraJSON = rawExtraJSON
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
     }
 
     var versionCount: Int { max(alternatives.count, 1) }
@@ -262,6 +274,12 @@ struct ChatMessage: Identifiable, Hashable {
         guard !alternatives.isEmpty else { return 0 }
         return min(max(alternativeIndex, 0), alternatives.count - 1)
     }
+}
+
+struct PendingUserImage: Identifiable, Hashable {
+    let id: String
+    let ref: String
+    let url: URL
 }
 
 struct TimelineCheckpoint: Identifiable, Hashable {
@@ -555,6 +573,9 @@ struct PresetInfo: Identifiable, Hashable {
     var postProcessing: String = ""
     /// P1-02：主对话最大输出 token；0 表示交给渠道默认。
     var maxTokens: Int = 0
+    /// P1-07：作者注深度注入位置（SillyTavern @D），默认深度 4、system 角色。
+    var authorNoteDepth: Int = 4
+    var authorNoteRole: String = "system"
 
     init(
         id: String,
@@ -576,7 +597,9 @@ struct PresetInfo: Identifiable, Hashable {
         stopSequences: [String] = [],
         regexScripts: [TextRule] = [],
         postProcessing: String = "",
-        maxTokens: Int = 0
+        maxTokens: Int = 0,
+        authorNoteDepth: Int = 4,
+        authorNoteRole: String = "system"
     ) {
         self.id = id
         self.name = name
@@ -598,6 +621,8 @@ struct PresetInfo: Identifiable, Hashable {
         self.regexScripts = regexScripts
         self.postProcessing = postProcessing
         self.maxTokens = maxTokens
+        self.authorNoteDepth = authorNoteDepth
+        self.authorNoteRole = authorNoteRole
     }
 }
 
@@ -1033,6 +1058,14 @@ struct GroupInfo: Identifiable, Hashable {
     var memberWeights: [String: Int] = [:]
     /// 多角色设定：按成员 id 覆盖额外人设说明
     var memberPersonas: [String: String] = [:]
+    /// P1-18：静音成员（不参与自动/手动点名，直到取消静音）
+    var mutedMemberIds: [String] = []
+    /// P1-18：成员健谈度 0...100（natural 策略独立激活概率，缺省 50）
+    var memberTalkativeness: [String: Int] = [:]
+    /// P1-18：允许成员在群聊中连续自回复（缺省关闭，避免自言自语)
+    var allowSelfResponses: Bool = false
+    /// P1-18：群聊场景覆盖（非空时替代发言者场景）
+    var scenarioOverride: String = ""
 }
 
 // 从 JSON 字典安全提取字段的工具，兼容不同来源的角色卡字段形态

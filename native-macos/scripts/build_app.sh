@@ -38,6 +38,10 @@ fi
 if [[ -f "$REPO/LICENSE" ]]; then
   cp "$REPO/LICENSE" "$APP/Contents/Resources/LICENSE"
 fi
+# P1-23：第三方来源与许可声明随应用包分发（设置 → 数据与备份 → 开源许可可查看）
+if [[ -f "$REPO/THIRD_PARTY_NOTICES.md" ]]; then
+  cp "$REPO/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
+fi
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

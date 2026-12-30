@@ -36,7 +36,7 @@ extension Store {
         lib["presets"] = presets.map { p -> [String: Any] in
             var d: [String: Any] = [
                 "id": p.id, "name": p.name, "temperature": p.temperature, "topP": p.topP,
-                "systemPrompt": p.systemPrompt, "authorNote": ["content": p.authorNote],
+                "systemPrompt": p.systemPrompt, "authorNote": ["content": p.authorNote, "depth": p.authorNoteDepth, "role": p.authorNoteRole],
                 "worldInfo": p.worldEntries.map { loreToDict($0) },
                 "usePresetSampling": p.usePresetSampling, "contextBudgetRatio": p.contextBudgetRatio,
                 "topK": p.topK, "minP": p.minP,
@@ -124,6 +124,7 @@ extension Store {
         settings["loreScanDepth"] = loreScanDepth
         settings["loreBudgetRatio"] = loreBudgetRatio
         settings["loreMaxEntries"] = loreMaxEntries
+        settings["loreRecursive"] = loreRecursive
         settings["ttsAutoRead"] = ttsAutoRead
         settings["ttsSpeed"] = ttsSpeed
         settings["ttsEngineKind"] = ttsEngineKind
@@ -170,6 +171,10 @@ extension Store {
             if !g.replyOrder.isEmpty { d["replyOrder"] = g.replyOrder }
             if !g.memberWeights.isEmpty { d["memberWeights"] = g.memberWeights }
             if !g.memberPersonas.isEmpty { d["memberPersonas"] = g.memberPersonas }
+            if !g.mutedMemberIds.isEmpty { d["mutedMemberIds"] = g.mutedMemberIds }
+            if !g.memberTalkativeness.isEmpty { d["memberTalkativeness"] = g.memberTalkativeness }
+            if g.allowSelfResponses { d["allowSelfResponses"] = true }
+            if !g.scenarioOverride.isEmpty { d["scenarioOverride"] = g.scenarioOverride }
             return d
         }
         do {
@@ -223,7 +228,11 @@ extension Store {
         src["mes_example"] = card.exampleDialogues
         src["creator_notes"] = card.creatorNotes
         if !card.characterVersion.isEmpty { src["character_version"] = card.characterVersion }
-        var ext = JSONField.dict(src["extensions"])
+        var ext: [String: Any] = {
+            if let data = card.externalExtensionsJSON.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { return obj }
+            return JSONField.dict(src["extensions"])
+        }()
         if !card.depthPrompt.isEmpty {
             ext["depth_prompt"] = ["prompt": card.depthPrompt, "depth": card.depthPromptDepth, "role": card.depthPromptRole]
         } else {
@@ -241,6 +250,7 @@ extension Store {
         }
         src["extensions"] = ext
         d["sourceData"] = src
+        if !card.externalExtensionsJSON.isEmpty { d["externalExtensionsJSON"] = card.externalExtensionsJSON } else { d.removeValue(forKey: "externalExtensionsJSON") }
         if !card.externalDshTavernJSON.isEmpty { d["externalDshTavernJSON"] = card.externalDshTavernJSON } else { d.removeValue(forKey: "externalDshTavernJSON") }
         if !card.externalTavernHelperJSON.isEmpty { d["externalTavernHelperJSON"] = card.externalTavernHelperJSON } else { d.removeValue(forKey: "externalTavernHelperJSON") }
         if !card.externalCreator.isEmpty { d["externalCreator"] = card.externalCreator } else { d.removeValue(forKey: "externalCreator") }
@@ -301,7 +311,8 @@ extension Store {
             regexScripts: original.regexScripts,
             externalDshTavernJSON: original.externalDshTavernJSON,
             externalTavernHelperJSON: original.externalTavernHelperJSON,
-            externalCreator: original.externalCreator
+            externalCreator: original.externalCreator,
+            externalExtensionsJSON: original.externalExtensionsJSON
         )
     }
 }

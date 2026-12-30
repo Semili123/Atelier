@@ -397,6 +397,9 @@ enum RegexTextEngine {
         if flags.contains("i") { opts.insert(.caseInsensitive) }
         if flags.contains("m") { opts.insert(.anchorsMatchLines) }
         if flags.contains("s") { opts.insert(.dotMatchesLineSeparators) }
+        // P1-19：JS 的 u / v 标志在 ICU 正则中映射为 Unicode 词边界语义（\b / \B 按 Unicode 规则判断）。
+        // 说明：ICU 不支持 JS v 标志的 set notation（[\p{...}--...]），此类模式会被当作普通字符类编译。
+        if flags.contains("u") || flags.contains("v") { opts.insert(.useUnicodeWordBoundaries) }
         let regex = try NSRegularExpression(pattern: pattern, options: opts)
         return (regex, flags.contains("g"), flags.contains("y"))
     }

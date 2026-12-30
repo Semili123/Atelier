@@ -1148,7 +1148,7 @@ final class PluginManager {
         }
         guard let manifest = PluginManifest.parse(dict) else {
             if PluginManifest.looksLikeSillyTavernManifest(dict) {
-                throw PluginInstallError.message("这是 SillyTavern 扩展清单（display_name / js），不是灯下插件清单（id / name / version / entry），无法安装到灯下插件沙盒。灯下已下线 SillyTavern 扩展兼容入口，请在「设置 → 插件」安装灯下插件。")
+                throw PluginInstallError.message("这是 SillyTavern 扩展清单（display_name / js），不是灯下插件清单（id / name / version / entry），无法安装到灯下插件沙盒。请在「设置 → 插件 → 酒馆扩展」导入酒馆扩展（JavaScriptCore 兼容层，接入变量、消息、世界书、斜杠、正则、宏等宿主能力；依赖真实 DOM 的界面扩展不会渲染），或在「设置 → 插件 → 灯下插件」安装灯下原生插件。")
             }
             throw PluginInstallError.message("manifest.json 无效：需要 id、name、version（以及 entry 脚本）")
         }

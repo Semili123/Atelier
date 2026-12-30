@@ -358,7 +358,10 @@ enum CardFoundryEngine {
             characterVersion: card.characterVersion,
             sourceCharacterBookName: card.sourceCharacterBookName,
             regexScripts: card.regexScripts,
-            externalDshTavernJSON: extJSON
+            externalDshTavernJSON: extJSON,
+            externalTavernHelperJSON: card.externalTavernHelperJSON,
+            externalCreator: card.externalCreator,
+            externalExtensionsJSON: card.externalExtensionsJSON
         )
     }
 }
